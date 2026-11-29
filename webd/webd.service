@@ -1,0 +1,30 @@
+[Unit]
+Description=webd —— 板上的网页控制台（登录 + 看日志）
+Documentation=file:/usr/local/share/doc/webd/README.md
+# 网络就绪后再起 —— 虽然它只听本地端口，但这样日志里的时间线更干净
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/webd
+
+# ⚠️ 不跑 root：它只需要【读】日志和 /proc，
+#    /var/log/syslog 是 root:adm 640，所以进 adm 组就够。
+#    （参考实现的 mediad 也是这么做的：处理外部数据的服务另开用户）
+User=webd
+Group=adm
+
+# 挂了自动拉起 —— 但不设 Restart=always 到死循环，给个退避
+Restart=on-failure
+RestartSec=3
+
+# 收紧权限：它是个只读面板，不该能写系统
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

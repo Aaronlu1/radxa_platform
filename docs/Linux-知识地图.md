@@ -530,3 +530,23 @@ find      -type f          .
 - **MCU 类比**：见第一节总图
 - **踩的坑**：暂无
 - **还有疑问**：AP 与 STA 能不能并发（待上板 `iw list`）；glibc 地板的实际影响
+
+## 2026-11-29 · 第一次交叉编译 + 部署 + 做成服务（`webd/`）
+- **学到**（⭐ 这是「开发循环」第二次那八步**第一次整条走通**）：
+  - **交叉编译**：`cargo zigbuild --target aarch64-unknown-linux-gnu.2.31` → 1.9 秒出 aarch64 二进制
+  - ⭐ **glibc 地板是真的**：`readelf -V` 能读出"这个二进制最低要 GLIBC_2.30"，
+    板上是 2.41 → 能跑。**地板 > 板上的版本，就是上板才报 `GLIBC_2.xx not found`**
+  - **部署**：`scp` 传上去。⚠️ **板上的 PATH 里没有 `/usr/sbin`**（非交互 SSH），`iw` 查不到就是这个原因
+  - **服务化**：`systemd unit` + **专用用户**（不进 root）。它要读 `/var/log/syslog`（`root:adm 640`）→ 进 `adm` 组就够
+- **MCU 类比**：见第一节总图（这轮都是命令层的东西，不类比）
+- **踩的坑**（⭐ 两条都值得记）：
+  1. ⚠️ **「服务 active」≠「功能可用」** —— systemd 说 `active (running)`，
+     但正确的密码也返回 **401**。**部署成功 ≠ 能用，必须真的打一次请求。**
+  2. ⚠️ **纯函数的 bug，能在宿主机上一秒抓到，我却先部署了才发现** ——
+     `base64` 解码器里 `buf` 不掩位会溢出 u32，**release 构建下溢出是【静默回绕】**（不 panic），
+     解出来的字节全错。另一个是**把整个 HTTP 头转小写**，把 base64 也毁了（它大小写敏感）。
+     → **补了 6 条 `cargo test`**，在宿主机跑 3.6 秒就过。**这才是"能离线验的别上板"。**
+- **命令**：`cargo zigbuild` · `scp` · `readelf -V` · `systemctl enable --now` · `journalctl -u`
+- **还有疑问**：
+  - `/var/log` 挂在 **zram（内存）** 上 → ⚠️ **重启就没了**（Armbian 会往 `/var/log.hdd` 定期落盘）
+  - Basic 认证是**明文**（只 base64）→ 局域网可以，**公网必须先上 TLS**

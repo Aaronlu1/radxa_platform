@@ -225,7 +225,7 @@ sh ~/radxa_platform/tools/selfcheck.sh      # 工具链齐不齐（可复现，�
 
 | 项 | 定案 | 理由 |
 |---|---|---|
-| **触发** | 有配网信息，但 **10 s** 内连不上 → 进 AP | ⚠️ 这个值**有风险**，见下 |
+| **触发** | 有配网信息，但**超时**连不上 → 进 AP。<br>⚠️ **先预留大（≥ 30 s），不急着定死** | ⭐ **用户会重构整个系统，现在测的时序没有意义** → 前期留足余量，**重构后实测再收紧** |
 | **不做 AP + STA 并发** | ❌ **否决** | ⭐ **耗电** —— 违背第 4 条准则。**哪怕驱动支持也不做**（用户明确） |
 | **AP 的 SSID** | 必须**带明显标记** | "连着网"和"掉进 AP"**从外面看一模一样**（都能连上）—— 不标记就会连上一个上不了网的 AP 而不自知 |
 | **退出 AP** | 改完配置后**自动切回 STA** | 否则一直占着射频 + 耗电（又与低功耗冲突） |
@@ -613,3 +613,85 @@ sh ~/radxa_platform/tools/selfcheck.sh      # 工具链齐不齐（可复现，�
 3. **⚠️ 三处文档错误已修正**：sysroot 的 `.deb` 数（**0 → 21**）、`github.com` 的状态、
    PyPI 镜像耗时。
    → ⭐ **说明"数字必须是测的"这条原则真的有用**：交接文档抄来的三处里，**两处已经过期**。
+
+---
+
+# 附录 F · 板子事实清单（**硬件** · 实测）
+
+> ⭐ **这是"目标②"的落点** —— 架构文档只给**结构**，**事实**要单独记在这里。
+> 🧪 2026-11-29 实测（`ssh joyandai@192.168.71.63`）。
+>
+> ⚠️ **本附录只记硬件。** 软件状态（发行版 / glibc / 内核口味）**不算事实** ——
+> 那是「**这个镜像的选择**」，重构后就不一样了。**软件要从第一性原理重新评估。**
+
+## F.1 身份
+
+| 项 | 值 | 怎么拿的 |
+|---|---|---|
+| device-tree model | `Radxa ZERO 3` | `cat /proc/device-tree/model` |
+| ⭐ **compatible** | `radxa,zero3w-aic8800ds2` · `radxa,zero3` · `rockchip,rk3566` | `tr '\0' ' ' < /proc/device-tree/compatible` |
+| **SoC** | **RK3566** ✅（旧文档说的对） | 同上 |
+| **射频** | **AIC8800DS2**（比旧文档的"AIC8800"更具体） | 同上 |
+| 序列号 | `a43210a555a1618f` | `/proc/device-tree/serial-number` |
+| CPU | 4 × Cortex-A55（`CPU part 0xd05`） | `/proc/cpuinfo` |
+| 内存 | **1.9 GiB** → 这是 **2 GB 版** | `free -h` |
+
+⚠️ **一处异常待查**：内核版本串写的是 `rk2410`，但 device-tree 明确是 `rk3566`。
+**以 device-tree 为准**；但**脚本若按内核串做匹配，会踩坑**。
+
+## F.2 ⭐ 总线与设备（**真正查不到别处的东西**）
+
+| 总线 | 控制器 | 挂着什么 |
+|---|---|---|
+| **i2c-0** | rk3x-i2c | `rk817`（PMIC）`0x20` · `syr827`（DC-DC）`0x40` |
+| **i2c-2** | rk3x-i2c | `imx219`（摄像头传感器）`0x10` |
+| **i2c-3** | rk3x-i2c | `tlv320aic3x`（音频 codec）`0x18` |
+| **i2c-4** | rk3x-i2c | ⚠️ **空** |
+| **i2c-5** | rk3x-i2c | ⚠️ **空** |
+| **i2c-6** | DesignWare HDMI | HDMI 的 DDC 通道 |
+| SPI | —— | ⚠️ **未启用**（无 `/dev/spidev*`） |
+| UART | —— | `ttyS1`(fe650000) · `ttyS2`(fe660000)，**都无人占用** |
+| GPIO | —— | `gpiochip0` – `gpiochip5` |
+| 摄像头 | —— | `/dev/video0–9` + `video-camera0` `video-dec0` `video-enc0` |
+| 音频 | —— | `/dev/snd/`：`controlC0` `controlC1` `pcmC0D0p` `pcmC1D0c` `pcmC1D0p` |
+| 输入 | —— | `/dev/input/event0–4` |
+| 网卡 | —— | `lo` · `wlan0` |
+
+⚠️ **ToF 没被枚举出来**（用户确认它在 HAT 上）→ **驱动没加载**。
+⚠️ **i2c-4 / i2c-5 是空的** —— 旧文档说「IMU 在 i2c4、ToF 在 i2c3」，**和实测对不上**。
+
+## F.3 加速器（**第一次有实物证据**）
+
+| 加速器 | device-tree | `/dev` 节点 |
+|---|---|---|
+| **VPU(MPP)** | `rkvdec@fdf80200` `rkvenc@fdf40000` | ⭐ **`/dev/mpp_service`** |
+| **RGA** | `rk_rga@fdeb0000` | ⭐ **`/dev/rga`** |
+| **GPU(Mali)** | `gpu-mali@fde60000` | `/dev/dri/card0–2` `renderD128–130` |
+| **ISP** | `rkisp@fdff0000` `rkcif@fdfe0000` | `/dev/video*` |
+| **NPU** | ⭐ `npu@fde40000` | ⚠️ **没看到设备节点** |
+| DMA | —— | `/dev/dma_heap` |
+
+⭐ 第四节那个「**横切三层的竖切面**」，到这里有实物了。
+
+## F.4 无线（⭐ **悬案终审**）
+
+**AP：支持** ✅
+
+```text
+Supported interface modes:  managed · AP · AP/VLAN · monitor · mesh point · P2P-*
+valid interface combinations:
+   #{ managed, mesh point } <= 1, #{ AP } <= 1, ...  total <= 4, #channels <= 3
+```
+
+→ ⭐ **AP + STA 并发也支持**（同一组合行里各允许 1 个）。
+**但已否决**（耗电，见第六节）—— 所以结论是「**做得到，但不做**」，不是「做不到」。
+
+> 📌 **踩过的坑**：`iw` 是装了的（`/usr/sbin/iw`），第一次查却空 ——
+> 因为**非交互 SSH 的 PATH 里没有 `/usr/sbin`**。加 `export PATH=/usr/sbin:/sbin:$PATH` 才有输出。
+
+## F.5 拿不到 / 待确认
+
+| 项 | 情况 |
+|---|---|
+| **IMU** | ⚠️ **没看到** —— `iio:device0` 是 `fe720000.saradc`（SoC 自带 ADC），**不是 IMU**。**待确认** |
+| **舵机** | `ttyS2` 存在但无人占用 —— 待确认舵机接在哪条总线 |

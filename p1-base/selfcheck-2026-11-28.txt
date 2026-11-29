@@ -1,0 +1,47 @@
+
+=== 1. 交叉编译链 —— 每一个为什么在这里
+  ✅ rustc                  /home/k/.cargo/bin/rustc
+       └ 把 Rust 编成机器码
+  ✅ cargo                  /home/k/.cargo/bin/cargo
+       └ Rust 的构建工具
+  ✅ rustup                 /home/k/.cargo/bin/rustup
+       └ 管工具链和 target
+  ✅ zig                    /usr/local/bin/zig
+       └ 提供**链接期**的 C 工具链（crt + libc），不必装整套交叉 gcc
+  ✅ cargo-zigbuild         /home/k/.cargo/bin/cargo-zigbuild
+       └ 让 cargo 用 zig 去链接。⚠️ 不能降到 0.20.x（会挂 --fix-cortex-a53-843419）
+  ✅ qemu-aarch64-static    /usr/bin/qemu-aarch64-static
+       └ 在 x86_64 上**执行** aarch64 程序；chroot 进镜像也靠它
+
+=== 2. 工具版本
+  rustc            rustc 1.99.1 (58cf8f9c3 2026-10-13)
+  cargo            cargo 1.99.1 (5f94df478 2026-08-27)
+  zig              0.14.1
+  cargo-zigbuild   cargo-zigbuild 0.24.1
+  qemu-aarch64     qemu-aarch64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+  uv               uv 0.13.7 (x86_64-unknown-linux-gnu)
+
+=== 3. 目标架构（target）
+  ✅ aarch64-unknown-linux-gnu 已安装
+
+=== 4. aarch64 sysroot（它为什么必须和板子上的发行版一致？）
+  ✅ /home/k/.cache/duck-sysroot   122M
+     .deb 文件数: 21   （0 = 已被解开，这是正常的）
+
+=== 5. binfmt（让内核认识 aarch64 二进制）
+  ✅ 已注册
+
+=== 6. 宿主机与目标对照（这是 S1 的核心矛盾）
+  本机架构      x86_64
+  本机 glibc    ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+  目标架构      aarch64（ARM）  ← 指令集不同，所以机器码互不认识
+  目标 glibc    Debian 13 trixie = 2.41  ← 链接目标不能高于它
+
+=== 7. Python 环境（S3 仿真用）
+  系统 python3  Python 3.12.3
+  pip           /usr/bin/python3: No module named pip
+     └ Ubuntu 24.04 的系统 Python 是**被托管的** → 直接 pip install 会报
+       externally-managed-environment。正确做法是用 venv（见 S3）。
+
+=== 结论
+  ✅ 交叉编译链齐了。下一步：S2 编一个 daemon

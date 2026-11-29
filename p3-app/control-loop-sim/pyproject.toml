@@ -1,0 +1,15 @@
+[project]
+name = "radxa-sim"
+version = "0.1.0"
+description = "Radxa Zero 3W 平台实验：仿真与测试"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+]
+
+# 这是一个「非包项目」（故意没有 build-system）：
+#   - `uv init` 默认生成的是「可分发的包」布局（src/ + [project.scripts] + [build-system]），
+#     那是给要发布安装的 CLI 工具用的 —— 我们只是跑实验脚本，用不上。
+#   - 去掉 build-system 后，`uv run` 不再尝试"构建并安装本项目"，
+#     只用 .venv 里的依赖来跑脚本。
+#   - 想改回包布局：加回 [build-system] + src/ 即可。

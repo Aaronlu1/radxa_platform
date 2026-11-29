@@ -98,7 +98,14 @@
 - **为什么重要**：这是 ARM 上"改硬件配置"的**唯一正规入口**。
   你在 `/etc` 里翻半天找不到的东西，答案往往在 `/boot` 的那几行 overlay。
 - ⚙️ `ls /proc/device-tree/` · `fdtdump` · `dtc`
-- ⬜ **待补**：本板 overlay 怎么开、`armbianEnv.txt` 怎么读
+- ⚠️ **踩过的坑（真实发生）**：**dtb 的文件名会骗人 —— 必须读里面的 `compatible`。**
+  我据文件名判断「vendor 没有 3W(AIC8800) 专用的 DTB」，把文件抠出来读 compatible
+  才发现**那个文件就是** AIC8800 变体（`radxa,zero3-aic8800ds2`）。
+  → **名字是人起的，compatible 是硬件说的。**
+- ✅ **本板已查清**（🧪 见 [镜像解剖](镜像解剖.md)）：
+  `armbianEnv.txt` 里 **`fdtfile=`** 就是"用哪份设备树"的开关；
+  **`overlay_prefix=`** 决定 overlay 从哪个目录找。
+  → ⭐ **「改硬件配置」= 改这一行（或加一个 overlay），不是装驱动。**
 
 ## 2.5 🆕 init 系统 / 服务管理（systemd）
 

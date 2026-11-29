@@ -1,0 +1,72 @@
+// 把 NPU 打开。
+//
+// ── 为什么要自己写 ──────────────────────────────────────────────
+//   Armbian 的 overlay 目录里只有 `rk3568-npu-disable.dtbo` —— **只有"关"的，没有"开"的**。
+//   而这块板子上 NPU **默认就是关的**（实测 `/proc/device-tree/npu@fde40000/status` = `disabled`）。
+//   驱动是有的（`CONFIG_ROCKCHIP_RKNPU=y`，编进内核）—— **只差设备树这一句声明**。
+//
+// ⭐ 这十几行就是「**改硬件配置 = 改设备树，不是装驱动**」的最小样本。
+//    硬件在、驱动在、内核也在，唯一缺的是"有人告诉内核它在这儿"。
+//
+// ── 怎么写的：偷师 Armbian ──────────────────────────────────────
+//   把 Armbian 那份 disable 反编译出来（`dtc -I dtb -O dts`），照它的结构抄，只翻状态：
+//
+//     __fixups__ {
+//         bus_npu   = "/fragment@0:target:0";
+//         rknpu     = "/fragment@1:target:0";
+//         rknpu_mmu = "/fragment@2:target:0";
+//     };
+//
+//   ⭐ 两个要点：
+//   1. **用 `__fixups__` 按 label 定位**，不是按路径 —— 说明基础 dtb 导出了这些 label。
+//      （`target = <0xffffffff>` 是占位符，由 `__fixups__` 解析。）
+//   2. ⚠️ **NPU 要开三个节点**：总线(`bus_npu`) + 核(`rknpu`) + MMU(`rknpu_mmu`)。
+//      **只开 `npu@fde40000` 一个是不够的** —— 我第一版就是这么写错的。
+//
+// ── 编译 ────────────────────────────────────────────────────────
+//     dtc -I dts -O dtb -o rk3566-npu-enable.dtbo rk3566-npu-enable.dts
+//   ⚠️ 这里**不需要 `-@`** —— 因为没用到 `&label` 语法，
+//      `__fixups__` 是我们按字面写死的（抄 Armbian 的成品）。
+//
+// ── 怎么加载 ────────────────────────────────────────────────────
+//   放到 `/boot/overlay-user/`，然后 `/boot/armbianEnv.txt` 里加：
+//       user_overlays=rk3566-npu-enable
+//   （用 `user_overlays=` 而不是 `overlays=` —— 自己的东西放自己的目录，不和内核的混）
+
+/dts-v1/;
+
+/ {
+	metadata {
+		title = "Enable NPU";
+		compatible = "unknown";
+		category = "misc";
+		description = "Enable the RK3566 NPU (bus + core + MMU).";
+	};
+
+	fragment@0 {
+		target = <0xffffffff>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <0xffffffff>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@2 {
+		target = <0xffffffff>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	__fixups__ {
+		bus_npu = "/fragment@0:target:0";
+		rknpu = "/fragment@1:target:0";
+		rknpu_mmu = "/fragment@2:target:0";
+	};
+};

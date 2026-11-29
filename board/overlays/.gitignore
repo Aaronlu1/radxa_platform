@@ -1,0 +1,6 @@
+# 编译产物 —— 一条 dtc 命令就能重建，不进版本库
+#
+#   dtc -I dts -O dtb -o <名>.dtbo <名>.dts
+#
+# 只留 .dts（源码）。
+*.dtbo

@@ -57,7 +57,7 @@
 | **三 · 应用与集成** | 写自己的服务，确认**交互与流程** | 要 | ☐ |
 | **四 · 加速器与 AI 栈** | NPU / VPU / ISP + 模型 + 训练 | 要 | ☐ |
 
-> ⚠️ 四个阶段**都要板子**。（之前那个"离线为主的学习序列"已降级为**案例附录**，见 `case-microduck/`。）
+> ⚠️ 四个阶段**都要板子**。（之前那个"离线为主的学习序列"已降级为**参考实现**，见 `~/reference/microduck/`。）
 
 ---
 
@@ -220,7 +220,7 @@
 | 四 | **策略 + 检测器**当案例（ONNX 在 CPU / RKNN 在 NPU） |
 
 它自己的**11 条"依据不足"**（原方案的主线）已降级为研究素材 →
-**`case-microduck/microduck-研究素材.md`**。
+**`~/reference/microduck/microduck-研究素材.md`**。
 
 ---
 
@@ -229,6 +229,7 @@
 ```text
 ~/radxa_platform/
 ├── README.md                    ← 本文件：四阶段 + 通用/特有主轴
+├── 架构-通用Linux开发.md   ⭐   架构：左列=通用机制 / 右列=本板实例
 ├── env.sh                  ⭐    source 一下：PATH / PyPI 镜像 / DUCK_SYSROOT
 ├── 装机清单与验证点.md           硬件清单 + 逐步验证表（上板时对着看）
 ├── p1-base/                     阶段一：selfcheck.sh（+ 基线输出）
@@ -236,10 +237,12 @@
 ├── p3-app/                      阶段三
 │   └── control-loop-sim/        控制环仿真（uv 项目）
 ├── p4-accel/                    阶段四：NPU / VPU / ISP
-├── case-microduck/              案例素材（不是主线）
 ├── cache/                       可重建的大文件（基镜像 .img.xz）
 └── notes/                       实测记录（先看 2026-11-28 那份）
 ```
+
+**主仓之外**：`~/reference/microduck/` —— **参考实现**，不属主线
+（2026-11-29 移出：它当时占主仓内容的 75%，会把重心带偏）。
 
 **开工前两件**：
 

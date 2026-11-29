@@ -1,0 +1,59 @@
+// 打开 i2c5（m0 引脚）。
+//
+// ── 为什么需要 ──────────────────────────────────────────────────
+//   Armbian 的 overlay 目录里有 `rk3568-i2c4-m0.dtbo`，**但没有 i2c5 的**。
+//   而这块板子上 i2c5 是 **disabled** 的（实测 `/proc/device-tree/i2c@fe5e0000/status`）。
+//   HAT 上那个 IMU 很可能就挂在这条总线上（旧文档说 IMU 在 i2c4，但扫下来 i2c4 是空的）。
+//
+// ⭐ 好在**基础 dtb 里什么都不缺** —— i2c5 的节点在、pinmux 组也在，
+//    只差一句 `status = "okay"`。内核和驱动都现成。
+//
+// ── 怎么写的：照抄 Armbian 的 i2c4 ──────────────────────────────
+//   把 `rk3568-i2c4-m0.dtbo` 反编译出来（`dtc -I dtb -O dts`），逐字改成 i2c5：
+//
+//     __fixups__ {
+//         i2c4        = "/fragment@0:target:0";
+//         i2c4m0_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+//     };
+//                  ↓ 改成
+//     __fixups__ {
+//         i2c5        = "/fragment@0:target:0";
+//         i2c5m0_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+//     };
+//
+// ⭐ 这两个 label 已经核实过确实在基础 dtb 的 `__symbols__` 里：
+//       i2c5        = "/i2c@fe5e0000"
+//       i2c5m0_xfer = "/pinctrl/i2c5/i2c5m0-xfer"
+//   （基础 dtb 里还有个 `i2c5m1_xfer`，那是另一种引脚排法，我们用 m0。）
+//
+// ── 编译 ────────────────────────────────────────────────────────
+//     dtc -I dts -O dtb -o rk3566-i2c5-m0.dtbo rk3566-i2c5-m0.dts
+//
+// ── 怎么加载 ────────────────────────────────────────────────────
+//   放 `/boot/overlay-user/`，`armbianEnv.txt` 里加：
+//       user_overlays=rk3566-i2c5-m0
+
+/dts-v1/;
+
+/ {
+	metadata {
+		title = "Enable I2C5-M0";
+		compatible = "radxa,zero3";
+		category = "misc";
+		description = "Enable I2C5-M0 on the 40-pin header.";
+	};
+
+	fragment@0 {
+		target = <0xffffffff>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <0xffffffff>;
+		};
+	};
+
+	__fixups__ {
+		i2c5 = "/fragment@0:target:0";
+		i2c5m0_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+	};
+};

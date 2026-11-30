@@ -1,0 +1,49 @@
+// 打开 i2c5 —— **m1 引脚**（m0 那版的姊妹篇，见 rk3566-i2c5-m0.dts）
+//
+// ── 为什么要做 m1 这一版 ────────────────────────────────────────
+//   m0 版部署后，/dev/i2c-5 出来了，但 `i2cdetect -y 5` 扫出【每个地址都应答】——
+//   ⭐ 那不是"一百个设备"，那是【总线悬空】：m0 那对引脚在板上**没接东西**，
+//     悬空的总线读回来是浮动的值，于是每个地址看着都"有响应"。
+//   → 所以试 m1。
+//
+//   ⚠️ 注意 m0 / m1 是【同一控制器的两套引脚排法】，
+//      基础 dtb 里两个 pinctrl 组都在（见下），换哪套只是改 fixups 里一个词。
+//
+// ── 与 m0 版的唯一差别 ──────────────────────────────────────────
+//     i2c5m0_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+//     ↓
+//     i2c5m1_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+//
+//   两个 label 都核实过在基础 dtb 的 __symbols__ 里：
+//       i2c5m0_xfer = "/pinctrl/i2c5/i2c5m0-xfer"
+//       i2c5m1_xfer = "/pinctrl/i2c5/i2c5m1-xfer"
+//
+// ── 编译 / 加载 ────────────────────────────────────────────────
+//     dtc -I dts -O dtb -o rk3566-i2c5-m1.dtbo rk3566-i2c5-m1.dts
+//     cp 到 /boot/overlay-user/ ，armbianEnv.txt 里：
+//         user_overlays=rk3566-i2c5-m1        ← 只能有一个，m0/m1 二选一
+
+/dts-v1/;
+
+/ {
+	metadata {
+		title = "Enable I2C5-M1";
+		compatible = "radxa,zero3";
+		category = "misc";
+		description = "Enable I2C5-M1 on the 40-pin header (the m0 pins turned out to float).";
+	};
+
+	fragment@0 {
+		target = <0xffffffff>;
+		__overlay__ {
+			status = "okay";
+			pinctrl-names = "default";
+			pinctrl-0 = <0xffffffff>;
+		};
+	};
+
+	__fixups__ {
+		i2c5 = "/fragment@0:target:0";
+		i2c5m1_xfer = "/fragment@0/__overlay__:pinctrl-0:0";
+	};
+};

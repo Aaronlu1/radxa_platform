@@ -1,0 +1,16 @@
+[package]
+name = "servoprobe"
+version = "0.1.0"
+edition = "2021"
+description = "飞特（Feetech）总线探测：谁在这条线上"
+
+# ⚠️ 零外部依赖 —— 同 webd 的理由：第一个交叉编译要最干净，不碰 sysroot。
+#    波特率用 `stty` 设（std 里没有 termios，加 libc 会牵出别的），
+#    设完之后我们只管读写字节。
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

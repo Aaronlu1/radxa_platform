@@ -32,6 +32,11 @@ DEV="${BUS_DEV:-/dev/ttyS2}"
 BAUD="${BUS_BAUD:-1000000}"
 ID="${BUS_IMU_ID:-200}"
 OUT="${BUS_OUT:-/run/busd/imu.txt}"
+# ⭐ 舵机是**同一根总线上的邻居** —— 既然 busd 已经在读这条线，就顺手把它们也读上。
+#    ⚠️ 但**不能跟 IMU 一样 5 Hz**：15 台舵机读一轮是 15 次事务，
+#    半双工线上这就是在跟别人抢带宽。所以**每 N 个循环扫一次**（默认 0.5 Hz）。
+SERVOS="${BUS_SERVOS:-/run/busd/servos.txt}"
+SCAN_EVERY="${BUS_SCAN_EVERY:-10}"
 SLEEP="${BUS_SLEEP:-0.2}"
 SP="${BUS_SERVOPROBE:-/usr/local/bin/servoprobe}"
 
@@ -43,6 +48,7 @@ put() { printf '%s\n' "$1" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"; }
 err() { printf 'ts=%s ok=0 id=%s error=%s\n' "$(date +%s%3N)" "$ID" "$1" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"; }
 
 ok_once=0
+n=0
 while :; do
     line="$("$SP" imu "$DEV" "$BAUD" "$ID" 2>/dev/null || true)"
 
@@ -58,6 +64,17 @@ while :; do
                 err "$reason"
             fi ;;
     esac
+
+    # ── 每 SCAN_EVERY 个循环扫一次舵机（默认 0.5 Hz）──
+    n=$((n + 1))
+    if [ $((n % SCAN_EVERY)) -eq 0 ]; then
+        # ⚠️ 扫不到就【保留上一次】—— 和 IMU 那边一个规矩：
+        #    一次读不到不代表设备不在（总线上会撞、会超时）。ts 会变旧，页面据此显示新鲜度。
+        out="$("$SP" scan "$DEV" "$BAUD" 2>/dev/null || true)"
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out" > "$SERVOS.tmp" && mv "$SERVOS.tmp" "$SERVOS"
+        fi
+    fi
 
     sleep "$SLEEP"
 done

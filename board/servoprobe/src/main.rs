@@ -129,6 +129,31 @@ fn raw_exchange(f: &mut std::fs::File, pkt: &[u8]) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
+/// 舵机反馈区（`addr 0x38` 起）里**已经核实过**的那几个字段。
+///
+/// ⚠️ 只放核实过的：位置、电压、温度 ——
+///    位置对得上（写测试那次它跟着变）、电压落在 2S 窗口里、温度是室温量级，
+///    而且参考实现也写「电压 @62、温度 @63」（= 这里的偏移 6 / 7）。
+///    **其余字节还没核实，就不往里塞** —— 宁可少给，不要编。
+struct ServoFeedback {
+    pos: u16,
+    /// 单位 0.1 V
+    volt: u8,
+    /// °C
+    temp: u8,
+}
+
+fn servo_feedback(data: &[u8]) -> Option<ServoFeedback> {
+    if data.len() < 8 {
+        return None;
+    }
+    Some(ServoFeedback {
+        pos: u16_le(&data[0..2]),
+        volt: data[6],
+        temp: data[7],
+    })
+}
+
 /// 发一个包、收一次应答。返回 `(错误码, 数据)`。
 ///
 /// ⚠️ **重试是必要的**：这条总线上还挂着 15 个舵机，
@@ -281,6 +306,53 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+/// `scan`：把总线上的设备**逐个读一遍**，一台一行（给 `busd` 用）。
+///
+/// ⭐⭐ **不用先 PING** —— **能读出反馈本身就是"它在"的证明**。
+///    这样一趟省掉一半事务（15 台就是 15 次读，不是 15 ping + 15 读）。
+///    ⭐ 「读得到」比「ping 得到」还强：ping 只说"有个东西在那儿"，
+///      读出来的位置/电压/温度才说明**它是活的舵机**。
+///
+/// 输出（第一行是汇总，后面每台一行）：
+///   ts=<毫秒> asked=<问了几台> found=<应答几台>
+///   d=<ID> pos=<计数> volt=<0.1V> temp=<°C> status=<0x..>
+/// ⚠️ `status` 是**状态位图**（0 = 正常），不是错误编号 —— 见 `err_meaning`。
+fn do_scan(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
+    let ids: Vec<u8> = if rest.len() > 2 {
+        rest[2..].iter().filter_map(|s| s.parse().ok()).collect()
+    } else {
+        // 默认就是这块 HAT 上那 15 个舵机（10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）
+        let mut v: Vec<u8> = (10..=14).collect();
+        v.extend(20..=24);
+        v.extend(30..=34);
+        v
+    };
+
+    let mut lines = Vec::new();
+    let mut found = 0;
+    for &id in &ids {
+        let pkt = read_packet(id, 0x38, 15);
+        match transact(f, &pkt, id, 2) {
+            Some((err, data)) => match servo_feedback(&data) {
+                Some(fb) => {
+                    found += 1;
+                    lines.push(format!(
+                        "d={id} pos={} volt={} temp={} status=0x{err:02X}",
+                        fb.pos, fb.volt, fb.temp
+                    ));
+                }
+                // 应答了但数据不够 —— 不能算"在"（宁可说它不在，也别给半个数）
+                None => lines.push(format!("d={id} present=0 note=short-frame")),
+            },
+            None => lines.push(format!("d={id} present=0")),
+        }
+    }
+    println!("ts={} asked={} found={}", now_ms(), ids.len(), found);
+    for l in lines {
+        println!("{l}");
+    }
+}
+
 /// `imu`：读一次机身 IMU，打**一行 key=value**（给 `busd` 用，格式同 tofd/audiod）。
 ///
 /// ⭐ 为什么是"打一行"而不是"常驻"：协议和换算留在**这一个**工具里（能离线测），
@@ -342,7 +414,7 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" | "imu" => (sub, &args[2..]),
+        "read" | "poke" | "dump" | "imu" | "scan" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -378,6 +450,7 @@ fn main() {
         "poke" => do_poke(&mut f, &dev, &baud, rest),
         "dump" => do_dump(&mut f, &dev, &baud, rest),
         "imu" => do_imu(&mut f, &dev, &baud, rest),
+        "scan" => do_scan(&mut f, &dev, &baud, rest),
         _ => do_ping(&mut f, &dev, &baud, rest),
     }
 }
@@ -913,6 +986,21 @@ mod tests {
         let imu = BodyImu { gyro: [-28.0 * GYRO_RAD_PER_LSB, 0.0, 0.0], quat_xyz: [0.0; 3] };
         let dps = imu.gyro_magnitude() * 180.0 / std::f64::consts::PI;
         assert!(dps < 1.0, "静止读数应该远小于 1 °/s，实际 {dps}");
+    }
+
+    #[test]
+    fn 舵机反馈只取核实过的那几个字节() {
+        // 板上实测的那一帧：[145,6, 0,0, 0,0, 75, 30, 0, 0, 0, 145,6, 8,0]
+        let d = [
+            145u8, 6, 0, 0, 0, 0, 75, 30, 0, 0, 0, 145, 6, 8, 0,
+        ];
+        let fb = servo_feedback(&d).expect("15 字节应该解析得出来");
+        assert_eq!(fb.pos, 0x0691); // 1681
+        assert_eq!(fb.volt, 75); // 7.5 V（0.1 V 单位）
+        assert_eq!(fb.temp, 30); // 30 °C
+        // ⚠️ 短帧必须拒绝 —— 宁可说"它不在"，也不要给半个数
+        assert!(servo_feedback(&d[..7]).is_none());
+        assert!(servo_feedback(&[]).is_none());
     }
 
     #[test]

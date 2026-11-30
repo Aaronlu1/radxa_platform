@@ -49,6 +49,17 @@ const AUDIO_WAV: &str = "/run/audiod/last.wav";
 /// 以后要做"3 秒 / 10 秒"只是改这里 + 多个按钮。
 const REC_SECS: u32 = 5;
 
+/// 摄像头：camd 抓的那一帧（原始 NV12）+ 一行状态。见 board/camd/camd.sh。
+const CAM_FRAME: &str = "/run/camd/frame.nv12";
+const CAM_STATUS_FILE: &str = "/run/camd/status.txt";
+/// 和 webd 的请求文件同一个目录（webd 只写自己家）—— 见 AUDIO_REQ 的注释。
+const CAM_REQ: &str = "/run/webd/cam-req";
+
+/// ⭐ 判据阈值：Y 平面**空间方差**小于这个数，就认为"画面里没有结构"。
+/// 一片死黑/死白的方差 ≈ 0；真实场景通常几百以上。
+/// ⚠️ 它只能说明"没成一团死色"，**不能说明画面是对的** —— 所以图也要画出来给人看。
+const CAM_FLAT_VAR: f64 = 25.0;
+
 /// 机身 IMU —— 由 **busd**（舵机/IMU 总线守护）写。格式见 board/busd/busd.sh。
 ///
 /// ⭐ **为什么是"读文件"而不是 webd 自己去开 /dev/ttyS2**：
@@ -56,6 +67,10 @@ const REC_SECS: u32 = 5;
 ///    以后发动作指令必须有人独占它。所以让 busd 当那个人，webd 保持
 ///    **只读文件、不碰设备、不起子进程** —— 这条线没破。
 const BUS_IMU_FILE: &str = "/run/busd/imu.txt";
+
+/// 舵机扫描结果（busd 写的）。⭐ 舵机和机身 IMU **同一条总线** ——
+/// 既然 busd 已经在读这条线了，就顺手把 15 台舵机也读上（低频率，别抢带宽）。
+const SERVOS_FILE: &str = "/run/busd/servos.txt";
 /// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
@@ -159,6 +174,20 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_debug();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
+        // ── 局部刷新用的两个"片段"接口 ──
+        // ⭐⭐ 为什么是 **HTML 片段**而不是 JSON：
+        //    渲染逻辑已经在服务端了（Panel → HTML）。返回片段 = **同一份渲染代码**，
+        //    浏览器那边只要 `innerHTML = 返回值`，**不用在手写 JSON 解析 + 客户端模板**，
+        //    也不会出现"服务端渲染的和 JS 渲染的对不上"这种漂移。
+        //    （而且 webd 零依赖：手写 JSON 还得自己做转义，容易出洞。）
+        "/api/work" => {
+            let body = render_work_rows();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/api/debug" => {
+            let body = render_debug_cards();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
         "/log" => {
             let body = render_log_fragment();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
@@ -170,6 +199,9 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
         "/rec" => action_rec(&mut s),
         "/play" => action_play(&mut s),
         "/rec.wav" => serve_wav(&mut s),
+        // ── 摄像头 ──
+        "/cam" => action_cam(&mut s),
+        "/cam.bmp" => serve_cam_bmp(&mut s),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
     }
 }
@@ -180,15 +212,34 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Re
 
 /// 回一段**二进制**（WAV 用）。和 respond 的区别只有一处：长度算的是**字节**不是字符。
 fn respond_bytes(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_bytes_ttl(s, code, ctype, body, 0)
+}
+
+/// 同上，但可以给一个缓存时间。
+/// ⭐ **摄像头那帧需要它**：URL 里带着 `?t=<毫秒>`，同一帧的内容**永远不会变** ——
+///    所以让它缓存住，否则每次刷新都要重传 300 KB。
+///    ⚠️ 别的接口一律 `no-store`（那些是"当前状态"，缓存了就成假的了）。
+fn respond_bytes_ttl(
+    s: &mut TcpStream,
+    code: u16,
+    ctype: &str,
+    body: &[u8],
+    ttl_secs: u32,
+) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         404 => "Not Found",
         _ => "OK",
     };
+    let cache = if ttl_secs == 0 {
+        "no-store".to_string()
+    } else {
+        format!("max-age={ttl_secs}")
+    };
     write!(
         s,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: {cache}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     s.write_all(body)?;
@@ -537,9 +588,14 @@ fn request_line(cmd: &str, ts_ms: i64) -> String {
 /// ⚠️ **原子**（先写临时文件再 rename）：audiod 每 0.25 秒在读这个文件，
 ///    不能让它读到写了一半的行。
 fn write_request(line: &str) -> std::io::Result<()> {
-    let tmp = format!("{AUDIO_REQ}.tmp");
+    write_request_to(AUDIO_REQ, line)
+}
+
+/// 同上，指定"命令寄存器"是哪一个 —— 现在有两个：音频、摄像头。
+fn write_request_to(path: &str, line: &str) -> std::io::Result<()> {
+    let tmp = format!("{path}.tmp");
     fs::write(&tmp, format!("{line}\n"))?;
-    fs::rename(&tmp, AUDIO_REQ)
+    fs::rename(&tmp, path)
 }
 
 /// 动作页：干完自动跳回首页。
@@ -605,6 +661,43 @@ fn action_play(s: &mut TcpStream) -> std::io::Result<()> {
         "把最近录的那一段从扬声器放出来。⚠️ <b>这一段只有机器边上的人听得到</b> —— 你要听请点「下载」。",
         10,
     )
+}
+
+/// 抓一帧（把请求写进 camd 的命令寄存器）。
+fn action_cam(s: &mut TcpStream) -> std::io::Result<()> {
+    let body = match write_request_to(CAM_REQ, &format!("ts={} cmd=snap", now_ms())) {
+        Ok(()) => render_action(
+            "📷 正在抓帧…",
+            "抓完这一页会自己更新（新帧带新的时间戳，图会跟着换）。",
+            5,
+        ),
+        Err(e) => render_action(
+            "⚠️ 请求没发出去",
+            &format!("写不了 <code>{CAM_REQ}</code>：{}", html_escape(&e.to_string())),
+            8,
+        ),
+    };
+    respond(s, 200, "text/html; charset=utf-8", &body)
+}
+
+/// 把摄像头那一帧的 **Y 平面**当灰度图回出去。
+/// ⭐ 缓存 60 秒：URL 里带 `?t=<毫秒>`，同一帧内容不变 —— 不缓存就是每次刷新重传 300 KB。
+fn serve_cam_bmp(s: &mut TcpStream) -> std::io::Result<()> {
+    let st = fs::read_to_string(CAM_STATUS_FILE)
+        .ok()
+        .and_then(|raw| cam_status_parse(raw.lines().next().unwrap_or("")));
+    let (w, h) = match &st {
+        Some(s) if s.w > 0 && s.h > 0 => (s.w, s.h),
+        _ => (640, 480),
+    };
+    match fs::read(CAM_FRAME) {
+        Ok(f) if f.len() >= w * h => {
+            let bmp = nv12_y_to_bmp(&f[..w * h], w, h);
+            respond_bytes_ttl(s, 200, "image/bmp", &bmp, 60)
+        }
+        Ok(_) => respond(s, 404, "text/plain; charset=utf-8", "帧是空的\n"),
+        Err(_) => respond(s, 404, "text/plain; charset=utf-8", "还没有抓过帧\n"),
+    }
 }
 
 /// 把录音当二进制回出去。⚠️ 它和别的路由一样**在鉴权之后** —— 录音不是公开的。
@@ -937,15 +1030,18 @@ impl State {
 
 /// 面板里的一行：标签 + 值（+ 可选的行内说明）。
 struct Row {
-    label: &'static str,
+    /// ⚠️ 用 `String` 不用 `&'static str` —— 有些标签是**算出来的**（比如 "ID 10"）。
+    ///    早先为了塞进 &'static 用过 `Box::leak`，那是**每次刷新漏一批内存**，
+    ///    在一个每几秒重画一次的页面上就是慢性泄漏。
+    label: String,
     value: String,
     state: Option<State>,
     hint: Option<&'static str>,
 }
 
 impl Row {
-    fn new(label: &'static str, value: String) -> Row {
-        Row { label, value, state: None, hint: None }
+    fn new(label: impl Into<String>, value: String) -> Row {
+        Row { label: label.into(), value, state: None, hint: None }
     }
     fn st(mut self, s: State) -> Row {
         self.state = Some(s);
@@ -1327,16 +1423,343 @@ fn panel_body_imu() -> Panel {
     }
 }
 
+/// 把 NV12 的 **Y 平面**写成 **8 位灰度 BMP**。
+///
+/// ⭐ 为什么是 BMP 不是 PNG：PNG 要 DEFLATE（zlib），而 webd 是**零依赖**的 ——
+///    为了一张灰度图自己实现一遍压缩不值得。BMP 8 位 + 灰度调色板
+///    就是"54 字节文件头 + 1024 字节调色板 + 裸像素"，浏览器原生就认。
+///    **够用、且一个依赖都不加。**
+///
+/// ⚠️ 两处格式上的坑：① 每行要 **4 字节对齐**（补 0）；② BMP 是**自下而上**存的。
+fn nv12_y_to_bmp(y: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let row = (w + 3) & !3; // 4 字节对齐
+    let pix = row * h;
+    let mut out = Vec::with_capacity(1078 + pix);
+    // ── BITMAPFILEHEADER ──
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + 1024 + pix) as u32).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(54u32 + 1024).to_le_bytes()); // 像素数据偏移
+    // ── BITMAPINFOHEADER ──
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // 正 = 自下而上
+    out.extend_from_slice(&1u16.to_le_bytes()); // 平面数
+    out.extend_from_slice(&8u16.to_le_bytes()); // 每像素 8 位
+    out.extend_from_slice(&0u32.to_le_bytes()); // 不压缩
+    out.extend_from_slice(&(pix as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes()); // 2835 px/m = 72 dpi
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&256u32.to_le_bytes()); // 调色板 256 色
+    out.extend_from_slice(&256u32.to_le_bytes());
+    // ── 灰度调色板：第 i 项就是 (i,i,i,0) ──
+    for i in 0..256u32 {
+        out.extend_from_slice(&[i as u8, i as u8, i as u8, 0]);
+    }
+    // ── 像素（自下而上）──
+    for y0 in (0..h).rev() {
+        let s = y0 * w;
+        out.extend_from_slice(&y[s..s + w]);
+        out.resize(out.len() + (row - w), 0); // 行尾补齐
+    }
+    out
+}
+
+/// 摄像头状态（camd 写的一行）。
+#[derive(Default)]
+struct CamStatus {
+    ts_ms: i64,
+    state: String,
+    ok: Option<bool>,
+    w: usize,
+    h: usize,
+    bytes: u64,
+    mean: f64,
+    var: f64,
+    error: String,
+    note: String,
+    gain: u32,
+    exp: u32,
+    tries: u32,
+}
+
+fn cam_status_parse(line: &str) -> Option<CamStatus> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut s = CamStatus::default();
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => s.ts_ms = v.parse().unwrap_or(0),
+            "state" => s.state = v.to_string(),
+            "ok" => s.ok = Some(v == "1"),
+            "w" => s.w = v.parse().unwrap_or(0),
+            "h" => s.h = v.parse().unwrap_or(0),
+            "bytes" => s.bytes = v.parse().unwrap_or(0),
+            "mean" => s.mean = v.parse().unwrap_or(0.0),
+            "var" => s.var = v.parse().unwrap_or(0.0),
+            "error" => s.error = v.to_string(),
+            "note" => s.note = v.to_string(),
+            "gain" => s.gain = v.parse().unwrap_or(0),
+            "exp" => s.exp = v.parse().unwrap_or(0),
+            "tries" => s.tries = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if s.state.is_empty() {
+        return None;
+    }
+    Some(s)
+}
+
+/// 摄像头面板。
+fn panel_camera() -> Panel {
+    // 传感器认没认：看 sysfs 里有没有那个 v4l 节点（这是"最外面一层"，够了吗？不够，
+    // 所以下面还有【抓帧 + 方差】那条真判据）。
+    let sensor = fs::read_dir("/sys/class/video4linux")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .any(|e| {
+                    fs::read_to_string(e.path().join("name"))
+                        .map(|n| n.contains("imx219"))
+                        .unwrap_or(false)
+                })
+        })
+        .unwrap_or(false);
+
+    let st = fs::read_to_string(CAM_STATUS_FILE)
+        .ok()
+        .and_then(|raw| cam_status_parse(raw.lines().next().unwrap_or("")));
+
+    let (state, summary) = match &st {
+        None => (State::Muted, "无数据".into()),
+        Some(s) if s.state == "capturing" => (State::Busy, "正在抓帧…".into()),
+        Some(s) if s.ok == Some(false) => (State::Critical, format!("抓帧失败：{}", s.error)),
+        Some(s) if s.ok == Some(true) && s.var < CAM_FLAT_VAR => (
+            State::Warning,
+            format!("{}×{} · 画面一片纯色（方差 {:.0}）", s.w, s.h, s.var),
+        ),
+        Some(s) if s.ok == Some(true) => (
+            State::Good,
+            format!("{}×{} · 有画面结构（方差 {:.0}）", s.w, s.h, s.var),
+        ),
+        Some(_) => (State::Muted, "还没抓过帧".into()),
+    };
+
+    let age = st.as_ref().map(|s| ago_text(s.ts_ms, now_ms())).unwrap_or_default();
+    let rows = vec![
+        Row::new("传感器", if sensor { "imx219 认了".into() } else { "没认出来".into() })
+            .st(if sensor { State::Good } else { State::Critical })
+            .hint("i2c-2 @0x10"),
+        Row::new(
+            "上次抓帧",
+            match &st {
+                Some(s) if s.state == "capturing" => "正在抓…".into(),
+                Some(s) if s.ok == Some(true) => format!("{}×{} · {} KB · {}", s.w, s.h, s.bytes / 1024, age),
+                Some(s) if s.ok == Some(false) => format!("失败（{}）· {}", s.error, age),
+                Some(s) => format!("{} · {}", s.note, age),
+                None => "—".into(),
+            },
+        ),
+        Row::new(
+            "亮度均值",
+            st.as_ref().map(|s| format!("{:.0} / 255", s.mean)).unwrap_or_else(|| "—".into()),
+        ),
+        Row::new(
+            "画面结构（方差）",
+            st.as_ref().map(|s| format!("{:.0}", s.var)).unwrap_or_else(|| "—".into()),
+        )
+        .st(match &st {
+            Some(s) if s.ok == Some(true) && s.var < CAM_FLAT_VAR => State::Warning,
+            Some(s) if s.ok == Some(true) => State::Good,
+            _ => State::Muted,
+        })
+        .hint("≈0 = 一片死色"),
+        Row::new(
+            "增益 / 曝光",
+            match &st {
+                // ⚠️ 这台没跑 3A（rkaiq），所以这两个数是 camd **爬阶梯**试出来的
+                Some(s) if s.gain > 0 => format!("{} / {} · 试了 {} 档", s.gain, s.exp, s.tries),
+                _ => "—".into(),
+            },
+        )
+        .hint("⚠️ 没有自动曝光"),
+    ];
+
+    // ⭐ 把图**画出来** —— 平台的意义就是"看得见"。
+    //    URL 里带 ts，所以内容不变的帧可以缓存（不然每次刷新都重传 300 KB）。
+    let body = match &st {
+        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => Some(format!(
+            "<img class=\"cam\" src=\"/cam.bmp?t={}\" alt=\"摄像头抓的一帧（灰度）\">",
+            s.ts_ms
+        )),
+        _ => None,
+    };
+
+    Panel {
+        title: "摄像头（imx219 + ISP）",
+        bus: "i2c-2",
+        state,
+        summary,
+        rows,
+        actions: vec![Action {
+            label: "📷 抓一帧",
+            href: "/cam".into(),
+            on: st.as_ref().map(|s| s.state != "capturing").unwrap_or(true),
+        }],
+        body,
+        note: Some("判据：方差≈0 = 没成像；但方差大也不等于画面对 —— 还要看图"),
+    }
+}
+
+/// 一台舵机的一行实测。
+struct ServoRow {
+    id: u8,
+    present: bool,
+    pos: u16,
+    /// 0.1 V
+    volt: u8,
+    temp: u8,
+    status: u8,
+}
+
+/// 解析 busd 写的舵机扫描结果。第一行是汇总，后面每台一行：
+///   ts=<毫秒> asked=<问了> found=<答了>
+///   d=<ID> pos=<计数> volt=<0.1V> temp=<°C> status=<0x..>
+///   d=<ID> present=0                       ← 没应答
+fn servos_parse(text: &str) -> (i64, u32, u32, Vec<ServoRow>) {
+    let mut ts = 0i64;
+    let mut asked = 0u32;
+    let mut found = 0u32;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut kv = std::collections::HashMap::new();
+        for tok in line.split_whitespace() {
+            if let Some((k, v)) = tok.split_once('=') {
+                kv.insert(k, v);
+            }
+        }
+        if let Some(d) = kv.get("d") {
+            let id: u8 = d.parse().unwrap_or(0);
+            let present = kv.get("present").map(|v| *v != "0").unwrap_or(true);
+            out.push(ServoRow {
+                id,
+                present,
+                pos: kv.get("pos").and_then(|v| v.parse().ok()).unwrap_or(0),
+                volt: kv.get("volt").and_then(|v| v.parse().ok()).unwrap_or(0),
+                temp: kv.get("temp").and_then(|v| v.parse().ok()).unwrap_or(0),
+                status: kv
+                    .get("status")
+                    .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0),
+            });
+        } else {
+            ts = kv.get("ts").and_then(|v| v.parse().ok()).unwrap_or(ts);
+            asked = kv.get("asked").and_then(|v| v.parse().ok()).unwrap_or(asked);
+            found = kv.get("found").and_then(|v| v.parse().ok()).unwrap_or(found);
+        }
+    }
+    (ts, asked, found, out)
+}
+
 fn panel_servo_bus() -> Panel {
+    let text = fs::read_to_string(SERVOS_FILE).ok();
+    let parsed = text.as_deref().map(servos_parse);
+    let (ts, asked, found, rows_raw) = match parsed {
+        Some(v) => v,
+        None => {
+            return Panel {
+                title: "舵机总线（15 舵机）",
+                bus: "ttyS2",
+                state: State::Muted,
+                summary: "无数据".into(),
+                rows: vec![],
+                actions: vec![],
+                body: None,
+                note: Some("busd 起了吗？（systemctl status busd）"),
+            }
+        }
+    };
+
+    let present: Vec<&ServoRow> = rows_raw.iter().filter(|r| r.present).collect();
+    let volts: Vec<u8> = present.iter().map(|r| r.volt).collect();
+    let max_temp = present.iter().map(|r| r.temp).max().unwrap_or(0);
+    let vmin = volts.iter().min().copied().unwrap_or(0);
+    let vmax = volts.iter().max().copied().unwrap_or(0);
+    let bad: Vec<&ServoRow> = present.iter().copied().filter(|r| r.status != 0).collect();
+
+    let missing = asked.saturating_sub(found);
+    let (state, summary) = if asked == 0 {
+        (State::Muted, "无数据".into())
+    } else if missing > 0 {
+        (
+            State::Critical,
+            format!("{found}/{asked} 在 —— 缺 {missing} 台"),
+        )
+    } else if !bad.is_empty() {
+        (
+            State::Warning,
+            format!("{found}/{asked} 在 · {} 台报状态位", bad.len()),
+        )
+    } else if vmin > 0 && vmin < 60 {
+        // ⚠️ 4.0–8.4 V 是这颗 HD1910 的固件窗口（EEPROM 里读出来的）—— 低于 6.0 V 就该警觉
+        (State::Warning, format!("{found}/{asked} 在 · 电压偏低 {:.1} V", vmin as f64 / 10.0))
+    } else {
+        (
+            State::Good,
+            format!(
+                "{found}/{asked} 在 · {:.1}–{:.1} V · 最高 {max_temp} °C",
+                vmin as f64 / 10.0,
+                vmax as f64 / 10.0
+            ),
+        )
+    };
+
+    // 调试模式：**每台一行** —— 调试平台就该能一台一台看
+    let mut rows = vec![
+        Row::new("在 / 问", format!("{found}/{asked}"))
+            .st(if missing == 0 { State::Good } else { State::Critical }),
+        Row::new(
+            "电压",
+            if present.is_empty() {
+                "—".into()
+            } else {
+                format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
+            },
+        ),
+        Row::new("最高温度", format!("{max_temp} °C"))
+            .st(if max_temp >= 60 { State::Warning } else { State::Good }),
+        Row::new("数据新鲜度", ago_text(ts, now_ms())),
+    ];
+    for r in &rows_raw {
+        let label = format!("ID {}", r.id);
+        if !r.present {
+            rows.push(Row::new(label, "没应答".into()).st(State::Critical));
+            continue;
+        }
+        rows.push(
+            Row::new(
+                label,
+                format!("pos {} · {:.1} V · {} °C", r.pos, r.volt as f64 / 10.0, r.temp),
+            )
+            .st(if r.status == 0 { State::Good } else { State::Warning }),
+        );
+    }
+
     Panel {
         title: "舵机总线（15 舵机）",
         bus: "ttyS2",
-        state: State::Muted,
-        summary: "⏳ 未接入持续采集".into(),
-        rows: vec![],
+        state,
+        summary,
+        rows,
         actions: vec![],
         body: None,
-        note: Some("上次实测（2026-11-30）：16 个设备全在 · 电压 7.5 V · 温度 30 °C"),
+        note: Some("读得到反馈 = 它在（不用先 ping）；15 台和机身 IMU 同一条线"),
     }
 }
 
@@ -1345,6 +1768,7 @@ fn build_panels() -> Vec<Panel> {
         panel_soc(),
         panel_accel(),
         panel_audio(),
+        panel_camera(),
         panel_head_imu(),
         panel_tof(),
         panel_body_imu(),
@@ -1371,6 +1795,9 @@ h1{font-size:14px;margin:0;font-weight:600}
 .tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
 .tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
 .tabs a.on{background:var(--surface);color:var(--ink)}
+.rate{color:var(--ink2);font-size:11px}
+.rate select{background:var(--surface);color:var(--ink);border:1px solid var(--border);
+ border-radius:6px;padding:3px 5px;font-size:11px;font-family:inherit}
 /* 状态：色 + 图标 + 文字，三重编码 */
 .dot{display:inline-flex;justify-content:center;width:13px;font-size:12px}
 .good{color:var(--good)}.warning{color:var(--warning)}
@@ -1415,6 +1842,9 @@ h1{font-size:14px;margin:0;font-weight:600}
 .meter{height:10px;background:var(--plane);border:1px solid var(--border);border-radius:5px;
  overflow:hidden;max-width:296px;margin:8px 0 2px}
 .meter i{display:block;height:100%;background:#519ced}
+/* 摄像头那一帧：灰度图，宽度撑满卡片、不拉变形 */
+.cam{display:block;width:100%;max-width:296px;height:auto;margin:9px 0 2px;
+ border:1px solid var(--border);border-radius:8px;background:var(--plane)}
 details{margin-top:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
 summary{cursor:pointer;padding:8px 12px;font-size:11px;color:var(--ink2)}
 details pre{margin:0;padding:0 12px 12px;max-height:50vh;overflow:auto;font-size:11px;
@@ -1430,34 +1860,106 @@ enum Mode {
     Debug,
 }
 
+/// 页面上那段 JS。
+///
+/// ⭐⭐ **为什么不再用整页刷新（`<meta refresh>`）**：
+///    ① 整页刷新会**打断阅读、丢滚动位置**，日志还会跳；
+///    ② 更讨厌的是 —— **点一个按钮（比如"录音"）跳走再回来，页面就回到初始态**
+///       （用户的原话："我点某个按钮，一刷新就会回到初始态"）。
+///    → 所以改成：**局部换内容**（`innerHTML` 换掉那一块），页面不动。
+///      ⭐ 而且按钮也走 fetch 触发，**不跳页**，所以模式和滚动位置都留着。
+///
+/// ⚠️ 它是**原生 JS、无依赖**（同 webd 的零依赖原则）：只用 fetch + innerHTML。
+///    没有 JS 时页面**仍然是完整的**（服务端渲染好的），只是不会自动更新 ——
+///    按钮还是普通链接，照常能用。
+const JS: &str = r#"
+(function () {
+  var el = document.getElementById('live');
+  var api = el.dataset.api;            // 当前模式对应的片段接口
+  var timer = null;
+
+  // ⭐ 默认值由服务端注入（WEB_DEFAULT_RATE）—— 一个数只有一处定义，
+  //    不会出现"服务端以为是 5 秒、JS 里写死 3 秒"这种对不上。
+  function rate() {
+    var d = window.WEB_DEFAULT_RATE || 5;
+    return +(localStorage.getItem('webd.rate') || d);
+  }
+
+  function tick() {
+    fetch(api, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (t) { if (t !== null) el.innerHTML = t; })
+      .catch(function () { /* 板子忙/断线：这一拍不更新，下一拍再来 */ });
+  }
+
+  function schedule() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(tick, rate() * 1000);
+  }
+
+  window.setRate = function (v) {
+    localStorage.setItem('webd.rate', v);
+    schedule();
+  };
+
+  // ⭐ 动作按钮：fetch 触发 + 立刻刷一次，**不跳页**（跳页 = 回到初始态）
+  window.act = function (a) {
+    fetch(a.getAttribute('href'), { cache: 'no-store' })
+      .then(function () { setTimeout(tick, 400); });
+    return false;
+  };
+
+  var sel = document.getElementById('rate');
+  if (sel) sel.value = String(rate());
+  schedule();
+  // 先等页面画完再开始轮询，避免一上来就抢带宽
+  window.addEventListener('load', function () { setTimeout(tick, 200); });
+})();
+"#;
+
 fn page_shell(mode: Mode, inner: &str) -> String {
     let host = html_escape(&read_trim("/etc/hostname"));
     let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
-    let (w_on, d_on) = match mode {
-        Mode::Work => (" class=\"on\"", ""),
-        Mode::Debug => ("", " class=\"on\""),
+    let (w_on, d_on, api) = match mode {
+        Mode::Work => (" class=\"on\"", "", "/api/work"),
+        Mode::Debug => ("", " class=\"on\"", "/api/debug"),
     };
-    let mut h = String::with_capacity(4096 + inner.len());
+    let mut h = String::with_capacity(8192 + inner.len());
     h.push_str("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
-    // ⭐ 现在还是整页刷新（局部刷新是下一步）—— 工作模式慢一点没关系。
+    // ⚠️ 这里【故意没有】meta refresh —— 整页刷新已经换掉了，见 JS 那段注释
     h.push_str(&format!(
-        "<meta http-equiv=\"refresh\" content=\"{REFRESH_SECS}\">\n<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
+        "<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
     ));
     h.push_str(&format!(
         "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
          <span class=\"spacer\"></span>\
+         <label class=\"rate\">刷新 <select id=\"rate\" onchange=\"setRate(this.value)\">\
+           <option value=\"1\">1 秒</option><option value=\"2\">2 秒</option>\
+           <option value=\"5\">5 秒</option><option value=\"10\">10 秒</option>\
+           <option value=\"30\">30 秒</option></select></label>\
          <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav></header>\n"
     ));
-    h.push_str(inner);
+    // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
+    h.push_str(&format!("<div id=\"live\" data-api=\"{api}\">\n{inner}\n</div>\n"));
+    h.push_str(
+        "<footer>局域网明文（Basic 认证）· 别暴露到公网\
+         <noscript> · ⚠️ 没开 JS：页面不会自动更新，手动刷新即可</noscript></footer>\n",
+    );
     h.push_str(&format!(
-        "\n<footer>每 {REFRESH_SECS} 秒整页刷新 · 局域网明文（Basic 认证）· 别暴露到公网</footer>\n</div></body></html>"
+        "<script>window.WEB_DEFAULT_RATE={REFRESH_SECS};</script>\n<script>{JS}</script>\n"
     ));
+    h.push_str("</div></body></html>");
     h
 }
 
 /// **工作模式**：每模块一行，一屏看完 —— 只回答"这台机器现在正不正常"。
 fn render_work() -> String {
+    page_shell(Mode::Work, &render_work_rows())
+}
+
+/// 工作模式那几行的**片段**（局部刷新换的就是这一块）。
+fn render_work_rows() -> String {
     let panels = build_panels();
     let mut rows = String::new();
     for p in &panels {
@@ -1477,11 +1979,23 @@ fn render_work() -> String {
             val = html_escape(&p.summary),
         ));
     }
-    page_shell(Mode::Work, &format!("<div class=\"work\">\n{rows}</div>"))
+    format!("<div class=\"work\">\n{rows}</div>")
 }
 
 /// **调试模式**：卡片 + 原始值 + 判据 + 动作 —— 独立测任何一个模块。
 fn render_debug() -> String {
+    let log = format!(
+        "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
+         <pre>{}</pre></details>",
+        html_escape(&tail(SYSLOG, LOG_LINES))
+    );
+    // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
+    //    它只在打开页面时抓一次，要看新的就手动刷。
+    page_shell(Mode::Debug, &format!("{}\n{log}", render_debug_cards()))
+}
+
+/// 调试模式那几张卡片的**片段**（不含日志）。
+fn render_debug_cards() -> String {
     let panels = build_panels();
     let mut cards = String::new();
     for p in &panels {
@@ -1502,7 +2016,7 @@ fn render_debug() -> String {
             };
             rows.push_str(&format!(
                 "<div class=\"row\"><span class=\"k\">{}</span><span class=\"v\">{}{}{}</span></div>",
-                html_escape(r.label),
+                html_escape(&r.label),
                 dot,
                 html_escape(&r.value),
                 hint
@@ -1513,7 +2027,13 @@ fn render_debug() -> String {
             .iter()
             .map(|a| {
                 if a.on {
-                    format!("<a class=\"btn\" href=\"{}\">{}</a>", a.href, a.label)
+                    // ⭐ onclick=act(...) 走 fetch、**不跳页** ——
+                    //    跳页会把模式/滚动位置全丢掉（用户点出来的那个问题）。
+                    //    href 留着当无 JS 的退路。
+                    format!(
+                        "<a class=\"btn\" href=\"{}\" onclick=\"return act(this)\">{}</a>",
+                        a.href, a.label
+                    )
                 } else {
                     format!("<span class=\"btn off\">{}</span>", a.label)
                 }
@@ -1545,15 +2065,11 @@ fn render_debug() -> String {
             stext = p.state.text(),
         ));
     }
-    let log = format!(
-        "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
-         <pre>{}</pre></details>",
-        html_escape(&tail(SYSLOG, LOG_LINES))
-    );
-    page_shell(
-        Mode::Debug,
-        &format!("<div class=\"grid\">\n{cards}</div>\n{log}"),
-    )
+    // ⚠️ 这里**只返回卡片**，不套 page_shell —— 它是给局部刷新用的片段。
+    //    （踩过：改名时把原来的 page_shell 调用留在里面了，于是
+    //      `/api/debug` 每次返回**整页**，而 JS 把整页塞进 #live ——
+    //      页面上就出现了两个页头。**"片段"和"整页"必须泾渭分明。**）
+    format!("<div class=\"grid\">\n{cards}</div>")
 }
 
 fn render_log_fragment() -> String {
@@ -1893,6 +2409,112 @@ mod tests {
             assert!(
                 titles.iter().any(|t| t.contains(want)),
                 "面板里少了「{want}」：{titles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 解析舵机扫描结果() {
+        let t = "ts=1796055000000 asked=3 found=2\n\
+                 d=10 pos=1474 volt=75 temp=30 status=0x08\n\
+                 d=11 pos=2000 volt=74 temp=29 status=0x00\n\
+                 d=12 present=0";
+        let (ts, asked, found, rows) = servos_parse(t);
+        assert_eq!(ts, 1796055000000);
+        assert_eq!((asked, found), (3, 2));
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].present);
+        assert_eq!(rows[0].pos, 1474);
+        assert_eq!(rows[0].volt, 75);
+        assert_eq!(rows[0].status, 0x08); // ⚠️ 状态位是十六进制
+        assert!(!rows[2].present, "present=0 要认成不在");
+        // ⚠️ 缺一台必须看得出来 —— 少报一台比多报一台危险得多
+        assert_eq!(asked - found, 1);
+    }
+
+    #[test]
+    fn 舵机扫描_空的和残缺的() {
+        let (ts, asked, found, rows) = servos_parse("");
+        assert_eq!((ts, asked, found), (0, 0, 0));
+        assert!(rows.is_empty());
+        // 只有汇总行、没有设备行：不能崩，也不能编出设备
+        let (_, asked, _, rows) = servos_parse("ts=1 asked=15 found=0");
+        assert_eq!(asked, 15);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn 灰度_bmp_的头和大小都对() {
+        // 造一个 4×2 的小图：像素 [10,20,30,40 / 50,60,70,80]
+        let y: Vec<u8> = vec![10, 20, 30, 40, 50, 60, 70, 80];
+        let b = nv12_y_to_bmp(&y, 4, 2);
+        assert_eq!(&b[0..2], b"BM", "要 BM 开头");
+        // 大小 = 14 文件头 + 40 DIB + 1024 调色板 + 4×2 像素（4 已对齐）
+        assert_eq!(b.len(), 54 + 1024 + 8);
+        assert_eq!(u32::from_le_bytes([b[2], b[3], b[4], b[5]]) as usize, b.len());
+        assert_eq!(u16::from_le_bytes([b[28], b[29]]), 8, "每像素 8 位");
+        assert_eq!(i32::from_le_bytes([b[18], b[19], b[20], b[21]]), 4, "宽");
+        assert_eq!(i32::from_le_bytes([b[22], b[23], b[24], b[25]]), 2, "高");
+        // ⚠️ 自下而上：最后一行像素先存
+        assert_eq!(&b[54 + 1024..], &[50, 60, 70, 80, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn 灰度_bmp_行要四字节对齐() {
+        // 宽 3 → 每行要补 1 个字节到 4
+        let y: Vec<u8> = vec![1, 2, 3, 4, 5, 6];
+        let b = nv12_y_to_bmp(&y, 3, 2);
+        assert_eq!(b.len(), 54 + 1024 + 4 * 2, "行要补齐到 4 的倍数");
+        // 补的那个字节是 0
+        assert_eq!(&b[54 + 1024..], &[4, 5, 6, 0, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn 解析摄像头状态那行() {
+        let s = cam_status_parse("ts=1796 state=idle ok=1 w=640 h=480 bytes=460800 mean=87 var=1204")
+            .expect("应该解析成功");
+        assert_eq!(s.state, "idle");
+        assert_eq!((s.w, s.h), (640, 480));
+        assert_eq!(s.bytes, 460800);
+        assert_eq!(s.var, 1204.0);
+        assert_eq!(s.ok, Some(true));
+        assert!(cam_status_parse("").is_none());
+        assert!(cam_status_parse("   ").is_none());
+        // 没有 state 就是残缺的一行，不能当成"空闲"
+        assert!(cam_status_parse("ts=1 ok=1").is_none());
+    }
+
+    #[test]
+    fn 摄像头方差判据_死色和真画面要分开() {
+        // ⭐ 判据：Y 平面空间方差 —— "节点在"不算数，"有结构"才算
+        let flat = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 var=0.4").unwrap();
+        assert!(flat.var < CAM_FLAT_VAR, "一片纯色要落进「没成像」那一档");
+        let real = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 var=1204").unwrap();
+        assert!(real.var >= CAM_FLAT_VAR, "真实场景要落进「有结构」那一档");
+    }
+
+    /// ⭐⭐ 这条是给一个**真踩过的坑**立的碑：
+    /// 改名时把原来的 `page_shell(...)` 留在了片段函数里，于是：
+    ///   `/api/debug` → 返回**整页** → JS 把整页塞进 `#live`
+    ///   → 页面上出现**两个页头**，而且每次刷新又套一层。
+    /// ⚠️ 这类"片段/整页混了"的 bug **不会报错**，只会越长越歪 ——
+    ///    所以用测试钉住：片段里不许有 `<html>`/`<header>`。
+    #[test]
+    fn 片段接口只能给片段_不许带整页的壳() {
+        let cards = render_debug_cards();
+        assert!(cards.contains("<section class=\"card\""), "该有卡片");
+        for bad in ["<!doctype", "<html", "<header", "id=\"live\"", "<style"] {
+            assert!(
+                !cards.to_lowercase().contains(&bad.to_lowercase()),
+                "调试片段里不该出现 {bad}"
+            );
+        }
+        let rows = render_work_rows();
+        assert!(rows.contains("class=\"wrow\""), "该有行");
+        for bad in ["<!doctype", "<html", "<header", "id=\"live\"", "<style"] {
+            assert!(
+                !rows.to_lowercase().contains(&bad.to_lowercase()),
+                "工作片段里不该出现 {bad}"
             );
         }
     }

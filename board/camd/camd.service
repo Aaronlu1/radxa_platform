@@ -1,0 +1,31 @@
+[Unit]
+Description=摄像头守护 —— 唯一碰 /dev/video0 的进程；按需抓一帧写 /run/camd/
+After=local-fs.target
+# ⚠️ 不靠 systemd 顺序：ISP/CSI 管线是异步起来的（dmesg 里那句
+#    "Async subdev notifier completed" 才是它好了）。脚本自己会重试。
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/camd.sh
+
+# ⚠️ 它要开 /dev/video*（root:video 0660）→ 进 video 组
+User=camd
+Group=video
+
+# ⭐ /run 是 root:root 755 —— 非 root 用户创不出文件。
+#    RuntimeDirectory 让 systemd 建 /run/camd/ 并交给这个服务用户。
+RuntimeDirectory=camd
+RuntimeDirectoryMode=0755
+
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+# ⚠️ 这里**不能**用 ProtectSystem=strict 之外再加 PrivateDevices ——
+#    video 节点是要用的设备。（webd 那边踩过 PrivateDevices 的坑：见 webd.service）
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -683,6 +683,27 @@ fn render_gyro() -> String {
     )
 }
 
+// ── IMU · 机身（舵机总线 ID 200）───────────────────────────────
+/// ⚠️ **这一块还没有数据源** —— 如实写出来，别让页面看着像"两颗都通了"。
+///
+/// ⭐ **两颗 IMU 不是"同一颗的两个读数"，是两个不同角色的设备**：
+///   · **头部**（上面那块）= BMI088，焊在 HAT 的 i2c3 上，**内核驱动直接给 sysfs**
+///   · **机身**（这块）= 骑在**舵机总线**上的一台从机（ID 200），**不是 I²C 设备**
+///     → 要读它得走**飞特协议**（`READ` 0x02），而现在我们只写过 `PING`（0x01）。
+///   ⚠️ 参考实现**读的正是这一颗**（当躯干姿态），而头部那颗在它那里标 `dormant`、不读。
+///      所以"哪颗是主"这件事上，我们和参考实现是**反的** —— 我们通的那颗它不用，
+///      它用的那颗我们没读。
+fn render_body_imu() -> String {
+    "<p class=\"tof-note\">⚠️ <b>还没接进来</b>：它在总线上、<code>PING</code> 有应答\
+     （16 个设备里的那个 <code>200</code>），但<b>数据一次都没读过</b> —— \
+     读它要走飞特协议的 <code>READ</code>（<code>0x02</code>），\
+     而 <code>board/servoprobe</code> 现在只实现了探活（<code>PING</code>）。<br>\
+     ⚠️ <b>别把上面那块当成「机器人的姿态」</b>：那块在<b>头</b>上，\
+     头会跟着脖子转，所以它测的是<b>头的</b>姿态；<b>躯干</b>姿态要看这一颗 —— \
+     参考实现只读这一颗，正是这个道理。</p>"
+        .into()
+}
+
 /// 距离 → 单元格里的文字颜色。
 /// ⚠️ 规范：**文字用文字色，不能穿系列色**。但这里是"数字压在色块上"，
 ///    属于色块内标签 —— 亮底色用深字、暗底色用亮字。
@@ -871,11 +892,12 @@ fn render_page() -> String {
     <div class="v st {temp_state}"><span class="ic">{temp_icon}</span>{temp_txt}</div></div>
 </div>
 
-<h2>IMU · 加速度计（BMI088）</h2>
+<h2>IMU · 头部（BMI088 · 加速度计 + 陀螺仪）</h2>
 {imu}
-
-<h2>IMU · 陀螺仪（BMI088 的第二颗芯 · bmg160 驱动）</h2>
 {gyro}
+
+<h2>IMU · 机身（舵机总线 ID 200 · 飞特协议）</h2>
+{body_imu}
 
 <h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
 {tof}
@@ -900,6 +922,7 @@ fn render_page() -> String {
         temp_icon = status_icon(temp_state),
         imu = render_imu(),
         gyro = render_gyro(),
+        body_imu = render_body_imu(),
         tof = render_tof(),
         audio = render_audio(),
         log = html_escape(&tail(SYSLOG, LOG_LINES)),

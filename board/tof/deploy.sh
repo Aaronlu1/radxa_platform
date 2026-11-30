@@ -75,5 +75,20 @@ sudo journalctl -u tofd -n 8 --no-pager 2>/dev/null | sed 's/^/    /'
 REMOTE
 
 echo
-echo "==> 3/3  完"
-echo "    ⭐ 之后 webd 读 /run/tof.txt 画热图（它不碰硬件，只读文件）。"
+echo "==> 3/4  ⭐ 把编好的二进制取回宿主机"
+# ⚠️ 为什么必须取回来：镜像在【宿主机】上做（losetup + mount），
+#    而 tofd 只能在【板上】编（要 ST 的 ULD + 板上的 gcc）。
+#    取回 cache/prebuilt/，make-image.sh 会把它们装进镜像。
+DEST="$(cd "$HERE/../.." && pwd)/cache/prebuilt"
+mkdir -p "$DEST"
+for b in tofd vl53l5cx-demo; do
+    src="/usr/local/sbin/$b"; [ "$b" = "vl53l5cx-demo" ] && src="/usr/local/bin/$b"
+    scp -q -o BatchMode=yes "$USER@$IP:$src" "$DEST/" \
+      && printf '    ✅ %s → cache/prebuilt/\n' "$b" \
+      || printf '    ❌ %s 取回失败\n' "$b"
+done
+ls -la "$DEST"/tofd "$DEST"/vl53l5cx-demo 2>/dev/null | awk '{printf "       %-20s %s 字节\n", $9, $5}'
+
+echo
+echo "==> 4/4  完"
+echo "    ⭐ webd 读 /run/tofd/frame.txt 画热图（它不碰硬件，只读文件）。"

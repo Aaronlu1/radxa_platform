@@ -47,7 +47,7 @@ KERNEL_OVERLAYS="rk3568-uart2-m0 rk3568-i2c4-m0 radxa-zero3-rpi-camera-v2"
 #   rpi-camera-v2 → i2c-2 上的 imx219 + /dev/video*
 
 # 我们自己写的 overlay（放 /boot/overlay-user/，源码在 board/overlays/）
-USER_OVERLAYS="rk3566-i2c5-m0 rk3566-npu-enable rk3566-aic3104"
+USER_OVERLAYS="rk3566-i2c5-m0 rk3566-npu-enable rk3566-pihat-i2c3"
 #   i2c5-m0     → /dev/i2c-5
 #   npu-enable  → 打开 NPU（Armbian 只发了 disable）
 #   aic3104     → ⭐ 音频 + ToF：i2c3 换到 M0 引脚 + codec + 声卡

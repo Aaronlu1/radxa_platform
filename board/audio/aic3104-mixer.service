@@ -1,0 +1,21 @@
+[Unit]
+Description=TLV320AIC3104 mixer 配置（音量 / 静音开关 / mic 路由）
+Documentation=file:/usr/local/share/doc/aic3104-mixer/README.md
+# 声卡是 codec 模块 + i2c 探测之后才注册的，所以等 udev 和多用户目标
+After=sound.target multi-user.target
+Wants=sound.target
+# ⚠️ 声卡注册可能晚于这几个目标 —— 脚本自己有重试，所以这里不靠顺序保证
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/aic3104-mixer.sh
+
+# 只是一串 amixer 调用，收紧权限
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

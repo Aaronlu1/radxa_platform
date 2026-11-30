@@ -82,3 +82,15 @@ echo "    --- 产物 ---"
 ls -la *.ko 2>/dev/null || { echo "    ❌ 没编出 .ko"; exit 1; }
 modinfo snd-soc-tlv320aic3x.ko 2>/dev/null | grep -E "^(filename|description|license|vermagic)" | sed 's/^/    /'
 REMOTE
+
+echo
+echo "==> 4/4  ⭐ 把编好的 .ko 取回宿主机"
+# ⚠️ 为什么必须取回来：镜像是在【宿主机】上做的（losetup + mount），
+#    而这个模块只能在【板上】编（要用板上的内核头文件）。
+#    所以两边要接一下 —— 取回到 cache/prebuilt/，make-image.sh 会把它装进镜像。
+DEST="$(cd "$(dirname "$0")/../.." && pwd)/cache/prebuilt"
+mkdir -p "$DEST"
+scp -q -o BatchMode=yes "$USER@$IP:/tmp/kbuild/snd-soc-tlv320aic3x.ko" "$DEST/" \
+  && echo "    ✅ → cache/prebuilt/snd-soc-tlv320aic3x.ko" \
+  || { echo "    ❌ 取回失败（板上脚本可能失败了）" >&2; exit 1; }
+ls -la "$DEST/snd-soc-tlv320aic3x.ko" | awk '{printf "       %s 字节\n", $5}'

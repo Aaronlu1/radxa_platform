@@ -1,0 +1,145 @@
+// 音频：让 HAT 上的 TLV320AIC3104 codec 工作
+//
+// ── 这一步在解决什么 ────────────────────────────────────────────
+//   之前 codec 在 i2c 上【一个都不应答】。查下来不是没上电、不是坏了：
+//   ⭐ **是控制器接在了另一对引脚上。**
+//
+//   RK3566 的 i2c3 有两个引脚排法（mux）：
+//     M1（GPIO3_B5/B6，USB-C 旁边）  ← vendor DTB 默认用这个，服务 FUSB302（USB-C PD）
+//     M0（header pins 3/5）          ← HAT 的 codec、BMI088、ToF 都挂【这对】
+//   所以默认情况下，i2c3 的控制器根本没接到 HAT 那对引脚 → codec 当然不应答。
+//
+//   这个 overlay 把 i2c3 换到 M0，并【禁用 fusb302】。
+//
+// ── ⚠️ 代价（必须知道）──────────────────────────────────────────
+//   禁用 fusb302 = 失去 USB-C 的 **PD 协商能力**。
+//   参考实现的实测结论：FUSB302 上电默认已在两条 CC 线上放了 Rd，
+//   所以 PD 的、非 PD 的充电器都仍按默认 5 V 供电，不会掉电。
+//   整机供电本来也走 HAT 的电池；maskrom 刷机是 ROM 代码，不受影响。
+//
+//   ⚠️ 但那是【参考实现的实测】，我们这块板没验过。
+//      如果板子掉电 → 失联 → 退路是：拔卡在 WSL 里把 armbianEnv.txt 里
+//      user_overlays 那行的 rk3566-aic3104 删掉、插回去。
+//
+// ── 参考出处（五步循环的第④步：参考）────────────────────────────
+//   ~/microduck/deploy/audio/i2c3-pihat.dts   +  aic3104-i2c3.dts
+//   把两个合成一个（参考那样拆开是为了支持 hw/bitbang 两种模式，我们只要 hw）。
+//
+//   ⭐ 但【不是照抄】—— 有两处我们自己核过：
+//     1. label 在我们这份 dtb 里确实存在（i2c3 / i2c3m0_xfer / i2s3_2ch）
+//     2. 驱动源码 sha256 和参考实现 DKMS 里那份逐字节相同
+//
+// ── 编译 / 加载 ────────────────────────────────────────────────
+//     dtc -I dts -O dtb -o rk3566-aic3104.dtbo rk3566-aic3104.dts
+//     user_overlays=rk3566-i2c5-m0 rk3566-npu-enable rk3566-aic3104
+//
+// ── 前提：驱动得先装上 ─────────────────────────────────────────
+//     用 board/tlv320aic3x/build.sh 编出的 snd-soc-tlv320aic3x.ko
+//     （Armbian 的内核没编这个驱动，所以是外部模块）
+
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "radxa,zero-3w", "rockchip,rk3566";
+
+    /* ── ① i2c3 换到 M0 引脚 ──────────────────────────────────
+     * 400 kHz：codec（TLV320AIC3104）和 BMI088 的上限。
+     * VL53L5CX 能跑 1 MHz，但同总线上的另两个不行。
+     * ⚠️ HAT 上只有一对 10k 上拉（R12/R13），线长了上升沿会拉长 ——
+     *    真出现传输不稳，把 clock-frequency 降到 200000 就行。 */
+    fragment@0 {
+        target = <&i2c3>;
+        __overlay__ {
+            status = "okay";
+            clock-frequency = <400000>;
+            pinctrl-names = "default";
+            pinctrl-0 = <&i2c3m0_xfer>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+        };
+    };
+
+    /* ── ② 禁用 fusb302 ───────────────────────────────────────
+     * 它接在我们刚解开的 M1 引脚上；不禁的话它会拿着 HAT 总线上的
+     * 东西去 probe 然后失败。用 target-path 而不是 &fusb302 ——
+     * 因为基础 dtb 没导出这个 label（我们查过）。 */
+    fragment@1 {
+        target-path = "/i2c@fe5c0000/fusb302@22";
+        __overlay__ {
+            status = "disabled";
+        };
+    };
+
+    /* ── ③ 打开 I2S3 ──────────────────────────────────────────── */
+    fragment@2 {
+        target = <&i2s3_2ch>;
+        __overlay__ {
+            status = "okay";
+        };
+    };
+
+    /* ── ④ 给 codec 一个 12 MHz 的主时钟 ────────────────────── */
+    fragment@3 {
+        target-path = "/";
+        __overlay__ {
+            aic3104_mclk: aic3104-mclk {
+                compatible = "fixed-clock";
+                #clock-cells = <0>;
+                clock-frequency = <12000000>;
+            };
+        };
+    };
+
+    /* ── ⑤ codec 节点 @ 0x18 ──────────────────────────────────
+     * ⚠️ compatible 用通用的 "ti,tlv320aic3x"，不是 "ti,tlv320aic3104"。
+     *    两个都能让驱动认上，但通用那个暴露的 mixer 控制集和树莓派上的
+     *    Pi 版 overlay 一致 —— 参考实现的初始化脚本 aic3104-init.sh 是按
+     *    那套写的。跟着走少一个变量。 */
+    fragment@4 {
+        target = <&i2c3>;
+        __overlay__ {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            aic3104_codec: codec@18 {
+                compatible = "ti,tlv320aic3x";
+                reg = <0x18>;
+                #sound-dai-cells = <0>;
+                clocks = <&aic3104_mclk>;
+                clock-names = "mclk";
+                status = "okay";
+            };
+        };
+    };
+
+    /* ── ⑥ 声卡：把 I2S3 和 codec 接起来 ──────────────────────
+     * ⚠️ 卡名用 "aic3104"（和树莓派那边一致），这样 plughw:aic3104 /
+     *    amixer -c aic3104 在两边都能用。
+     *
+     * ⚠️ system-clock-frequency 钉死 12288000（= 256 × 48000），
+     *    **并且故意不用 mclk-fs** —— 用了 mclk-fs 的话 simple-card 会用
+     *    fs 推导出来的值去覆盖 codec 的 sysclk，而真实 MCLK 是 12 MHz，
+     *    两者对不上会把 codec 的 PLL 带偏。 */
+    fragment@5 {
+        target-path = "/";
+        __overlay__ {
+            sound-aic3104 {
+                compatible = "simple-audio-card";
+                simple-audio-card,name = "aic3104";
+                simple-audio-card,format = "i2s";
+                simple-audio-card,bitclock-master = <&pihat_cpu_dai>;
+                simple-audio-card,frame-master = <&pihat_cpu_dai>;
+
+                pihat_cpu_dai: simple-audio-card,cpu {
+                    sound-dai = <&i2s3_2ch>;
+                    system-clock-frequency = <12288000>;
+                };
+
+                simple-audio-card,codec {
+                    sound-dai = <&aic3104_codec>;
+                };
+            };
+        };
+    };
+};

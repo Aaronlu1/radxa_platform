@@ -40,8 +40,17 @@ const AUDIO_FLOOR_DB: f64 = -60.0;
 ///    （原因：ToF 要灌固件、要先跑一段命令序列；加速度计只是几个寄存器，
 ///      内核驱动已经把它们映射成文件了。）
 const IMU_DEVICE_NAME: &str = "bmi088-accel";
+/// 陀螺仪那一半。⚠️ **名字不是 bmi088-gyro** —— BMI088 是【一颗封装里两颗芯】，
+/// 而它的陀螺仪和 Bosch 上一代 **BMG160 寄存器兼容**（chip id 都是 `0x0F`），
+/// 所以板上是**复用现成的 `bmg160` 驱动**认它，IIO 里的名字就叫 `bmg160`。
+const GYRO_DEVICE_NAME: &str = "bmg160";
 /// 重力加速度的公认值。⭐ 这是页面上的自检判据 —— 见 render_imu()。
 const G_STANDARD: f64 = 9.80665;
+/// ⭐ 陀螺仪的自检判据：**静止时角速度必须是 0**。
+///    和加速度计那条一样，这是"**自然界有已知答案**"的一类判据 ——
+///    不依赖任何参考实现：**拿稳板子不动，读数就该是 0**。
+///    实测静止噪声约 0.3 °/s，所以 5 °/s 这个门槛留了十几倍余量。
+const GYRO_REST_DPS: f64 = 5.0;
 
 fn main() {
     let listener = match TcpListener::bind(BIND) {
@@ -473,8 +482,9 @@ impl ImuReading {
     }
 }
 
-/// 在某个目录里找那个加速度计。
+/// 在某个目录里按**名字**找一个 IIO 设备，顺便把它那个量程文件读出来。
 /// ⭐ 不能写死 `iio:deviceN` —— 编号取决于内核枚举顺序，会变。
+///   （板上现在是 `device1`=加速度计、`device2`=陀螺仪，但**换个内核就可能对调**。）
 ///
 /// ⚠️⚠️ **踩过的坑：循环里【不能】用 `?`。**
 ///    第一版写的是 `fs::read_to_string(p.join("name")).ok()?` ——
@@ -485,7 +495,7 @@ impl ImuReading {
 ///    ⭐ 而且 readdir 顺序不保证 —— 这类 bug 会**时好时坏**。
 ///
 ///    → **"找一个东西"的模式：坏条目要 `continue`，不是 `?`。**
-fn imu_find_in(base: &str) -> Option<(String, f64)> {
+fn iio_find_in(base: &str, want: &str, scale_file: &str) -> Option<(String, f64)> {
     for entry in fs::read_dir(base).ok()? {
         let entry = match entry {
             Ok(e) => e,
@@ -497,10 +507,10 @@ fn imu_find_in(base: &str) -> Option<(String, f64)> {
             Ok(s) => s,
             Err(_) => continue,
         };
-        if name.trim() != IMU_DEVICE_NAME {
+        if name.trim() != want {
             continue;
         }
-        let scale = fs::read_to_string(p.join("in_accel_scale"))
+        let scale = fs::read_to_string(p.join(scale_file))
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .unwrap_or(1.0);
@@ -509,8 +519,24 @@ fn imu_find_in(base: &str) -> Option<(String, f64)> {
     None
 }
 
+fn imu_find_in(base: &str) -> Option<(String, f64)> {
+    // 加速度计的量程文件是 in_accel_scale
+    iio_find_in(base, IMU_DEVICE_NAME, "in_accel_scale")
+}
+
+fn gyro_find_in(base: &str) -> Option<(String, f64)> {
+    // ⚠️ 陀螺仪的量程文件是 **in_anglvel_scale** —— 不是 in_accel_scale。
+    //    两个设备在同一个目录族里，**传错文件名会静默退化成 scale=1.0**（见 iio_find_in 的兜底），
+    //    页面上就会显示一个"看起来有数、其实差 4000 倍"的读数。
+    iio_find_in(base, GYRO_DEVICE_NAME, "in_anglvel_scale")
+}
+
 fn imu_find() -> Option<(String, f64)> {
     imu_find_in("/sys/bus/iio/devices")
+}
+
+fn gyro_find() -> Option<(String, f64)> {
+    gyro_find_in("/sys/bus/iio/devices")
 }
 
 fn imu_read() -> Option<ImuReading> {
@@ -573,6 +599,87 @@ fn render_imu() -> String {
         x = a.x,
         y = a.y,
         z = a.z,
+    )
+}
+
+// ── IMU（BMI088 陀螺仪 / bmg160）──────────────────────────────
+/// 一个角速度读数（存的是 **rad/s**，SI 单位）。
+struct GyroReading {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl GyroReading {
+    /// 合角速度（rad/s）。静止时**必须**是 0 —— 这就是它的自检判据。
+    fn magnitude(&self) -> f64 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+    /// 换成度/秒。⚠️ 页面上显示用这个 —— rad/s 的静止噪声是 0.00x，
+    /// 读起来全是 0，看不出"到底动没动"；度/秒是同一个物理量的另一个单位，直观得多。
+    fn dps(&self) -> (f64, f64, f64) {
+        const R2D: f64 = 180.0 / std::f64::consts::PI;
+        (self.x * R2D, self.y * R2D, self.z * R2D)
+    }
+}
+
+/// 合角速度（度/秒）→ (状态, 图标, 说明)。
+/// ⭐ 抽成纯函数是为了**能在宿主机上测** —— 判据逻辑不该靠"上板看一眼"。
+fn gyro_verdict(dps: f64) -> (&'static str, &'static str, &'static str) {
+    if dps < GYRO_REST_DPS {
+        ("good", "●", "静止 —— 就是 0，对上了")
+    } else if dps < 30.0 {
+        ("warning", "▲", "有轻微晃动 —— 拿稳再看")
+    } else {
+        ("warning", "▲", "正在转动 —— 松手静止后应回到 0")
+    }
+}
+
+fn gyro_read() -> Option<GyroReading> {
+    let (dir, scale) = gyro_find()?;
+    let get = |f: &str| -> Option<f64> {
+        fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<f64>().ok()
+    };
+    Some(GyroReading {
+        x: get("in_anglvel_x_raw")? * scale,
+        y: get("in_anglvel_y_raw")? * scale,
+        z: get("in_anglvel_z_raw")? * scale,
+    })
+}
+
+fn render_gyro() -> String {
+    let w = match gyro_read() {
+        Some(w) => w,
+        None => {
+            return "<p class=\"tof-note\">⚠️ 没找到陀螺仪（IIO 里没有 <code>bmg160</code>）—— \
+                    模块加载了吗？<br>\
+                    两个可能：① <code>bmg160_i2c</code> 没加载；\
+                    ② 设备树 overlay 里没声明 <code>gyro@68</code></p>"
+                .into()
+        }
+    };
+    let (dx, dy, dz) = w.dps();
+    let mag = w.magnitude() * 180.0 / std::f64::consts::PI;
+    let (state, icon, note) = gyro_verdict(mag);
+
+    format!(
+        "<div class=\"tiles\">\
+           <div class=\"tile\"><div class=\"k\">合角速度 |ω|</div>\
+             <div class=\"v st {state}\"><span class=\"ic\">{icon}</span>{mag:.1} °/s</div>\
+             <div class=\"sub2\">{note}（静止门槛 {thr:.0} °/s）</div></div>\
+           <div class=\"tile\"><div class=\"k\">三轴角速度（°/s）</div>\
+             <div class=\"v\" style=\"font-size:15px\">x {dx:+.1} · y {dy:+.1} · z {dz:+.1}</div>\
+             <div class=\"sub2\">🔄 <b>把板子转一下</b>，这三行应该跟着变 —— 这样不用手也\
+               能确认陀螺仪在测</div></div>\
+         </div>",
+        state = state,
+        icon = icon,
+        mag = mag,
+        thr = GYRO_REST_DPS,
+        note = note,
+        dx = dx,
+        dy = dy,
+        dz = dz,
     )
 }
 
@@ -767,6 +874,9 @@ fn render_page() -> String {
 <h2>IMU · 加速度计（BMI088）</h2>
 {imu}
 
+<h2>IMU · 陀螺仪（BMI088 的第二颗芯 · bmg160 驱动）</h2>
+{gyro}
+
 <h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
 {tof}
 
@@ -789,6 +899,7 @@ fn render_page() -> String {
         temp_state = temp_state,
         temp_icon = status_icon(temp_state),
         imu = render_imu(),
+        gyro = render_gyro(),
         tof = render_tof(),
         audio = render_audio(),
         log = html_escape(&tail(SYSLOG, LOG_LINES)),
@@ -1022,6 +1133,75 @@ mod tests {
         let a = ImuReading { x: 0.0, y: 0.0, z: 0.0 };
         let (p, r) = a.tilt_deg();
         assert_eq!((p, r), (0.0, 0.0));
+    }
+
+    // ── IMU · 陀螺仪 ─────────────────────────────────────────────
+    /// ⭐ 回归测试：陀螺仪的量程文件是 `in_anglvel_scale`，**不是** `in_accel_scale`。
+    /// 两者的兜底都是 1.0 —— 传错文件名**不会报错**，只会让读数差几千倍。
+    /// 这里两个文件都造上、值不一样，看它取的是哪个。
+    #[test]
+    fn 陀螺仪取的是_anglvel_scale_不是_accel_scale() {
+        let base = std::env::temp_dir().join(format!("webd-gyro-scale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dev = base.join("gyro_dev");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("name"), "bmg160\n").unwrap();
+        fs::write(dev.join("in_anglvel_scale"), "0.000266\n").unwrap();
+        fs::write(dev.join("in_accel_scale"), "0.001794\n").unwrap();
+
+        let got = gyro_find_in(base.to_str().unwrap());
+        let _ = fs::remove_dir_all(&base);
+
+        let (path, scale) = got.expect("应该找到陀螺仪");
+        assert!(path.ends_with("gyro_dev"), "找错了：{path}");
+        assert!((scale - 0.000266).abs() < 1e-12, "取错了量程：{scale}");
+    }
+
+    #[test]
+    fn 名字不对就不该认() {
+        // 加速度计那个设备**不能**被当成陀螺仪 —— 两者在同一个目录族里
+        let base = std::env::temp_dir().join(format!("webd-gyro-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dev = base.join("accel_dev");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("name"), "bmi088-accel\n").unwrap();
+        fs::write(dev.join("in_accel_scale"), "0.001794\n").unwrap();
+
+        let got = gyro_find_in(base.to_str().unwrap());
+        let _ = fs::remove_dir_all(&base);
+        assert!(got.is_none(), "加速度计不该被当成陀螺仪");
+    }
+
+    #[test]
+    fn 角速度换成度每秒() {
+        // 1 rad/s = 57.2958 °/s —— 换算错了页面上的数就整体偏，但"看着还是有数"
+        let w = GyroReading { x: 1.0, y: 0.0, z: 0.0 };
+        let (dx, dy, dz) = w.dps();
+        assert!((dx - 57.29578).abs() < 1e-4, "实际 {dx}");
+        assert_eq!((dy, dz), (0.0, 0.0));
+        // 模长也是同一个物理量：3-4-5 那组
+        let w = GyroReading { x: 0.0, y: 0.0, z: 0.0 };
+        assert_eq!(w.magnitude(), 0.0);
+        let w = GyroReading { x: 3.0, y: 4.0, z: 0.0 };
+        assert!((w.magnitude() - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 陀螺仪静止判据() {
+        // ⭐ 判据本身就是"自然界有已知答案"：静止 = 0
+        assert_eq!(gyro_verdict(0.0).0, "good");
+        // 实测静止噪声约 0.3 °/s —— 必须落在 good 里，否则页面会一直报黄
+        assert_eq!(gyro_verdict(0.3).0, "good");
+        assert_eq!(gyro_verdict(GYRO_REST_DPS - 0.01).0, "good");
+        // 过门槛就不是"静止"了
+        assert_eq!(gyro_verdict(GYRO_REST_DPS + 0.01).0, "warning");
+        assert_eq!(gyro_verdict(300.0).0, "warning");
+        // ⚠️ 一个容易写错的地方：静止判据是 **<**，负角速度取绝对值后同样成立
+        //    （模长天然非负，所以这里只需要确认 0 那一侧）
+        assert_eq!(gyro_verdict(-0.0).0, "good");
     }
 
     #[test]

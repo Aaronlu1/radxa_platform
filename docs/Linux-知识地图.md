@@ -638,3 +638,70 @@ sudo cat "$D/Mic Bias"                          # → "Mic Bias: On/Off  in N ou
 #### 平台特有
 - HAT 的 mic 走 codec 的 **`Mic3R`** → **右声道**（所以立体声录音里左声道全 0 是**正常**的）
 - ⚠️ 需要在声卡里声明 mic 部件并路由到 `Mic Bias`，**否则 MICBIAS 永不上电**（参考实现缺这一步）
+
+## 2026-11-30 · IMU（BMI088 加速度计 + 陀螺仪）打通并上网页
+
+### 学到
+
+1. ⭐⭐ **IIO：内核把传感器读数做成"普通文本文件"**
+   加速度计 / 陀螺仪这类传感器，内核有个子系统叫 **IIO（Industrial I/O）**，
+   它把每个通道的读数映射成 sysfs 里的普通文件：
+
+   ```
+   /sys/bus/iio/devices/iio:deviceN/name              ← 这台的设备名（认人用）
+                                  /in_accel_{x,y,z}_raw   ← 原始码值（整数）
+                                  /in_accel_scale         ← 一个码值 = 多少 m/s²
+                                  /in_anglvel_{x,y,z}_raw ← 陀螺仪（angular velocity）
+                                  /in_anglvel_scale       ← 一个码值 = 多少 rad/s
+   ```
+   → **物理量 = raw × scale**。⚠️ 陀螺仪的量程文件叫 **`anglvel`**，不是 `accel`。
+
+2. ⭐⭐ **BMI088 是【一颗封装里两颗芯】—— 所以它有两个 I2C 地址、两个驱动**
+   | 地址 | chip id | 是什么 | 谁认它 |
+   |---|---|---|---|
+   | `0x19` | `0x1E` | 加速度计 | `bmi088-accel` 驱动 |
+   | `0x68` | `0x0F` | 陀螺仪 | ⚠️ **`bmg160` 驱动**（不是 bmi088） |
+   陀螺仪那颗和 Bosch 上一代 **BMG160 寄存器兼容（chip id 都一样是 `0x0F`）**，
+   所以板上直接复用现成的 `bmg160_i2c.ko` —— **不用写驱动、不用换内核**。
+   → ⭐ **"这颗芯片没有驱动"之前，先确认"它的某个 id 是不是被别的驱动认"**。
+
+3. ⭐ **IIO 不需要守护进程**（对比 ToF）
+   读数就在 sysfs 里，**直接读文件**就行。
+   而 ToF 要灌固件、跑命令序列 → 必须单开一个进程独占 `/dev/i2c-3`。
+   → **"要不要写守护进程"取决于硬件，不是取决于软件偏好。**
+
+### MCU 类比
+
+- **IIO 的 sysfs 文件** ≈ MCU 里读传感器数据寄存器 + 一个换算系数：
+  `in_accel_x_raw` 就是那个数据寄存器，`in_accel_scale` 就是你写代码时
+  `raw * 0.001794f` 里那个常数。
+  ⭐ 区别是：MCU 里你**自己**读寄存器、自己写换算；Linux 里**内核驱动替你做了**，
+  你只是在"读文件"。
+- **`/sys/bus/iio/devices/iio:deviceN`** ≈ 一个**按枚举顺序编号**的外设实例 ——
+  ⚠️ 所以**不能写死 N**（换内核就可能对调），要按 `name` 找。
+
+### 踩的坑
+
+- ⚠️ **"找一个东西"的循环里不能用 `?`**：`/sys/bus/iio/devices/` 里有个
+  `iio_sysfs_trigger` 条目**没有 `name` 文件**，读到它 → 失败 → 整个搜索放弃 →
+  真设备永远找不到。**坏条目要 `continue`，不是 `?`。**（readdir 顺序不保证，所以这 bug 时好时坏）
+- ⚠️ **量程文件读不到会【静默退化成 1.0】**（代码里的兜底）——
+  文件名打错（`in_accel_scale` / `in_anglvel_scale`）不报错，只是读数差几千倍。
+  → 为此专门写了一条测试：**两个文件都造上、值不同，看它取哪个。**
+- ⚠️ **说过头了一次**：我说"主线内核没有 BMI088 陀螺仪的驱动"——**没查证**。
+  查下来是：驱动表里确实没有 `bmi088_gyro`，但 **chip id 对得上 `bmg160`**，
+  直接试一次就成。**"试一次"比"查清源码"快的场合，就试。**
+
+### 命令
+
+- `cargo test`（**宿主机**上跑 —— 纯函数 / 判据逻辑不上板就能验）
+- `cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31`
+- `scp` · `ssh 'bash -s -- user:pass' < deploy.sh` · `systemctl restart`
+- `curl -u user:pass http://<板>:8080/` ⭐ **服务 active ≠ 能用**，必须真打一次请求
+- `cat /sys/bus/iio/devices/iio:deviceN/in_anglvel_{x,y,z}_raw`
+
+### 还有疑问
+
+- 陀螺仪的**零偏**没标定过（静止时不是严格的 0，而是 0.1–0.5 °/s 的漂移）——
+  做姿态解算时必须减掉，现在**不需要**（只看"动没动"）
+- HAT 上**另一颗** IMU（i2c4 @ 0x6A LSM6DSV16X）仍未应答

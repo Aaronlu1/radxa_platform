@@ -131,6 +131,24 @@
                 simple-audio-card,bitclock-master = <&pihat_cpu_dai>;
                 simple-audio-card,frame-master = <&pihat_cpu_dai>;
 
+                /* ⭐⭐ 这两行是【mic 能不能工作】的关键，参考实现里没有。
+                 *
+                 * 为什么需要：codec 驱动里 MICBIAS 是个 DAPM 的 SUPPLY 部件
+                 * （SND_SOC_DAPM_SUPPLY("Mic Bias", MICBIAS_CTRL, 6, ...)），
+                 * 而【它一条路由都没有】—— 没有部件依赖它，DAPM 就永远不给它上电。
+                 *
+                 * 实测证据：录音时整条链路（Capture/MIC3R/Right PGA/Right ADC）
+                 * 全 On，唯独 "Mic Bias: Off  in 0 out 0" —— out 0 就是"没有输出连接"。
+                 * 而驻极体 mic 没有偏置电压就输出不了信号。
+                 *
+                 * 补法就是 ASoC 机器驱动的标准做法：声明一个 mic 部件，让它依赖 MICBIAS。
+                 *   "Mic", "Mic Bias"  → 让 MICBIAS 有了依赖 → 录音时会上电
+                 *   "MIC3R", "Mic"     → 让 codec 的输入脚挂到这个部件上
+                 */
+                simple-audio-card,widgets = "Microphone", "Mic";
+                simple-audio-card,routing = "Mic",   "Mic Bias",
+                                            "MIC3R", "Mic";
+
                 pihat_cpu_dai: simple-audio-card,cpu {
                     sound-dai = <&i2s3_2ch>;
                     system-clock-frequency = <12288000>;

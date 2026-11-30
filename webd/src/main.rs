@@ -149,8 +149,14 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
     }
 
     match path.as_str() {
+        // ⭐ 两个视图是**两个路由**（不是 query 参数）：可收藏、无 JS 也能切换。
+        //    工作模式在 `/`（平时就看这个），调试模式在 `/debug`。
         "/" => {
-            let body = render_page();
+            let body = render_work();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/debug" => {
+            let body = render_debug();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         "/log" => {
@@ -476,94 +482,6 @@ fn audio_bar_pct(dbfs: f64) -> f64 {
     ((dbfs - AUDIO_FLOOR_DB) / (0.0 - AUDIO_FLOOR_DB) * 100.0).clamp(0.0, 100.0)
 }
 
-fn render_audio() -> String {
-    // ── 上半：实时电平（没数据也要照常显示按钮 —— 按钮不依赖电平）──
-    let meter = match audio_read() {
-        Some(a) => {
-            let pct = audio_bar_pct(a.dbfs);
-            // ⭐ 数字和颜色一起给 —— 不靠色条单独表意
-            format!(
-                "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>\
-                 <div class=\"tof-meta\">\
-                   <span><b>{:.0}</b> dBFS</span>\
-                   <span>峰值 <b>{}</b> / 32768</span>\
-                   <span>RMS <b>{:.0}</b></span>\
-                   <span class=\"hint\">👋 <b>拍一下手</b>，这条应该跳 —— 这样不用耳朵也能确认 mic</span>\
-                 </div>",
-                pct, a.dbfs, a.peak, a.rms
-            )
-        }
-        None => "<p class=\"tof-note\">⚠️ 没有电平数据（<code>/run/audiod/level.txt</code> 不存在）\
-                 —— <code>audiod</code> 起了吗？</p>"
-            .into(),
-    };
-
-    // ── 下半：录音 / 回放 ──
-    let st = fs::read_to_string(AUDIO_STATUS_FILE)
-        .ok()
-        .and_then(|raw| audio_status_parse(raw.lines().next().unwrap_or("")));
-
-    let busy = st
-        .as_ref()
-        .map(|s| s.state == "recording" || s.state == "playing")
-        .unwrap_or(false);
-
-    // ⚠️ 忙的时候把按钮**变成灰的**（而不是藏起来）—— 藏起来会让人以为"按钮没了"。
-    let btn = |href: &str, label: &str, on: bool| -> String {
-        if on {
-            format!("<a class=\"btn\" href=\"{href}\">{label}</a>")
-        } else {
-            format!("<span class=\"btn off\">{label}（正在忙）</span>")
-        }
-    };
-    let has_wav = fs::metadata(AUDIO_WAV).map(|m| m.len() > 44).unwrap_or(false);
-
-    let last = match &st {
-        None => "<span>还没有录音 —— 点「录音」试试</span>".to_string(),
-        Some(s) => {
-            let age = ago_text(s.ts_ms, now_ms());
-            match (s.state.as_str(), s.ok) {
-                ("recording", _) => format!("<span class=\"busy\">🎙 正在录 {} 秒…</span>", s.secs),
-                ("playing", _) => "<span class=\"busy\">🔊 正在回放…</span>".to_string(),
-                (_, Some(true)) if s.cmd == "rec" => format!(
-                    "<span>⭐ 最近一次录音：<b>{} 秒</b> · {} KB · {}</span>",
-                    s.secs,
-                    s.bytes / 1024,
-                    age
-                ),
-                (_, Some(true)) => format!("<span>⭐ 最近一次回放：成功 · {}</span>", age),
-                (_, Some(false)) => format!(
-                    "<span class=\"st critical\"><span class=\"ic\">■</span>上次没成功：<code>{}</code> · {}</span>",
-                    html_escape(&s.error),
-                    age
-                ),
-                _ => format!("<span>最近一次请求：{} · {}</span>", html_escape(&s.cmd), age),
-            }
-        }
-    };
-
-    format!(
-        "{meter}\
-         <div class=\"btns\">\
-           {b_rec}{b_play}{b_dl}\
-         </div>\
-         <div class=\"tof-meta\">{last}</div>\
-         <p class=\"tof-note\">\
-           ⭐ 「<b>下载</b>」是给<b>你</b>的 —— 你在电脑上就能听到机器人那边的声音（远程的耳朵）。<br>\
-           ⚠️ 「<b>回放</b>」是从机器人扬声器放出来，<b>只有机器边上的人听得到</b>。<br>\
-           ⚠️ 录音那几秒<b>电平条会停</b> —— 声卡是独占的，麦克风被让出去了（不是坏了）。\
-         </p>",
-        b_rec = btn("/rec", &format!("🎙 录音 {REC_SECS} 秒"), !busy),
-        b_play = btn("/play", "🔊 回放", !busy && has_wav),
-        b_dl = if has_wav {
-            "<a class=\"btn\" href=\"/rec.wav\">⬇ 下载录音</a>".to_string()
-        } else {
-            "<span class=\"btn off\">⬇ 下载录音（还没有）</span>".to_string()
-        },
-        last = last,
-    )
-}
-
 // ── 麦克风：录音 / 回放 ─────────────────────────────────────────
 /// audiod 写的"最近一次请求"的状态。
 #[derive(Default)]
@@ -794,57 +712,6 @@ fn imu_read() -> Option<ImuReading> {
     })
 }
 
-fn render_imu() -> String {
-    let a = match imu_read() {
-        Some(a) => a,
-        None => {
-            return "<p class=\"tof-note\">⚠️ 没找到加速度计（IIO 里没有 \
-                    <code>bmi088-accel</code>）—— 模块加载了吗？<br>\
-                    两个可能：① <code>bmi088_accel_i2c</code> 没加载；\
-                    ② 设备树 overlay 里没声明 <code>accel@19</code></p>"
-                .into()
-        }
-    };
-    let g = a.magnitude();
-    let (pitch, roll) = a.tilt_deg();
-
-    // ⭐ 自检：模长对得上重力吗？
-    //    这是页面上唯一一个"自然界有已知答案"的判据 —— 不依赖任何参考实现。
-    let (state, icon, note) = if (g - G_STANDARD).abs() < 0.3 {
-        ("good", "●", "对得上重力")
-    } else if (g - G_STANDARD).abs() < 1.5 {
-        ("warning", "▲", "接近重力，但偏了 —— 可能在动 / 有振动")
-    } else if g < 1.0 {
-        ("critical", "■", "几乎为零 —— 传感器没在测（不是「静止」）")
-    } else {
-        ("warning", "▲", "和重力差得多 —— 在加速？还是标定/量程不对？")
-    };
-
-    format!(
-        "<div class=\"tiles\">\
-           <div class=\"tile\"><div class=\"k\">合加速度 |g|</div>\
-             <div class=\"v st {state}\"><span class=\"ic\">{icon}</span>{g:.2} m/s²</div>\
-             <div class=\"sub2\">重力 {gstd:.2} · {note}</div></div>\
-           <div class=\"tile\"><div class=\"k\">倾角</div>\
-             <div class=\"v\">俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°</div>\
-             <div class=\"sub2\">把加速度计当水平仪用</div></div>\
-           <div class=\"tile\"><div class=\"k\">三轴（m/s²）</div>\
-             <div class=\"v\" style=\"font-size:15px\">x {x:+.2} · y {y:+.2} · z {z:+.2}</div>\
-             <div class=\"sub2\">静止时这三行应当【稳】</div></div>\
-         </div>",
-        state = state,
-        icon = icon,
-        g = g,
-        gstd = G_STANDARD,
-        pitch = pitch,
-        roll = roll,
-        note = note,
-        x = a.x,
-        y = a.y,
-        z = a.z,
-    )
-}
-
 // ── IMU（BMI088 陀螺仪 / bmg160）──────────────────────────────
 /// 一个角速度读数（存的是 **rad/s**，SI 单位）。
 struct GyroReading {
@@ -866,15 +733,15 @@ impl GyroReading {
     }
 }
 
-/// 合角速度（度/秒）→ (状态, 图标, 说明)。
+/// 合角速度（度/秒）→ (状态, 说明)。
 /// ⭐ 抽成纯函数是为了**能在宿主机上测** —— 判据逻辑不该靠"上板看一眼"。
-fn gyro_verdict(dps: f64) -> (&'static str, &'static str, &'static str) {
+fn gyro_verdict(dps: f64) -> (State, &'static str) {
     if dps < GYRO_REST_DPS {
-        ("good", "●", "静止 —— 就是 0，对上了")
+        (State::Good, "静止 —— 就是 0，对上了")
     } else if dps < 30.0 {
-        ("warning", "▲", "有轻微晃动 —— 拿稳再看")
+        (State::Warning, "有轻微晃动 —— 拿稳再看")
     } else {
-        ("warning", "▲", "正在转动 —— 松手静止后应回到 0")
+        (State::Warning, "正在转动 —— 松手静止后应回到 0")
     }
 }
 
@@ -888,42 +755,6 @@ fn gyro_read() -> Option<GyroReading> {
         y: get("in_anglvel_y_raw")? * scale,
         z: get("in_anglvel_z_raw")? * scale,
     })
-}
-
-fn render_gyro() -> String {
-    let w = match gyro_read() {
-        Some(w) => w,
-        None => {
-            return "<p class=\"tof-note\">⚠️ 没找到陀螺仪（IIO 里没有 <code>bmg160</code>）—— \
-                    模块加载了吗？<br>\
-                    两个可能：① <code>bmg160_i2c</code> 没加载；\
-                    ② 设备树 overlay 里没声明 <code>gyro@68</code></p>"
-                .into()
-        }
-    };
-    let (dx, dy, dz) = w.dps();
-    let mag = w.magnitude() * 180.0 / std::f64::consts::PI;
-    let (state, icon, note) = gyro_verdict(mag);
-
-    format!(
-        "<div class=\"tiles\">\
-           <div class=\"tile\"><div class=\"k\">合角速度 |ω|</div>\
-             <div class=\"v st {state}\"><span class=\"ic\">{icon}</span>{mag:.1} °/s</div>\
-             <div class=\"sub2\">{note}（静止门槛 {thr:.0} °/s）</div></div>\
-           <div class=\"tile\"><div class=\"k\">三轴角速度（°/s）</div>\
-             <div class=\"v\" style=\"font-size:15px\">x {dx:+.1} · y {dy:+.1} · z {dz:+.1}</div>\
-             <div class=\"sub2\">🔄 <b>把板子转一下</b>，这三行应该跟着变 —— 这样不用手也\
-               能确认陀螺仪在测</div></div>\
-         </div>",
-        state = state,
-        icon = icon,
-        mag = mag,
-        thr = GYRO_REST_DPS,
-        note = note,
-        dx = dx,
-        dy = dy,
-        dz = dz,
-    )
 }
 
 // ── IMU · 机身（舵机总线 ID 200）───────────────────────────────
@@ -1011,116 +842,6 @@ fn ago_text(ts_ms: i64, now: i64) -> String {
 }
 
 
-/// ⚠️ **这一块还没有数据源** —— 如实写出来，别让页面看着像"两颗都通了"。
-///
-/// ⭐ **两颗 IMU 不是"同一颗的两个读数"，是两个不同角色的设备**：
-///   · **头部**（上面那块）= BMI088，焊在 HAT 的 i2c3 上，**内核驱动直接给 sysfs**
-///   · **机身**（这块）= 骑在**舵机总线**上的一台从机（ID 200），**不是 I²C 设备**
-///     → 是**飞特协议**的从机，得发 `READ`（0x02）去问它。
-///   ⚠️ 参考实现**读的正是这一颗**（当躯干姿态），而头部那颗在它那里标 `dormant`、不读。
-///      所以"哪颗是主"这件事上，我们和参考实现是**反的**。
-///
-/// 🧪 2026-11-30：**已经在板子上读通了**（用 `board/servoprobe`）——
-///   型号自报 `0x4D44`，数据 12 字节 = 3 × i16 陀螺仪 + 3 × half 四元数。
-///   ⚠️ **但那还只是"命令行里读得到"，不是"页面上看得到"** —— 页面这一块仍是空的，
-///   而这个区别必须写在脸上：**"能读"和"接进来了"是两件事。**
-///
-/// ⚠️ 要接进页面，得让 webd 去碰串口。而 webd 现在的定位是
-///   **只读 /proc 和 /sys，不起子进程、不碰设备**（见文件头）——
-///   开 `/dev/ttyS2` 还要 `stty` 设 1 Mbps，这就破了那条线。
-///   → 是个**架构选择**（webd 自己开串口 / 还是像 tofd 那样另起一个守护进程写文件），
-///     **还没定**，所以先如实说"没接进来"，不假装。
-fn render_body_imu() -> String {
-    let raw = match fs::read_to_string(BUS_IMU_FILE) {
-        Ok(v) => v,
-        Err(_) => {
-            return "<p class=\"tof-note\">⚠️ 没有机身 IMU 数据（<code>/run/busd/imu.txt</code> 不存在）\
-                    —— <code>busd</code> 起了吗？（<code>systemctl status busd</code>）</p>"
-                .into()
-        }
-    };
-    let s = match body_imu_parse(raw.lines().next().unwrap_or("")) {
-        Some(s) => s,
-        None => return "<p class=\"tof-note\">⚠️ imu.txt 是空的 —— busd 刚起、还没读到第一帧？</p>".into(),
-    };
-
-    if !s.ok {
-        let hint = match s.error.as_str() {
-            "no-answer" => "总线上没人应答 —— 它上电了吗？（ID 200）",
-            e if e.starts_with("status-") => "它应答了，但报了个状态位 —— 见 journalctl -u busd",
-            _ => "见 journalctl -u busd",
-        };
-        return format!(
-            "<p class=\"tof-note\">⚠️ 机身 IMU 没数据：<code>{}</code><br>{}</p>",
-            html_escape(&s.error),
-            hint
-        );
-    }
-
-    let age = ago_text(s.ts_ms, now_ms());
-    let stale = (now_ms() - s.ts_ms) > 3000; // 3 秒没更新 = 值可能是旧的
-    let (gx, gy, gz) = (s.gyro[0], s.gyro[1], s.gyro[2]);
-    let r2d = 180.0 / std::f64::consts::PI;
-    let mag_dps = (gx * gx + gy * gy + gz * gz).sqrt() * r2d;
-    let (gstate, gicon, gnote) = gyro_verdict(mag_dps);
-
-    // ⭐ 姿态：这里**复用头部那块同一套公式**（把重力方向当水平仪）。
-    //    ⚠️ 但两个传感器的**原始坐标系不同**（安装朝向不同），所以数字不能直接比 ——
-    //    能比的是"**动的时候是不是一起动**"。
-    let grav = ImuReading { x: s.grav[0], y: s.grav[1], z: s.grav[2] };
-    let (pitch, roll) = grav.tilt_deg();
-    // ⭐ 又一个"有已知答案"的判据：重力方向**必须是单位向量**
-    let gm = grav.magnitude();
-    let (astate, aicon, anote) = if (gm - 1.0).abs() < 0.02 {
-        ("good", "●", "模长 1 —— 对上了")
-    } else {
-        ("warning", "▲", "模长不是 1 —— 四元数/反解有问题")
-    };
-
-    let quat_txt = match s.quat {
-        Some(q) => format!("x {:+.3} · y {:+.3} · z {:+.3} · w {:+.3}", q[0], q[1], q[2], q[3]),
-        // ⚠️ SFLP 没写表时，**不编一个"直立"出来**（参考实现说那是最坏的谎）
-        None => "⚠️ SFLP 还没写表（这三个 half 全 0）—— 不是「姿态为 0」".into(),
-    };
-
-    format!(
-        "<div class=\"tiles\">\
-           <div class=\"tile\"><div class=\"k\">合角速度 |ω|</div>\
-             <div class=\"v st {gstate}\"><span class=\"ic\">{gicon}</span>{md:.1} °/s</div>\
-             <div class=\"sub2\">{gnote} · 数据 {age}{stale_warn}</div></div>\
-           <div class=\"tile\"><div class=\"k\">三轴角速度（°/s）</div>\
-             <div class=\"v\" style=\"font-size:15px\">x {gx:+.1} · y {gy:+.1} · z {gz:+.1}</div>\
-             <div class=\"sub2\">🔄 <b>转一下机器人</b>，这三行应该跟着变 —— 这样不用手也能确认它在测</div></div>\
-           <div class=\"tile\"><div class=\"k\">姿态（重力方向）</div>\
-             <div class=\"v st {astate}\"><span class=\"ic\">{aicon}</span>俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°</div>\
-             <div class=\"sub2\">{anote}（|g| = {gm:.3}）</div></div>\
-           <div class=\"tile\"><div class=\"k\">四元数（SFLP 融合，传感器系）</div>\
-             <div class=\"v\" style=\"font-size:14px\">{quat_txt}</div>\
-             <div class=\"sub2\">⚠️ w 是反解出来的（那一半没写在总线上）</div></div>\
-         </div>\
-         <p class=\"tof-note\">⭐ 这一块是<b>躯干</b>姿态 —— 参考实现读的就是它。\
-         上面那块（头部）测的是<b>头</b>，头会跟着脖子转。<br>\
-         ⚠️ 两块的<b>原始坐标系不同</b>（安装朝向不一样），所以<b>数值不能直接比</b>；\
-         能比的是「<b>动的时候是不是一起动</b>」。</p>",
-        gstate = gstate,
-        gicon = gicon,
-        md = mag_dps,
-        gnote = gnote,
-        age = age,
-        stale_warn = if stale { " ⚠️ 值可能是旧的" } else { "" },
-        gx = gx * r2d,
-        gy = gy * r2d,
-        gz = gz * r2d,
-        astate = astate,
-        aicon = aicon,
-        pitch = pitch,
-        roll = roll,
-        anote = anote,
-        gm = gm,
-        quat_txt = quat_txt,
-    )
-}
-
 /// 距离 → 单元格里的文字颜色。
 /// ⚠️ 规范：**文字用文字色，不能穿系列色**。但这里是"数字压在色块上"，
 ///    属于色块内标签 —— 亮底色用深字、暗底色用亮字。
@@ -1132,83 +853,154 @@ fn tof_text_color(mm: i32) -> &'static str {
     }
 }
 
-fn render_tof() -> String {
-    match tof_read() {
-        TofState::Missing => {
-            "<p class=\"tof-note\">⚠️ 没有 ToF 数据（<code>/run/tof.txt</code> 不存在）—— \
-             <code>tofd</code> 起了吗？</p>"
-                .into()
-        }
-        TofState::Err(e) => {
-            let hint = match e.as_str() {
-                "no-sensor" => "传感器没应答 —— i2c3 的引脚复用换过来了吗？（见附录 F.9）",
-                "init-failed" => "固件灌失败 —— 传感器是不是另一代？（L5CX/L8CX 固件不同）",
-                "open-bus-failed" => "打不开 /dev/i2c-3 —— tofd 的用户在 i2c 组里吗？",
-                "bus-error" => "总线出错 —— 它和音频 codec 共用一条线，可能被挤了",
-                _ => "见 journalctl -u tofd",
-            };
-            format!(
-                "<p class=\"tof-note\">⚠️ ToF 状态：<code>{}</code><br>{}</p>",
-                html_escape(&e),
-                hint
-            )
-        }
-        TofState::Ok(f) => {
-            let mut g = String::new();
-            g.push_str("<div class=\"tof-grid\">");
-            for y in 0..8 {
-                for x in 0..8 {
-                    let i = y * 8 + x;
-                    let st = f.status[i];
-                    let mm = f.dist[i];
-                    if tof_cell_valid(st) && mm > 0 {
-                        g.push_str(&format!(
-                            "<div class=\"cell\" style=\"background:{};color:{}\">{}</div>",
-                            tof_color(mm),
-                            tof_text_color(mm),
-                            mm
-                        ));
-                    } else {
-                        // ⚠️ 无效格【不是靠颜色区分】—— 是"没有色块 + 一个破折号"
-                        g.push_str("<div class=\"cell none\">–</div>");
-                    }
-                }
-            }
-            g.push_str("</div>");
+// ══════════════════════════════════════════════════════════════
+// 面板模型：**一套数据，两种视图**
+//
+// ⭐ 为什么要这个抽象：以前每加一个模块就复制一段 HTML 模板，于是
+//    render_page 越来越长、越来越难改 —— **"笨重"的根子在这儿**。
+//    现在：**模块 = 一条数据**（`Panel`），排版交给两个渲染器：
+//      · render_work()  —— 工作模式：每模块一行，**一屏看完**
+//      · render_debug() —— 调试模式：卡片 + 原始值 + 动作
+//
+// ⛔ **页面文案的硬规矩：`note` 最多一行，而且只写「怎么判断对不对」。**
+//    原理、缘由、踩过的坑 —— 一律进 docs/Linux-知识地图.md。
+//    （这条是被用户点出来的："文字描述不够精简太啰嗦"。页面是仪表，
+//      不是说明书 —— **上一版就是被我自己写成了说明书。**）
+// ══════════════════════════════════════════════════════════════
 
-            format!(
-                "{g}\
-                 <div class=\"tof-meta\">\
-                   <span>有效格 <b>{}/64</b></span>\
-                   <span>最近 <b>{}</b> mm</span>\
-                   <span>最远 <b>{}</b> mm</span>\
-                   <span>平均 <b>{}</b> mm</span>\
-                   <span class=\"legend\">近\
-                     <i style=\"background:#84b9f3\"></i>\
-                     <i style=\"background:#519ced\"></i>\
-                     <i style=\"background:#2370cd\"></i>\
-                     <i style=\"background:#1757ac\"></i>\
-                   远 · 标尺 0–{} mm</span>\
-                 </div>",
-                f.valid, f.min_mm, f.max_mm, f.avg_mm, TOF_SCALE_MM as i32,
-            )
+/// 一个模块（或一行）的健康状态。
+/// ⚠️ 它是**三重的**：颜色 + 图标 + 文字，绝不能只靠颜色表意（色盲/打印要读得出来）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Good,
+    Warning,
+    Serious,
+    Critical,
+    /// 没有数据源（不是"坏"，是"还没接"）—— ⚠️ 别和 Critical 混为一谈
+    Muted,
+    /// 正在做事（录音/回放）
+    Busy,
+}
+
+impl State {
+    fn cls(self) -> &'static str {
+        match self {
+            State::Good => "good",
+            State::Warning => "warning",
+            State::Serious => "serious",
+            State::Critical => "critical",
+            State::Muted => "muted",
+            State::Busy => "busy",
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            State::Good => "●",
+            State::Warning => "▲",
+            State::Serious => "▲",
+            State::Critical => "■",
+            State::Muted => "○",
+            State::Busy => "◐",
+        }
+    }
+    fn text(self) -> &'static str {
+        match self {
+            State::Good => "正常",
+            State::Warning => "注意",
+            State::Serious => "异常",
+            State::Critical => "故障",
+            State::Muted => "未接入",
+            State::Busy => "进行中",
+        }
+    }
+    /// ⚠️ "未接入"（Muted）**排在正常之下** —— 它表示"这一格还没接数据源"，
+    ///    不该把整块面板判成故障。
+    fn rank(self) -> u8 {
+        match self {
+            State::Muted => 0,
+            State::Good => 1,
+            State::Busy => 2,
+            State::Warning => 3,
+            State::Serious => 4,
+            State::Critical => 5,
+        }
+    }
+    /// 取更严重的那个（工作模式每模块只有一个健康位）
+    fn worst(self, other: State) -> State {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
         }
     }
 }
 
-// ── 页面 ────────────────────────────────────────────────────────
-fn render_page() -> String {
-    let host = read_trim("/etc/hostname");
-    let kern = read_trim("/proc/sys/kernel/osrelease");
+/// 面板里的一行：标签 + 值（+ 可选的行内说明）。
+struct Row {
+    label: &'static str,
+    value: String,
+    state: Option<State>,
+    hint: Option<&'static str>,
+}
 
-    let temp = temp_c();
-    let (temp_txt, temp_state) = match temp {
-        Some(t) if t >= 80.0 => (format!("{t:.0} °C"), "critical"),
-        Some(t) if t >= 65.0 => (format!("{t:.0} °C"), "warning"),
-        Some(t) => (format!("{t:.0} °C"), "good"),
-        None => ("—".into(), "muted"),
+impl Row {
+    fn new(label: &'static str, value: String) -> Row {
+        Row { label, value, state: None, hint: None }
+    }
+    fn st(mut self, s: State) -> Row {
+        self.state = Some(s);
+        self
+    }
+    fn hint(mut self, h: &'static str) -> Row {
+        self.hint = Some(h);
+        self
+    }
+}
+
+/// 一个动作按钮。⚠️ `on=false` 时渲染成**灰的、不隐藏** ——
+///    隐藏会让人以为"按钮没了"。
+struct Action {
+    label: &'static str,
+    href: String,
+    on: bool,
+}
+
+struct Panel {
+    title: &'static str,
+    /// 它挂在哪条总线上 —— ⭐ 分组按**总线**，因为调硬件就是总线视角
+    ///（"这条线上还有谁在说话"/"谁占着它"）
+    bus: &'static str,
+    state: State,
+    /// ⭐ 工作模式那一行显示的东西：**一个关键数**（不是全部）
+    summary: String,
+    rows: Vec<Row>,
+    actions: Vec<Action>,
+    /// 特殊可视化（ToF 的 8×8 热图、电平条）—— 一般面板没有
+    body: Option<String>,
+    /// ⛔ 最多一行，只写"怎么判断对不对"
+    note: Option<&'static str>,
+}
+
+/// 加速度计合模长 → (状态, 说明)。⭐ 判据是"有已知答案"的：静止必须是 9.8。
+fn accel_verdict(g: f64) -> (State, &'static str) {
+    if (g - G_STANDARD).abs() < 0.3 {
+        (State::Good, "对得上重力")
+    } else if (g - G_STANDARD).abs() < 1.5 {
+        (State::Warning, "接近重力但偏了 —— 在动？")
+    } else if g < 1.0 {
+        (State::Critical, "几乎为零 —— 没在测")
+    } else {
+        (State::Warning, "和重力差得多 —— 标定不对？")
+    }
+}
+
+fn panel_soc() -> Panel {
+    let (temp_txt, temp_state) = match temp_c() {
+        Some(t) if t >= 80.0 => (format!("{t:.0} °C"), State::Critical),
+        Some(t) if t >= 65.0 => (format!("{t:.0} °C"), State::Warning),
+        Some(t) => (format!("{t:.0} °C"), State::Good),
+        None => ("—".into(), State::Muted),
     };
-
     let mem = mem_human();
     let mem_pct: u32 = mem
         .rsplit('(')
@@ -1216,157 +1008,554 @@ fn render_page() -> String {
         .and_then(|v| v.trim_end_matches([')', '%']).parse().ok())
         .unwrap_or(0);
     let mem_state = if mem_pct >= 90 {
-        "critical"
+        State::Critical
     } else if mem_pct >= 75 {
-        "warning"
+        State::Warning
     } else {
-        "good"
+        State::Good
     };
-
-    format!(
-        r#"<!doctype html>
-<html lang="zh-CN"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="{REFRESH_SECS}">
-<title>webd · {host}</title>
-<style>
-  :root {{
-    color-scheme: dark;
-    --plane:#0b0b0b; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c;
-    --line:#303030; --border:rgba(255,255,255,.10);
-    --good:#0aac23; --warning:#fbb315; --serious:#f18a59; --critical:#dc3c3d;
-  }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; background:var(--plane); color:var(--ink);
-         font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
-  .wrap {{ max-width:980px; margin:0 auto; padding:22px 18px 44px; }}
-  header {{ display:flex; align-items:baseline; gap:12px; margin-bottom:18px; }}
-  h1 {{ font-size:16px; margin:0; font-weight:600; letter-spacing:.02em; }}
-  header .sub {{ color:var(--ink2); font-size:12px; }}
-  .tiles {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(168px,1fr));
-            gap:10px; margin-bottom:20px; }}
-  .tile {{ background:var(--surface); border:1px solid var(--border);
-           border-radius:10px; padding:12px 14px; }}
-  .tile .k {{ color:var(--ink2); font-size:11px; letter-spacing:.06em;
-              text-transform:uppercase; margin-bottom:7px; }}
-  .tile .v {{ font-size:19px; font-variant-numeric:tabular-nums; }}
-  /* ⚠️ 状态【不靠颜色单独表意】—— 每条都带图标 + 文字 */
-  .st {{ display:inline-flex; align-items:center; gap:6px; font-size:15px; }}
-  .st .ic {{ font-size:13px; }}
-  .st.good .ic {{ color:var(--good); }}
-  .st.warning .ic {{ color:var(--warning); }}
-  .st.critical .ic {{ color:var(--critical); }}
-  .st.muted .ic, .st.muted {{ color:var(--ink2); }}
-  h2 {{ font-size:12px; color:var(--ink2); font-weight:500; letter-spacing:.08em;
-        text-transform:uppercase; margin:26px 0 8px; }}
-  pre.log {{ background:var(--surface); border:1px solid var(--border);
-             border-radius:10px; padding:12px 14px; margin:0;
-             max-height:58vh; overflow:auto; font-size:12px; line-height:1.6;
-             white-space:pre-wrap; word-break:break-all; color:var(--ink); }}
-  footer {{ color:var(--ink2); font-size:11px; margin-top:16px; }}
-  footer a {{ color:var(--ink2); }}
-
-  /* ── ToF 8×8 热图 ──
-     ⚠️ 顺序型编码：单色（蓝）由亮到暗，近处亮、远处暗。
-        间隔 2px 是"表面缝"—— 让相邻色块不糊在一起。 */
-  .tof-grid {{ display:grid; grid-template-columns:repeat(8,1fr);
-               gap:2px; background:var(--surface);
-               border:1px solid var(--border); border-radius:10px;
-               padding:2px; max-width:460px; }}
-  .cell {{ aspect-ratio:1; display:flex; align-items:center; justify-content:center;
-           font-size:11px; font-variant-numeric:tabular-nums; border-radius:3px; }}
-  /* ⚠️ 无效格【不靠颜色】区分：没有色块 + 一个破折号 */
-  .cell.none {{ background:#232323; color:var(--ink2); }}
-  .tof-meta {{ display:flex; flex-wrap:wrap; gap:14px; margin-top:10px;
-               color:var(--ink2); font-size:12px; align-items:center; }}
-  .tof-meta b {{ color:var(--ink); }}
-  .legend {{ display:inline-flex; align-items:center; gap:3px; }}
-  .legend i {{ width:15px; height:10px; border-radius:2px; display:inline-block; }}
-  .tof-note {{ color:var(--ink2); font-size:12px; background:var(--surface);
-               border:1px solid var(--border); border-radius:8px; padding:10px 12px; }}
-  .tof-note code {{ color:var(--ink); }}
-
-  /* ── 麦克风电平条 ──
-     单色（蓝），和 ToF 用同一族 —— 页面里两个"量"读起来是一套东西。
-     ⚠️ 刻度是 dB 不是线性：线性表在安静环境下几乎是死的。 */
-  .meter {{ height:14px; background:var(--surface); border:1px solid var(--border);
-            border-radius:7px; overflow:hidden; max-width:460px; }}
-  .meter i {{ display:block; height:100%; background:#519ced; }}
-
-  /* ── 录音/回放的按钮 ──
-     ⚠️ 忙的时候不是"藏起来"而是变灰（.off）—— 藏起来会让人以为按钮没了。
-     按钮文字本身说明了它要做什么，不靠颜色单独表意。 */
-  .btns {{ display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 8px; }}
-  .btn {{ display:inline-block; padding:7px 13px; border-radius:8px;
-          border:1px solid var(--border); background:var(--surface);
-          color:var(--ink); text-decoration:none; font-size:13px; }}
-  .btn:hover {{ border-color:#519ced; }}
-  .btn.off {{ color:var(--ink2); border-style:dashed; }}
-  .busy {{ color:var(--warning); }}
-  .tile .sub2 {{ color:var(--ink2); font-size:11px; margin-top:4px; }}
-</style></head><body><div class="wrap">
-
-<header>
-  <h1>webd</h1>
-  <span class="sub">{host} · {kern}</span>
-</header>
-
-<div class="tiles">
-  <div class="tile"><div class="k">运行时长</div><div class="v">{uptime}</div></div>
-  <div class="tile"><div class="k">内存</div>
-    <div class="v st {mem_state}"><span class="ic">{mem_icon}</span>{mem}</div></div>
-  <div class="tile"><div class="k">CPU 温度</div>
-    <div class="v st {temp_state}"><span class="ic">{temp_icon}</span>{temp_txt}</div></div>
-</div>
-
-<h2>IMU · 头部（BMI088 · 加速度计 + 陀螺仪）</h2>
-{imu}
-{gyro}
-
-<h2>IMU · 机身（舵机总线 ID 200 · 飞特协议）</h2>
-{body_imu}
-
-<h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
-{tof}
-
-<h2>麦克风 · 实时电平</h2>
-{audio}
-
-<h2>日志 · /var/log/syslog 最后 {LOG_LINES} 行</h2>
-<pre class="log">{log}</pre>
-
-<footer>每 {REFRESH_SECS} 秒自动刷新 · <a href="/">手动刷新</a> ·
-  ⚠️ 局域网明文（Basic 认证），别暴露到公网</footer>
-</div></body></html>"#,
-        host = html_escape(&host),
-        kern = html_escape(&kern),
-        uptime = uptime_human(),
-        mem = html_escape(&mem),
-        mem_state = mem_state,
-        mem_icon = status_icon(mem_state),
-        temp_txt = temp_txt,
-        temp_state = temp_state,
-        temp_icon = status_icon(temp_state),
-        imu = render_imu(),
-        gyro = render_gyro(),
-        body_imu = render_body_imu(),
-        tof = render_tof(),
-        audio = render_audio(),
-        log = html_escape(&tail(SYSLOG, LOG_LINES)),
-    )
-}
-
-fn status_icon(state: &str) -> &'static str {
-    match state {
-        "good" => "●",
-        "warning" => "▲",
-        "critical" => "■",
-        _ => "○",
+    Panel {
+        title: "SoC 本体",
+        bus: "SoC",
+        state: temp_state.worst(mem_state),
+        summary: format!("{temp_txt} · 内存 {mem_pct}%"),
+        rows: vec![
+            Row::new("运行时长", uptime_human()),
+            Row::new("内存", mem).st(mem_state),
+            Row::new("CPU 温度", temp_txt).st(temp_state),
+        ],
+        actions: vec![],
+        body: None,
+        note: None,
     }
 }
 
-/// 日志片段（给以后做局部刷新用 —— 现在页面是整页刷新，所以没接上）
+fn panel_accel() -> Panel {
+    // ⚠️ 这里只看【设备节点在不在】—— 那是"加速器横切三层"里**最外面那一层**。
+    //    节点在 ≠ 真能跑（NPU 就是：跑通要看耗时，19 ms 才是证据）。
+    let checks: [(&'static str, &str); 5] = [
+        ("NPU", "/dev/dri/card1"),
+        ("RGA", "/dev/rga"),
+        ("VPU", "/dev/mpp_service"),
+        ("ISP/CIF", "/dev/video0"),
+        ("DMA", "/dev/dma_heap"),
+    ];
+    let mut rows = Vec::new();
+    let mut miss = 0;
+    for (name, path) in checks {
+        let ok = fs::metadata(path).is_ok();
+        if !ok {
+            miss += 1;
+        }
+        rows.push(
+            Row::new(name, if ok { "有节点".into() } else { "没有".into() })
+                .st(if ok { State::Good } else { State::Critical }),
+        );
+    }
+    Panel {
+        title: "加速器",
+        bus: "SoC",
+        state: if miss == 0 { State::Good } else { State::Serious },
+        summary: if miss == 0 {
+            "节点齐".into()
+        } else {
+            format!("缺 {miss} 个")
+        },
+        rows,
+        actions: vec![],
+        body: None,
+        note: Some("只看节点在不在 —— ⚠️ 节点在 ≠ 真能跑"),
+    }
+}
+
+fn panel_audio() -> Panel {
+    let lvl = audio_read();
+    let cmd = fs::read_to_string(AUDIO_STATUS_FILE)
+        .ok()
+        .and_then(|raw| audio_status_parse(raw.lines().next().unwrap_or("")));
+    let busy = cmd
+        .as_ref()
+        .map(|s| s.state == "recording" || s.state == "playing")
+        .unwrap_or(false);
+    let has_wav = fs::metadata(AUDIO_WAV).map(|m| m.len() > 44).unwrap_or(false);
+
+    let mut rows = Vec::new();
+    let (mut state, summary) = match &lvl {
+        Some(a) => {
+            rows.push(Row::new("电平", format!("{:.0} dBFS", a.dbfs)));
+            rows.push(Row::new("峰值", format!("{} / 32768", a.peak)));
+            rows.push(Row::new("RMS", format!("{:.0}", a.rms)));
+            (State::Good, format!("{:.0} dBFS", a.dbfs))
+        }
+        None => (State::Muted, "无数据".into()),
+    };
+
+    let last = match &cmd {
+        None => "还没有录音".to_string(),
+        Some(s) if s.state == "recording" => format!("正在录 {} 秒…", s.secs),
+        Some(s) if s.state == "playing" => "正在回放…".to_string(),
+        Some(s) => match (s.cmd.as_str(), s.ok) {
+            ("rec", Some(true)) => format!(
+                "录了 {} 秒 · {} KB · {}",
+                s.secs,
+                s.bytes / 1024,
+                ago_text(s.ts_ms, now_ms())
+            ),
+            ("play", Some(true)) => format!("回放过 · {}", ago_text(s.ts_ms, now_ms())),
+            (c, Some(true)) => format!("{c} 完成 · {}", ago_text(s.ts_ms, now_ms())),
+            (c, Some(false)) => format!("{c} 失败：{}", s.error),
+            (c, None) => format!("{c} · {}", ago_text(s.ts_ms, now_ms())),
+        },
+    };
+    rows.push(Row::new("录音/回放", last));
+
+    if busy {
+        state = State::Busy;
+    }
+    let meter = lvl.as_ref().map(|a| {
+        format!(
+            "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>",
+            audio_bar_pct(a.dbfs)
+        )
+    });
+    Panel {
+        title: "音频（codec · mic · 喇叭）",
+        bus: "i2c-3",
+        state,
+        summary,
+        rows,
+        actions: vec![
+            Action { label: "🎙 录音 5 秒", href: "/rec".into(), on: !busy },
+            Action { label: "🔊 回放", href: "/play".into(), on: !busy && has_wav },
+            Action { label: "⬇ 下载录音", href: "/rec.wav".into(), on: has_wav },
+        ],
+        body: meter,
+        note: Some("👋 拍一下手 —— 这一行要跳；下载来的 WAV 能在你电脑上听"),
+    }
+}
+
+fn panel_head_imu() -> Panel {
+    let acc = imu_read();
+    let gyr = gyro_read();
+    let mut rows = Vec::new();
+    let mut state = State::Good;
+
+    match &acc {
+        Some(a) => {
+            let g = a.magnitude();
+            let (s, hint) = accel_verdict(g);
+            state = state.worst(s);
+            rows.push(Row::new("合加速度 |g|", format!("{g:.2} m/s²")).st(s).hint(hint));
+            let (pitch, roll) = a.tilt_deg();
+            rows.push(Row::new("倾角", format!("俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°")));
+            rows.push(Row::new(
+                "三轴",
+                format!("x {:+.2} · y {:+.2} · z {:+.2}", a.x, a.y, a.z),
+            ));
+        }
+        None => {
+            state = State::Critical;
+            rows.push(Row::new("合加速度 |g|", "没找到设备".into()).st(State::Critical));
+        }
+    }
+    match &gyr {
+        Some(w) => {
+            let dps = w.magnitude() * 180.0 / std::f64::consts::PI;
+            let (s, hint) = gyro_verdict(dps);
+            state = state.worst(s);
+            rows.push(Row::new("合角速度 |ω|", format!("{dps:.1} °/s")).st(s).hint(hint));
+            let (dx, dy, dz) = w.dps();
+            rows.push(Row::new(
+                "三轴角速度",
+                format!("x {dx:+.1} · y {dy:+.1} · z {dz:+.1}"),
+            ));
+        }
+        None => {
+            state = state.worst(State::Critical);
+            rows.push(Row::new("合角速度 |ω|", "没找到设备".into()).st(State::Critical));
+        }
+    }
+
+    let summary = match (&acc, &gyr) {
+        (Some(a), Some(w)) => format!(
+            "|g| {:.1} · |ω| {:.1}",
+            a.magnitude(),
+            w.magnitude() * 180.0 / std::f64::consts::PI
+        ),
+        _ => "缺设备".into(),
+    };
+    Panel {
+        title: "头部 IMU（BMI088）",
+        bus: "i2c-3",
+        state,
+        summary,
+        rows,
+        actions: vec![],
+        body: None,
+        note: Some("判据：|g| 怎么翻都该 ≈9.8；|ω| 静止该 ≈0（动了才不为 0）"),
+    }
+}
+
+fn panel_tof() -> Panel {
+    match tof_read() {
+        TofState::Missing => Panel {
+            title: "ToF（VL53L5CX）",
+            bus: "i2c-3",
+            state: State::Muted,
+            summary: "无数据".into(),
+            rows: vec![],
+            actions: vec![],
+            body: None,
+            note: Some("tofd 起了吗？（systemctl status tofd）"),
+        },
+        TofState::Err(e) => Panel {
+            title: "ToF（VL53L5CX）",
+            bus: "i2c-3",
+            state: State::Critical,
+            summary: e.clone(),
+            rows: vec![Row::new("错误", e).st(State::Critical)],
+            actions: vec![],
+            body: None,
+            note: Some("i2c3 的引脚复用换过来了吗？（架构 F.9）"),
+        },
+        TofState::Ok(f) => {
+            let mut g = String::new();
+            g.push_str("<div class=\"tof-grid\">");
+            for i in 0..64 {
+                let st = f.status[i];
+                let mm = f.dist[i];
+                if tof_cell_valid(st) && mm > 0 {
+                    g.push_str(&format!(
+                        "<div class=\"cell\" style=\"background:{};color:{}\">{}</div>",
+                        tof_color(mm),
+                        tof_text_color(mm),
+                        mm
+                    ));
+                } else {
+                    // ⚠️ 无效格【不靠颜色】区分：没有色块 + 一个破折号
+                    g.push_str("<div class=\"cell none\">–</div>");
+                }
+            }
+            g.push_str("</div>");
+            let state = if f.valid == 0 { State::Warning } else { State::Good };
+            Panel {
+                title: "ToF（VL53L5CX）",
+                bus: "i2c-3",
+                state,
+                summary: format!("最近 {} mm", f.min_mm),
+                rows: vec![
+                    Row::new("有效格", format!("{}/64", f.valid)),
+                    Row::new("最近 / 最远", format!("{} / {} mm", f.min_mm, f.max_mm)),
+                    Row::new("平均", format!("{} mm", f.avg_mm)),
+                ],
+                actions: vec![],
+                body: Some(g),
+                note: Some("手移近 → 格子变亮、数字变小（有方向性才算证明）"),
+            }
+        }
+    }
+}
+
+fn panel_body_imu() -> Panel {
+    let parsed = fs::read_to_string(BUS_IMU_FILE)
+        .ok()
+        .and_then(|raw| body_imu_parse(raw.lines().next().unwrap_or("")));
+
+    let s = match parsed {
+        None => {
+            return Panel {
+                title: "机身 IMU（总线 ID 200）",
+                bus: "ttyS2",
+                state: State::Muted,
+                summary: "无数据".into(),
+                rows: vec![],
+                actions: vec![],
+                body: None,
+                note: Some("busd 起了吗？（systemctl status busd）"),
+            }
+        }
+        Some(s) => s,
+    };
+    if !s.ok {
+        return Panel {
+            title: "机身 IMU（总线 ID 200）",
+            bus: "ttyS2",
+            state: State::Critical,
+            summary: format!("没读到：{}", s.error),
+            rows: vec![Row::new("错误", s.error.clone()).st(State::Critical)],
+            actions: vec![],
+            body: None,
+            note: None,
+        };
+    }
+
+    let r2d = 180.0 / std::f64::consts::PI;
+    let mag = (s.gyro[0].powi(2) + s.gyro[1].powi(2) + s.gyro[2].powi(2)).sqrt() * r2d;
+    let (gs, ghint) = gyro_verdict(mag);
+    let grav = ImuReading { x: s.grav[0], y: s.grav[1], z: s.grav[2] };
+    let (pitch, roll) = grav.tilt_deg();
+    let gm = grav.magnitude();
+    let ast = if (gm - 1.0).abs() < 0.02 { State::Good } else { State::Warning };
+    let age = ago_text(s.ts_ms, now_ms());
+    let stale = (now_ms() - s.ts_ms) > 3000;
+
+    let quat = match s.quat {
+        Some(q) => format!("x {:+.3} y {:+.3} z {:+.3} w {:+.3}", q[0], q[1], q[2], q[3]),
+        // ⚠️ SFLP 没写表时【不编一个"直立"出来】
+        None => "SFLP 还没写表（不是「姿态为 0」）".into(),
+    };
+
+    Panel {
+        title: "机身 IMU（总线 ID 200）",
+        bus: "ttyS2",
+        state: gs.worst(ast),
+        summary: format!("|ω| {mag:.1} °/s · |g| {gm:.3}"),
+        rows: vec![
+            Row::new("合角速度 |ω|", format!("{mag:.1} °/s")).st(gs).hint(ghint),
+            Row::new(
+                "三轴角速度",
+                format!("x {:+.1} · y {:+.1} · z {:+.1}", s.gyro[0] * r2d, s.gyro[1] * r2d, s.gyro[2] * r2d),
+            ),
+            Row::new("姿态（重力方向）", format!("俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°")).st(ast),
+            Row::new("重力模长", format!("{gm:.3}")).st(ast).hint("必须是 1.000"),
+            Row::new("四元数", quat),
+            Row::new("数据新鲜度", age).st(if stale { State::Warning } else { State::Good }),
+        ],
+        actions: vec![],
+        body: None,
+        note: Some("⭐ 这块才是【躯干】姿态；头部那块测的是【头】（会跟脖子转）"),
+    }
+}
+
+fn panel_servo_bus() -> Panel {
+    Panel {
+        title: "舵机总线（15 舵机）",
+        bus: "ttyS2",
+        state: State::Muted,
+        summary: "⏳ 未接入持续采集".into(),
+        rows: vec![],
+        actions: vec![],
+        body: None,
+        note: Some("上次实测（2026-11-30）：16 个设备全在 · 电压 7.5 V · 温度 30 °C"),
+    }
+}
+
+fn build_panels() -> Vec<Panel> {
+    vec![
+        panel_soc(),
+        panel_accel(),
+        panel_audio(),
+        panel_head_imu(),
+        panel_tof(),
+        panel_body_imu(),
+        panel_servo_bus(),
+    ]
+}
+
+// ── 渲染器 ──────────────────────────────────────────────────────
+/// ⚠️ CSS 用 const + push_str 拼，**不用 format!** —— CSS 里 `{}` 太多，
+///    走 format! 就得把每个大括号写成 `{{ }}`，改一次错一次。
+const CSS: &str = r#"
+:root{color-scheme:dark;
+ --plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
+ --border:rgba(255,255,255,.10);
+ --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--plane);color:var(--ink);
+ font:13px/1.45 system-ui,-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;}
+.wrap{max-width:1180px;margin:0 auto;padding:14px 14px 30px}
+header{display:flex;align-items:baseline;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+h1{font-size:14px;margin:0;font-weight:600}
+.sub{color:var(--ink2);font-size:11px}
+.spacer{flex:1}
+.tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
+.tabs a.on{background:var(--surface);color:var(--ink)}
+/* 状态：色 + 图标 + 文字，三重编码 */
+.dot{display:inline-flex;justify-content:center;width:13px;font-size:12px}
+.good{color:var(--good)}.warning{color:var(--warning)}
+.serious{color:var(--serious)}.critical{color:var(--critical)}
+.muted{color:var(--ink2)}.busy{color:var(--warning)}
+/* 工作模式：一屏，每模块一行 */
+.work{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}
+.wrow{display:grid;grid-template-columns:16px 170px 56px 46px 1fr;align-items:center;
+ gap:8px;padding:7px 12px;border-top:1px solid var(--border);font-size:12px}
+.wrow:first-child{border-top:0}
+.wname{font-weight:600}
+.wbus{color:var(--ink2);font-size:10px}
+.wstate{font-size:11px}
+.wval{text-align:right;font-variant-numeric:tabular-nums}
+/* 调试模式：卡片 */
+/* ⚠️ align-items:start 是必须的：不然同一行的卡片会被拉到一样高，
+   于是短卡（SoC）下面空一大块、长卡（ToF）把整行撑高 —— 白扔屏幕。 */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:8px;
+ align-items:start}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.chead{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.chead b{font-size:12px}
+.chip{font-size:10px;color:var(--ink2);border:1px solid var(--border);border-radius:5px;padding:1px 5px}
+.cstate{font-size:10px;margin-left:auto}
+.rows{display:grid;gap:3px}
+.row{display:flex;gap:6px;font-size:11.5px;align-items:baseline}
+.k{color:var(--ink2);min-width:84px;flex:none}
+.v{font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:5px;flex-wrap:wrap}
+.hint{color:var(--ink2);font-size:10.5px}
+.acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.btn{display:inline-block;padding:5px 10px;border-radius:7px;border:1px solid var(--border);
+ background:var(--plane);color:var(--ink);text-decoration:none;font-size:11.5px}
+.btn:hover{border-color:#519ced}
+.btn.off{color:var(--ink2);border-style:dashed}
+.cnote{margin:8px 0 0;color:var(--ink2);font-size:10.5px;line-height:1.4}
+/* ToF 热图：单色顺序梯度（近亮远暗），无效格不靠颜色 */
+.tof-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:2px;background:var(--plane);
+ border:1px solid var(--border);border-radius:8px;padding:2px;max-width:296px;margin:9px 0 4px}
+.cell{aspect-ratio:1;display:flex;align-items:center;justify-content:center;
+ font-size:10px;font-variant-numeric:tabular-nums;border-radius:3px}
+.cell.none{background:#232323;color:var(--ink2)}
+.meter{height:10px;background:var(--plane);border:1px solid var(--border);border-radius:5px;
+ overflow:hidden;max-width:296px;margin:8px 0 2px}
+.meter i{display:block;height:100%;background:#519ced}
+details{margin-top:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+summary{cursor:pointer;padding:8px 12px;font-size:11px;color:var(--ink2)}
+details pre{margin:0;padding:0 12px 12px;max-height:50vh;overflow:auto;font-size:11px;
+ line-height:1.5;white-space:pre-wrap;word-break:break-all;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+footer{color:var(--ink2);font-size:10.5px;margin-top:12px}
+footer a{color:var(--ink2)}
+"#;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Work,
+    Debug,
+}
+
+fn page_shell(mode: Mode, inner: &str) -> String {
+    let host = html_escape(&read_trim("/etc/hostname"));
+    let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
+    let (w_on, d_on) = match mode {
+        Mode::Work => (" class=\"on\"", ""),
+        Mode::Debug => ("", " class=\"on\""),
+    };
+    let mut h = String::with_capacity(4096 + inner.len());
+    h.push_str("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n");
+    h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
+    // ⭐ 现在还是整页刷新（局部刷新是下一步）—— 工作模式慢一点没关系。
+    h.push_str(&format!(
+        "<meta http-equiv=\"refresh\" content=\"{REFRESH_SECS}\">\n<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
+    ));
+    h.push_str(&format!(
+        "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
+         <span class=\"spacer\"></span>\
+         <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav></header>\n"
+    ));
+    h.push_str(inner);
+    h.push_str(&format!(
+        "\n<footer>每 {REFRESH_SECS} 秒整页刷新 · 局域网明文（Basic 认证）· 别暴露到公网</footer>\n</div></body></html>"
+    ));
+    h
+}
+
+/// **工作模式**：每模块一行，一屏看完 —— 只回答"这台机器现在正不正常"。
+fn render_work() -> String {
+    let panels = build_panels();
+    let mut rows = String::new();
+    for p in &panels {
+        rows.push_str(&format!(
+            "<div class=\"wrow\">\
+               <span class=\"dot {cls}\">{ic}</span>\
+               <span class=\"wname\">{title}</span>\
+               <span class=\"wbus\">{bus}</span>\
+               <span class=\"wstate {cls}\">{stext}</span>\
+               <span class=\"wval\">{val}</span>\
+             </div>",
+            cls = p.state.cls(),
+            ic = p.state.icon(),
+            title = html_escape(p.title),
+            bus = p.bus,
+            stext = p.state.text(),
+            val = html_escape(&p.summary),
+        ));
+    }
+    page_shell(Mode::Work, &format!("<div class=\"work\">\n{rows}</div>"))
+}
+
+/// **调试模式**：卡片 + 原始值 + 判据 + 动作 —— 独立测任何一个模块。
+fn render_debug() -> String {
+    let panels = build_panels();
+    let mut cards = String::new();
+    for p in &panels {
+        let mut rows = String::new();
+        for r in &p.rows {
+            let dot = match r.state {
+                Some(s) => format!(
+                    "<span class=\"dot {} {}\">{}</span>",
+                    s.cls(),
+                    s.cls(),
+                    s.icon()
+                ),
+                None => String::new(),
+            };
+            let hint = match r.hint {
+                Some(x) => format!("<span class=\"hint\">{}</span>", html_escape(x)),
+                None => String::new(),
+            };
+            rows.push_str(&format!(
+                "<div class=\"row\"><span class=\"k\">{}</span><span class=\"v\">{}{}{}</span></div>",
+                html_escape(r.label),
+                dot,
+                html_escape(&r.value),
+                hint
+            ));
+        }
+        let acts: String = p
+            .actions
+            .iter()
+            .map(|a| {
+                if a.on {
+                    format!("<a class=\"btn\" href=\"{}\">{}</a>", a.href, a.label)
+                } else {
+                    format!("<span class=\"btn off\">{}</span>", a.label)
+                }
+            })
+            .collect();
+        let acts = if acts.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"acts\">{acts}</div>")
+        };
+        let body = p.body.clone().unwrap_or_default();
+        let note = match p.note {
+            Some(n) => format!("<p class=\"cnote\">{}</p>", html_escape(n)),
+            None => String::new(),
+        };
+        cards.push_str(&format!(
+            "<section class=\"card\">\
+               <div class=\"chead\">\
+                 <span class=\"dot {cls}\">{ic}</span><b>{title}</b>\
+                 <span class=\"chip\">{bus}</span>\
+                 <span class=\"cstate {cls}\">{stext}</span>\
+               </div>\
+               <div class=\"rows\">{rows}</div>{body}{acts}{note}\
+             </section>\n",
+            cls = p.state.cls(),
+            ic = p.state.icon(),
+            title = html_escape(p.title),
+            bus = p.bus,
+            stext = p.state.text(),
+        ));
+    }
+    let log = format!(
+        "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
+         <pre>{}</pre></details>",
+        html_escape(&tail(SYSLOG, LOG_LINES))
+    );
+    page_shell(
+        Mode::Debug,
+        &format!("<div class=\"grid\">\n{cards}</div>\n{log}"),
+    )
+}
+
 fn render_log_fragment() -> String {
     format!("<pre class=\"log\">{}</pre>", html_escape(&tail(SYSLOG, LOG_LINES)))
 }
@@ -1643,16 +1832,86 @@ mod tests {
     #[test]
     fn 陀螺仪静止判据() {
         // ⭐ 判据本身就是"自然界有已知答案"：静止 = 0
-        assert_eq!(gyro_verdict(0.0).0, "good");
+        assert_eq!(gyro_verdict(0.0).0, State::Good);
         // 实测静止噪声约 0.3 °/s —— 必须落在 good 里，否则页面会一直报黄
-        assert_eq!(gyro_verdict(0.3).0, "good");
-        assert_eq!(gyro_verdict(GYRO_REST_DPS - 0.01).0, "good");
+        assert_eq!(gyro_verdict(0.3).0, State::Good);
+        assert_eq!(gyro_verdict(GYRO_REST_DPS - 0.01).0, State::Good);
         // 过门槛就不是"静止"了
-        assert_eq!(gyro_verdict(GYRO_REST_DPS + 0.01).0, "warning");
-        assert_eq!(gyro_verdict(300.0).0, "warning");
+        assert_eq!(gyro_verdict(GYRO_REST_DPS + 0.01).0, State::Warning);
+        assert_eq!(gyro_verdict(300.0).0, State::Warning);
         // ⚠️ 一个容易写错的地方：静止判据是 **<**，负角速度取绝对值后同样成立
         //    （模长天然非负，所以这里只需要确认 0 那一侧）
-        assert_eq!(gyro_verdict(-0.0).0, "good");
+        assert_eq!(gyro_verdict(-0.0).0, State::Good);
+    }
+
+    // ── 面板模型 ─────────────────────────────────────────────────
+    #[test]
+    fn 状态合并是取更严重的那个() {
+        // ⭐ 工作模式每模块只有一个健康位 —— 合并规则写错，页面就会"报喜不报忧"
+        assert_eq!(State::Good.worst(State::Warning), State::Warning);
+        assert_eq!(State::Warning.worst(State::Good), State::Warning);
+        assert_eq!(State::Good.worst(State::Critical), State::Critical);
+        assert_eq!(State::Critical.worst(State::Good), State::Critical);
+        assert_eq!(State::Warning.worst(State::Serious), State::Serious);
+        // ⚠️ "未接入"排在正常【之下】—— 它不该把整块面板判成故障
+        assert_eq!(State::Good.worst(State::Muted), State::Good);
+        assert_eq!(State::Muted.worst(State::Good), State::Good);
+    }
+
+    #[test]
+    fn 状态是三重编码_不是只有颜色() {
+        // ⚠️ 规范：状态不能只靠颜色表意（色盲/打印要读得出来）
+        for s in [
+            State::Good,
+            State::Warning,
+            State::Serious,
+            State::Critical,
+            State::Muted,
+            State::Busy,
+        ] {
+            assert!(!s.icon().is_empty(), "每种状态都要有图标");
+            assert!(!s.text().is_empty(), "每种状态都要有文字");
+            assert!(!s.cls().is_empty());
+        }
+        // 图标要和颜色对得上（别把"故障"画成绿点）
+        assert_eq!(State::Critical.icon(), "■");
+        assert_eq!(State::Good.icon(), "●");
+    }
+
+    #[test]
+    fn 工作模式一模块一行_且带那个关键数() {
+        let panels = build_panels();
+        // 每个模块都要有：标题、总线标签、状态、**一个关键数**（工作模式那一行）
+        for p in &panels {
+            assert!(!p.title.is_empty());
+            assert!(!p.bus.is_empty(), "{} 没有总线标签", p.title);
+            assert!(!p.summary.is_empty(), "{} 没有工作模式的关键数", p.title);
+        }
+        // ⭐ 这几块必须都在（"全面"）—— 少一块就是覆盖有洞
+        let titles: Vec<&str> = panels.iter().map(|p| p.title).collect();
+        for want in ["SoC", "加速器", "音频", "头部 IMU", "ToF", "机身 IMU", "舵机"] {
+            assert!(
+                titles.iter().any(|t| t.contains(want)),
+                "面板里少了「{want}」：{titles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 页面文案不许写成说明书() {
+        // ⛔ 硬规矩：note 最多一行、而且都不长 —— 上一版就是被写成了说明书。
+        //    解释、原理、坑 —— 一律进 docs/。
+        for p in &build_panels() {
+            if let Some(n) = p.note {
+                assert!(n.chars().count() <= 48, "{} 的说明太长了（{} 字）：{n}", p.title, n.chars().count());
+                assert!(!n.contains('\n'), "{} 的说明不能换行", p.title);
+            }
+            for r in &p.rows {
+                if let Some(h) = r.hint {
+                    assert!(h.chars().count() <= 30, "{} 的行内说明太长：{h}", r.label);
+                }
+            }
+        }
     }
 
     // ── IMU · 机身（busd 写的那一行）──────────────────────────────

@@ -27,6 +27,12 @@ const TOF_FILE: &str = "/run/tofd/frame.txt";
 /// ToF 量程虽然到 4 m，但 2 m 以外在室内已经很"远"了，再拉开只会让近处挤成一团。
 const TOF_SCALE_MM: f64 = 2000.0;
 
+/// 麦克风电平守护（audiod）写的一行数据。格式见 board/audio/audiod.sh。
+const AUDIO_FILE: &str = "/run/audiod/level.txt";
+/// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
+/// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
+const AUDIO_FLOOR_DB: f64 = -60.0;
+
 fn main() {
     let listener = match TcpListener::bind(BIND) {
         Ok(l) => l,
@@ -360,6 +366,77 @@ fn tof_color(mm: i32) -> &'static str {
     RAMP[i.min(RAMP.len() - 1)]
 }
 
+// ── 麦克风电平 ─────────────────────────────────────────────────
+struct AudioLevel {
+    ts_ms: i64,
+    peak: i32,
+    rms: f64,
+    dbfs: f64,
+    n: i64,
+}
+
+/// 解析 audiod 写的那一行：
+///   ts=... peak=... rms=... dbfs=... n=...
+fn audio_parse(line: &str) -> Option<AudioLevel> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut a = AudioLevel { ts_ms: 0, peak: 0, rms: 0.0, dbfs: -99.0, n: 0 };
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => a.ts_ms = v.parse().unwrap_or(0),
+            "peak" => a.peak = v.parse().unwrap_or(0),
+            "rms" => a.rms = v.parse().unwrap_or(0.0),
+            "dbfs" => a.dbfs = v.parse().unwrap_or(-99.0),
+            "n" => a.n = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if a.n <= 0 {
+        return None;
+    }
+    Some(a)
+}
+
+fn audio_read() -> Option<AudioLevel> {
+    fs::read_to_string(AUDIO_FILE)
+        .ok()
+        .and_then(|raw| audio_parse(raw.lines().next().unwrap_or("")))
+}
+
+/// dBFS → 电平条宽度（%）。0 dBFS = 满，-60 dBFS = 空。
+fn audio_bar_pct(dbfs: f64) -> f64 {
+    ((dbfs - AUDIO_FLOOR_DB) / (0.0 - AUDIO_FLOOR_DB) * 100.0).clamp(0.0, 100.0)
+}
+
+fn render_audio() -> String {
+    let a = match audio_read() {
+        Some(a) => a,
+        None => {
+            return "<p class=\"tof-note\">⚠️ 没有麦克风数据（<code>/run/audiod/level.txt</code> 不存在）\
+                    —— <code>audiod</code> 起了吗？</p>"
+                .into()
+        }
+    };
+    let pct = audio_bar_pct(a.dbfs);
+    // ⭐ 数字和颜色一起给 —— 不靠色条单独表意
+    format!(
+        "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>\
+         <div class=\"tof-meta\">\
+           <span><b>{:.0}</b> dBFS</span>\
+           <span>峰值 <b>{}</b> / 32768</span>\
+           <span>RMS <b>{:.0}</b></span>\
+           <span class=\"hint\">👋 <b>拍一下手</b>，这条应该跳 —— 这样不用耳朵也能确认 mic</span>\
+         </div>",
+        pct, a.dbfs, a.peak, a.rms
+    )
+}
+
 /// 距离 → 单元格里的文字颜色。
 /// ⚠️ 规范：**文字用文字色，不能穿系列色**。但这里是"数字压在色块上"，
 ///    属于色块内标签 —— 亮底色用深字、暗底色用亮字。
@@ -525,6 +602,13 @@ fn render_page() -> String {
   .tof-note {{ color:var(--ink2); font-size:12px; background:var(--surface);
                border:1px solid var(--border); border-radius:8px; padding:10px 12px; }}
   .tof-note code {{ color:var(--ink); }}
+
+  /* ── 麦克风电平条 ──
+     单色（蓝），和 ToF 用同一族 —— 页面里两个"量"读起来是一套东西。
+     ⚠️ 刻度是 dB 不是线性：线性表在安静环境下几乎是死的。 */
+  .meter {{ height:14px; background:var(--surface); border:1px solid var(--border);
+            border-radius:7px; overflow:hidden; max-width:460px; }}
+  .meter i {{ display:block; height:100%; background:#519ced; }}
 </style></head><body><div class="wrap">
 
 <header>
@@ -543,6 +627,9 @@ fn render_page() -> String {
 <h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
 {tof}
 
+<h2>麦克风 · 实时电平</h2>
+{audio}
+
 <h2>日志 · /var/log/syslog 最后 {LOG_LINES} 行</h2>
 <pre class="log">{log}</pre>
 
@@ -559,6 +646,7 @@ fn render_page() -> String {
         temp_state = temp_state,
         temp_icon = status_icon(temp_state),
         tof = render_tof(),
+        audio = render_audio(),
         log = html_escape(&tail(SYSLOG, LOG_LINES)),
     )
 }
@@ -695,5 +783,38 @@ mod tests {
             assert!(c.starts_with('#'), "应该是颜色");
             assert_ne!(c, "#191919", "不能和底色一样");
         }
+    }
+
+    // ── 麦克风电平 ───────────────────────────────────────────────
+    #[test]
+    fn 解析_audio_那一行() {
+        let a = audio_parse("ts=1733000000000 peak=1234 rms=456.7 dbfs=-37.1 n=32000")
+            .expect("应该解析成功");
+        assert_eq!(a.peak, 1234);
+        assert_eq!(a.rms, 456.7);
+        assert_eq!(a.dbfs, -37.1);
+        assert_eq!(a.n, 32000);
+    }
+
+    #[test]
+    fn 解析_audio_坏数据不误判() {
+        assert!(audio_parse("").is_none());
+        assert!(audio_parse("   ").is_none());
+        // ⚠️ n=0 表示"这一块没采到样本"——不能被当成一个有效的安静读数
+        assert!(audio_parse("ts=1 peak=0 rms=0 dbfs=-99 n=0").is_none());
+    }
+
+    #[test]
+    fn 电平条的刻度是_db_不是线性() {
+        // 满量程 → 100%
+        assert!((audio_bar_pct(0.0) - 100.0).abs() < 0.01);
+        // 刻度下限 → 0%
+        assert!((audio_bar_pct(-60.0) - 0.0).abs() < 0.01);
+        // 更安静的也不能是负的
+        assert_eq!(audio_bar_pct(-200.0), 0.0);
+        // ⭐ 关键：如果是线性刻度，-40dBFS 只有 0.03% 宽 —— 等于看不见。
+        //    dB 刻度下它应该是三分之一左右（能看见）。
+        let p = audio_bar_pct(-40.0);
+        assert!(p > 30.0 && p < 35.0, "dB 刻度下 -40dBFS 应该 ≈33%，实际 {p}");
     }
 }

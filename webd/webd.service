@@ -15,6 +15,13 @@ ExecStart=/usr/local/bin/webd
 User=webd
 Group=adm
 
+# ⭐ webd 自己【也写一个文件】了：麦克风那个"录音/回放"按钮，
+#    是把请求写进 /run/webd/audio-req（见 board/audio/audiod.sh 顶部）。
+#    /run/webd 由 systemd 建好并交给这个服务用户 —— 它仍然是【不碰设备、不起子进程】，
+#    只是多了"往自己目录里写一个请求文件"这一件事。
+RuntimeDirectory=webd
+RuntimeDirectoryMode=0755
+
 # 挂了自动拉起 —— 但不设 Restart=always 到死循环，给个退避
 Restart=on-failure
 RestartSec=3

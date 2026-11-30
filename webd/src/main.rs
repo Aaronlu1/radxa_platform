@@ -30,6 +30,25 @@ const TOF_SCALE_MM: f64 = 2000.0;
 /// 麦克风电平守护（audiod）写的一行数据。格式见 board/audio/audiod.sh。
 const AUDIO_FILE: &str = "/run/audiod/level.txt";
 
+/// ⭐ 录音/回放的**请求文件**（webd 写 → audiod 读）。
+///
+/// ⚠️ **webd 从这里开始会"写文件"了** —— 但它仍然**不碰设备、不起子进程**：
+///    声卡归 audiod 独占，webd 只是把"我要录 5 秒"写成一个请求。
+///    ⭐ 用 `ts` 当**请求号**：audiod 只处理没见过的 ts，
+///      所以**谁都不用删这个文件**，也就不必给 audiod 写权限（权限模型一点没动）。
+/// 🔁 MCU 类比：这就是个**命令寄存器**，audiod 在轮询它。
+const AUDIO_REQ: &str = "/run/webd/audio-req";
+
+/// audiod 写的"最近一次请求的状态"。格式见 board/audio/audiod.sh。
+const AUDIO_STATUS_FILE: &str = "/run/audiod/audio-status.txt";
+
+/// audiod 录下来的那一段。
+const AUDIO_WAV: &str = "/run/audiod/last.wav";
+
+/// 网页上那个按钮录多少秒。⚠️ 它同时也是**协议里的一个字段**（`secs=`），
+/// 以后要做"3 秒 / 10 秒"只是改这里 + 多个按钮。
+const REC_SECS: u32 = 5;
+
 /// 机身 IMU —— 由 **busd**（舵机/IMU 总线守护）写。格式见 board/busd/busd.sh。
 ///
 /// ⭐ **为什么是"读文件"而不是 webd 自己去开 /dev/ttyS2**：
@@ -129,17 +148,32 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
         return Ok(());
     }
 
-    let body = match path.as_str() {
-        "/" => render_page(),
-        "/log" => render_log_fragment(),
-        _ => {
-            return respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n");
+    match path.as_str() {
+        "/" => {
+            let body = render_page();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
-    };
-    respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        "/log" => {
+            let body = render_log_fragment();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        // ── 麦克风的两个"动作" ──
+        // ⚠️ 它们**故意不在首页上直接触发**：首页每 5 秒自动刷新，
+        //    直接在首页上放个动作链接，会**每 5 秒重复录一次**。
+        //    所以是"点一下 → 换个页面 → 干完自动跳回来"。
+        "/rec" => action_rec(&mut s),
+        "/play" => action_play(&mut s),
+        "/rec.wav" => serve_wav(&mut s),
+        _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
+    }
 }
 
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Result<()> {
+    respond_bytes(s, code, ctype, body.as_bytes())
+}
+
+/// 回一段**二进制**（WAV 用）。和 respond 的区别只有一处：长度算的是**字节**不是字符。
+fn respond_bytes(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         404 => "Not Found",
@@ -148,9 +182,10 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Re
     write!(
         s,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
+    s.write_all(body)?;
     s.flush()
 }
 
@@ -442,26 +477,226 @@ fn audio_bar_pct(dbfs: f64) -> f64 {
 }
 
 fn render_audio() -> String {
-    let a = match audio_read() {
-        Some(a) => a,
-        None => {
-            return "<p class=\"tof-note\">⚠️ 没有麦克风数据（<code>/run/audiod/level.txt</code> 不存在）\
-                    —— <code>audiod</code> 起了吗？</p>"
-                .into()
+    // ── 上半：实时电平（没数据也要照常显示按钮 —— 按钮不依赖电平）──
+    let meter = match audio_read() {
+        Some(a) => {
+            let pct = audio_bar_pct(a.dbfs);
+            // ⭐ 数字和颜色一起给 —— 不靠色条单独表意
+            format!(
+                "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>\
+                 <div class=\"tof-meta\">\
+                   <span><b>{:.0}</b> dBFS</span>\
+                   <span>峰值 <b>{}</b> / 32768</span>\
+                   <span>RMS <b>{:.0}</b></span>\
+                   <span class=\"hint\">👋 <b>拍一下手</b>，这条应该跳 —— 这样不用耳朵也能确认 mic</span>\
+                 </div>",
+                pct, a.dbfs, a.peak, a.rms
+            )
+        }
+        None => "<p class=\"tof-note\">⚠️ 没有电平数据（<code>/run/audiod/level.txt</code> 不存在）\
+                 —— <code>audiod</code> 起了吗？</p>"
+            .into(),
+    };
+
+    // ── 下半：录音 / 回放 ──
+    let st = fs::read_to_string(AUDIO_STATUS_FILE)
+        .ok()
+        .and_then(|raw| audio_status_parse(raw.lines().next().unwrap_or("")));
+
+    let busy = st
+        .as_ref()
+        .map(|s| s.state == "recording" || s.state == "playing")
+        .unwrap_or(false);
+
+    // ⚠️ 忙的时候把按钮**变成灰的**（而不是藏起来）—— 藏起来会让人以为"按钮没了"。
+    let btn = |href: &str, label: &str, on: bool| -> String {
+        if on {
+            format!("<a class=\"btn\" href=\"{href}\">{label}</a>")
+        } else {
+            format!("<span class=\"btn off\">{label}（正在忙）</span>")
         }
     };
-    let pct = audio_bar_pct(a.dbfs);
-    // ⭐ 数字和颜色一起给 —— 不靠色条单独表意
+    let has_wav = fs::metadata(AUDIO_WAV).map(|m| m.len() > 44).unwrap_or(false);
+
+    let last = match &st {
+        None => "<span>还没有录音 —— 点「录音」试试</span>".to_string(),
+        Some(s) => {
+            let age = ago_text(s.ts_ms, now_ms());
+            match (s.state.as_str(), s.ok) {
+                ("recording", _) => format!("<span class=\"busy\">🎙 正在录 {} 秒…</span>", s.secs),
+                ("playing", _) => "<span class=\"busy\">🔊 正在回放…</span>".to_string(),
+                (_, Some(true)) if s.cmd == "rec" => format!(
+                    "<span>⭐ 最近一次录音：<b>{} 秒</b> · {} KB · {}</span>",
+                    s.secs,
+                    s.bytes / 1024,
+                    age
+                ),
+                (_, Some(true)) => format!("<span>⭐ 最近一次回放：成功 · {}</span>", age),
+                (_, Some(false)) => format!(
+                    "<span class=\"st critical\"><span class=\"ic\">■</span>上次没成功：<code>{}</code> · {}</span>",
+                    html_escape(&s.error),
+                    age
+                ),
+                _ => format!("<span>最近一次请求：{} · {}</span>", html_escape(&s.cmd), age),
+            }
+        }
+    };
+
     format!(
-        "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>\
-         <div class=\"tof-meta\">\
-           <span><b>{:.0}</b> dBFS</span>\
-           <span>峰值 <b>{}</b> / 32768</span>\
-           <span>RMS <b>{:.0}</b></span>\
-           <span class=\"hint\">👋 <b>拍一下手</b>，这条应该跳 —— 这样不用耳朵也能确认 mic</span>\
-         </div>",
-        pct, a.dbfs, a.peak, a.rms
+        "{meter}\
+         <div class=\"btns\">\
+           {b_rec}{b_play}{b_dl}\
+         </div>\
+         <div class=\"tof-meta\">{last}</div>\
+         <p class=\"tof-note\">\
+           ⭐ 「<b>下载</b>」是给<b>你</b>的 —— 你在电脑上就能听到机器人那边的声音（远程的耳朵）。<br>\
+           ⚠️ 「<b>回放</b>」是从机器人扬声器放出来，<b>只有机器边上的人听得到</b>。<br>\
+           ⚠️ 录音那几秒<b>电平条会停</b> —— 声卡是独占的，麦克风被让出去了（不是坏了）。\
+         </p>",
+        b_rec = btn("/rec", &format!("🎙 录音 {REC_SECS} 秒"), !busy),
+        b_play = btn("/play", "🔊 回放", !busy && has_wav),
+        b_dl = if has_wav {
+            "<a class=\"btn\" href=\"/rec.wav\">⬇ 下载录音</a>".to_string()
+        } else {
+            "<span class=\"btn off\">⬇ 下载录音（还没有）</span>".to_string()
+        },
+        last = last,
     )
+}
+
+// ── 麦克风：录音 / 回放 ─────────────────────────────────────────
+/// audiod 写的"最近一次请求"的状态。
+#[derive(Default)]
+struct AudioCmdStatus {
+    ts_ms: i64,
+    state: String,
+    cmd: String,
+    secs: u32,
+    ok: Option<bool>,
+    bytes: u64,
+    error: String,
+}
+
+/// 解析 audiod 写的那一行：`ts=… state=idle cmd=rec ok=1 secs=5 bytes=320044`
+fn audio_status_parse(line: &str) -> Option<AudioCmdStatus> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut s = AudioCmdStatus::default();
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => s.ts_ms = v.parse().unwrap_or(0),
+            "state" => s.state = v.to_string(),
+            "cmd" => s.cmd = v.to_string(),
+            "secs" => s.secs = v.parse().unwrap_or(0),
+            "ok" => s.ok = Some(v == "1"),
+            "bytes" => s.bytes = v.parse().unwrap_or(0),
+            "error" => s.error = v.to_string(),
+            _ => {}
+        }
+    }
+    if s.state.is_empty() {
+        return None;
+    }
+    Some(s)
+}
+
+/// 请求行的格式。⭐ 纯函数，好测 —— 它同时也是**给 audiod 的协议**。
+fn request_line(cmd: &str, ts_ms: i64) -> String {
+    if cmd == "rec" {
+        format!("ts={ts_ms} cmd=rec secs={REC_SECS}")
+    } else {
+        format!("ts={ts_ms} cmd={cmd}")
+    }
+}
+
+/// 把请求写进"命令寄存器"。
+/// ⚠️ **原子**（先写临时文件再 rename）：audiod 每 0.25 秒在读这个文件，
+///    不能让它读到写了一半的行。
+fn write_request(line: &str) -> std::io::Result<()> {
+    let tmp = format!("{AUDIO_REQ}.tmp");
+    fs::write(&tmp, format!("{line}\n"))?;
+    fs::rename(&tmp, AUDIO_REQ)
+}
+
+/// 动作页：干完自动跳回首页。
+///
+/// ⭐ 为什么要单独一页：首页每 5 秒自动刷新 —— 动作要是挂在首页上，
+///    就会被**每 5 秒重复触发一次**。这样"点一次 = 做一次"。
+fn render_action(title: &str, note: &str, wait: u64) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="{wait}; url=/">
+<title>{title}</title>
+<style>
+  body {{ margin:0; background:#0b0b0b; color:#efefef;
+         font:14px/1.65 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }}
+  .wrap {{ max-width:620px; margin:0 auto; padding:34px 18px; }}
+  h1 {{ font-size:17px; margin:0 0 12px; }}
+  p {{ color:#9c9c9c; }} code {{ color:#efefef; }}
+  a {{ color:#84b9f3; }}
+</style></head><body><div class="wrap">
+<h1>{title}</h1><p>{note}</p>
+<p><a href="/">← 回状态页</a>（{wait} 秒后自动回去）</p>
+</div></body></html>"#
+    )
+}
+
+fn do_action(s: &mut TcpStream, cmd: &str, title: &str, note_ok: &str, wait: u64) -> std::io::Result<()> {
+    let body = match write_request(&request_line(cmd, now_ms())) {
+        Ok(()) => render_action(title, note_ok, wait),
+        Err(e) => render_action(
+            "⚠️ 请求没发出去",
+            &format!(
+                "写不了 <code>{AUDIO_REQ}</code>：{}<br>\
+                 ⚠️ webd 的 unit 里有 <code>RuntimeDirectory=webd</code> 吗？\
+                 （没有的话它没权限在自己的 /run 目录里建文件）",
+                html_escape(&e.to_string())
+            ),
+            8,
+        ),
+    };
+    respond(s, 200, "text/html; charset=utf-8", &body)
+}
+
+fn action_rec(s: &mut TcpStream) -> std::io::Result<()> {
+    do_action(
+        s,
+        "rec",
+        "🎙 正在录音…",
+        &format!(
+            "录 <b>{REC_SECS} 秒</b>。⚠️ 这几秒里<b>电平条会停</b> —— 麦克风被让出去了（独占的必然代价）。<br>\
+             录完回到状态页，就能<b>下载</b>（在电脑上听）或<b>回放</b>（机器边上的人听）。"
+        ),
+        REC_SECS as u64 + 4,
+    )
+}
+
+fn action_play(s: &mut TcpStream) -> std::io::Result<()> {
+    do_action(
+        s,
+        "play",
+        "🔊 正在回放…",
+        "把最近录的那一段从扬声器放出来。⚠️ <b>这一段只有机器边上的人听得到</b> —— 你要听请点「下载」。",
+        10,
+    )
+}
+
+/// 把录音当二进制回出去。⚠️ 它和别的路由一样**在鉴权之后** —— 录音不是公开的。
+fn serve_wav(s: &mut TcpStream) -> std::io::Result<()> {
+    match fs::read(AUDIO_WAV) {
+        // 44 是 WAV 头 —— 比它还小就说明没录到东西
+        Ok(b) if b.len() > 44 => respond_bytes(s, 200, "audio/wav", &b),
+        Ok(_) => respond(s, 404, "text/plain; charset=utf-8", "录音文件是空的\n"),
+        Err(_) => respond(s, 404, "text/plain; charset=utf-8", "还没有录音\n"),
+    }
 }
 
 // ── IMU（BMI088 加速度计）─────────────────────────────────────
@@ -1058,6 +1293,17 @@ fn render_page() -> String {
   .meter {{ height:14px; background:var(--surface); border:1px solid var(--border);
             border-radius:7px; overflow:hidden; max-width:460px; }}
   .meter i {{ display:block; height:100%; background:#519ced; }}
+
+  /* ── 录音/回放的按钮 ──
+     ⚠️ 忙的时候不是"藏起来"而是变灰（.off）—— 藏起来会让人以为按钮没了。
+     按钮文字本身说明了它要做什么，不靠颜色单独表意。 */
+  .btns {{ display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 8px; }}
+  .btn {{ display:inline-block; padding:7px 13px; border-radius:8px;
+          border:1px solid var(--border); background:var(--surface);
+          color:var(--ink); text-decoration:none; font-size:13px; }}
+  .btn:hover {{ border-color:#519ced; }}
+  .btn.off {{ color:var(--ink2); border-style:dashed; }}
+  .busy {{ color:var(--warning); }}
   .tile .sub2 {{ color:var(--ink2); font-size:11px; margin-top:4px; }}
 </style></head><body><div class="wrap">
 
@@ -1467,6 +1713,56 @@ mod tests {
         assert_eq!(ago_text(5000, 1000), "刚刚");
         assert_eq!(ago_text(1000, 5000), "4.0 秒前");
         assert_eq!(ago_text(1000, 121000), "2 分前");
+    }
+
+    // ── 录音 / 回放 ─────────────────────────────────────────────
+    #[test]
+    fn 请求行的格式就是给_audiod_的协议() {
+        assert_eq!(request_line("rec", 1796), format!("ts=1796 cmd=rec secs={REC_SECS}"));
+        assert_eq!(request_line("play", 1796), "ts=1796 cmd=play");
+        // ⚠️ 协议里 secs 必须跟着 REC_SECS 走 —— 不然页面上写"录 5 秒"、
+        //    实际录 3 秒（或者反过来），而且**两边都不会报错**
+        assert!(request_line("rec", 1).contains(&format!("secs={REC_SECS}")));
+    }
+
+    #[test]
+    fn 解析录音状态那行() {
+        let s = audio_status_parse("ts=1796044000000 state=idle cmd=rec ok=1 secs=5 bytes=320044")
+            .expect("应该解析成功");
+        assert_eq!(s.state, "idle");
+        assert_eq!(s.cmd, "rec");
+        assert_eq!(s.secs, 5);
+        assert_eq!(s.bytes, 320044);
+        assert_eq!(s.ok, Some(true));
+        assert!(!s.state.is_empty());
+    }
+
+    #[test]
+    fn 录音状态_失败要说得出原因() {
+        let s = audio_status_parse("ts=1 state=idle cmd=play ok=0 error=no-recording").unwrap();
+        assert_eq!(s.ok, Some(false));
+        assert_eq!(s.error, "no-recording");
+        // ⚠️ "还没有录音"和"播放失败"是两回事，别混成一句
+        let s2 = audio_status_parse("ts=1 state=idle cmd=play ok=0 error=aplay-failed").unwrap();
+        assert_ne!(s.error, s2.error);
+    }
+
+    #[test]
+    fn 录音状态_空的和残缺的() {
+        assert!(audio_status_parse("").is_none());
+        assert!(audio_status_parse("   ").is_none());
+        // 没有 state 就说明这行不完整 —— 不能当成"idle"
+        assert!(audio_status_parse("ts=1 cmd=rec").is_none());
+    }
+
+    #[test]
+    fn 动作页要能自己跳回首页() {
+        // ⭐ 这是"点一次只做一次"的关键：首页每 5 秒自刷，动作不能挂在首页上，
+        //    所以动作页必须自己跳回去。
+        let h = render_action("🎙 正在录音…", "录 5 秒", 9);
+        assert!(h.contains("url=/"), "要有跳回首页的 refresh：{h}");
+        assert!(h.contains("content=\"9;"));
+        assert!(h.contains("回状态页"));
     }
 
     #[test]

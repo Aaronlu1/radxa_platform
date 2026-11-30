@@ -20,6 +20,13 @@ const SYSLOG: &str = "/var/log/syslog";
 const LOG_LINES: usize = 200;
 const REFRESH_SECS: u32 = 5;
 
+/// ToF 守护（tofd）写的一行数据。⚠️ 格式见 board/tof/tofd.c —— 故意不用 JSON，
+/// 因为 webd 零依赖，解析一行的 key=value 比引一个 JSON 库省事得多。
+const TOF_FILE: &str = "/run/tofd/frame.txt";
+/// 颜色标尺的上限（mm）。超出这个距离一律按最远配色 ——
+/// ToF 量程虽然到 4 m，但 2 m 以外在室内已经很"远"了，再拉开只会让近处挤成一团。
+const TOF_SCALE_MM: f64 = 2000.0;
+
 fn main() {
     let listener = match TcpListener::bind(BIND) {
         Ok(l) => l,
@@ -248,6 +255,186 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+// ── ToF（8×8 距离矩阵）──────────────────────────────────────────
+/// 一帧 ToF 数据。由 board/tof/tofd.c 写进 TOF_FILE。
+struct TofFrame {
+    ts_ms: i64,
+    valid: usize,
+    min_mm: i32,
+    max_mm: i32,
+    avg_mm: i32,
+    dist: Vec<i32>,   // 64 个
+    status: Vec<u8>,  // 64 个
+}
+
+/// 解析 tofd 写的那一行。格式：
+///   ts=... valid=... min=... max=... avg=... d=1,2,...(64) s=5,5,...(64)
+/// 或者出错时： ts=... error=<原因>
+enum TofState {
+    Ok(TofFrame),
+    Err(String),
+    Missing,
+}
+
+fn tof_read() -> TofState {
+    match fs::read_to_string(TOF_FILE) {
+        Ok(raw) => tof_parse(raw.lines().next().unwrap_or("")),
+        Err(_) => TofState::Missing,
+    }
+}
+
+/// ⭐ 解析单独抽出来，是为了能【在宿主机上测】——
+///    "读文件"这部分没法测，但"解析"是纯函数，一条 cargo test 就够。
+///    （这是这个项目反复吃到教训才立的规矩：能离线验的，别上板。）
+fn tof_parse(line: &str) -> TofState {
+    let line = line.trim();
+    if line.is_empty() {
+        return TofState::Missing;
+    }
+
+    let mut f = TofFrame {
+        ts_ms: 0,
+        valid: 0,
+        min_mm: 0,
+        max_mm: 0,
+        avg_mm: 0,
+        dist: Vec::new(),
+        status: Vec::new(),
+    };
+    let mut err: Option<String> = None;
+
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => f.ts_ms = v.parse().unwrap_or(0),
+            "valid" => f.valid = v.parse().unwrap_or(0),
+            "min" => f.min_mm = v.parse().unwrap_or(0),
+            "max" => f.max_mm = v.parse().unwrap_or(0),
+            "avg" => f.avg_mm = v.parse().unwrap_or(0),
+            "error" => err = Some(v.to_string()),
+            "d" => f.dist = v.split(',').filter_map(|x| x.parse().ok()).collect(),
+            "s" => f.status = v.split(',').filter_map(|x| x.parse().ok()).collect(),
+            _ => {}
+        }
+    }
+
+    if let Some(e) = err {
+        return TofState::Err(e);
+    }
+    // 64 格是 VL53L5CX 的 8×8 定值；对不上就说明文件坏了
+    if f.dist.len() != 64 || f.status.len() != 64 {
+        return TofState::Err(format!("数据不完整（{} 格）", f.dist.len()));
+    }
+    TofState::Ok(f)
+}
+
+/// 单元格是否"有有效读数"
+fn tof_cell_valid(status: u8) -> bool {
+    status != 255 && status != 0
+}
+
+/// 距离 → 颜色。
+///
+/// ⭐ 按可视化规范：**顺序型编码 = 单色由浅到深，不能用彩虹**。
+///    这里用蓝色顺序梯度，并且**近处亮、远处暗**（深色界面上"墨多"= 亮）。
+///    ⚠️ 最暗的一步不低于 step 600（#1757ac）—— 再深就和 #191919 的底色分不开了。
+fn tof_color(mm: i32) -> &'static str {
+    // 蓝梯度（来自调色板的顺序梯度，深色面可用的那一段）
+    const RAMP: [&str; 6] = [
+        "#84b9f3", // step 250 —— 最近
+        "#6aabf1", // 300
+        "#519ced", // 350
+        "#338ced", // 400
+        "#2370cd", // 500
+        "#1757ac", // 600 —— 最远（下限，不能再深）
+    ];
+    // ⚠️ 这里【不特判 0/负数】—— 那属于"没数据"的情形，
+    //    而调用方已经用 .cell.none 处理掉了，根本不会走到这。
+    //    走到这里就是"有距离"，0 表示贴着传感器 = 最近 = 最亮。
+    //    （我最初把 0 特判成了最远色，是【测试】把它揪出来的。）
+    let t = (mm as f64 / TOF_SCALE_MM).clamp(0.0, 1.0);
+    let i = (t * (RAMP.len() - 1) as f64).round() as usize;
+    RAMP[i.min(RAMP.len() - 1)]
+}
+
+/// 距离 → 单元格里的文字颜色。
+/// ⚠️ 规范：**文字用文字色，不能穿系列色**。但这里是"数字压在色块上"，
+///    属于色块内标签 —— 亮底色用深字、暗底色用亮字。
+fn tof_text_color(mm: i32) -> &'static str {
+    if mm <= TOF_SCALE_MM as i32 / 2 {
+        "#0b0b0b"
+    } else {
+        "#efefef"
+    }
+}
+
+fn render_tof() -> String {
+    match tof_read() {
+        TofState::Missing => {
+            "<p class=\"tof-note\">⚠️ 没有 ToF 数据（<code>/run/tof.txt</code> 不存在）—— \
+             <code>tofd</code> 起了吗？</p>"
+                .into()
+        }
+        TofState::Err(e) => {
+            let hint = match e.as_str() {
+                "no-sensor" => "传感器没应答 —— i2c3 的引脚复用换过来了吗？（见附录 F.9）",
+                "init-failed" => "固件灌失败 —— 传感器是不是另一代？（L5CX/L8CX 固件不同）",
+                "open-bus-failed" => "打不开 /dev/i2c-3 —— tofd 的用户在 i2c 组里吗？",
+                "bus-error" => "总线出错 —— 它和音频 codec 共用一条线，可能被挤了",
+                _ => "见 journalctl -u tofd",
+            };
+            format!(
+                "<p class=\"tof-note\">⚠️ ToF 状态：<code>{}</code><br>{}</p>",
+                html_escape(&e),
+                hint
+            )
+        }
+        TofState::Ok(f) => {
+            let mut g = String::new();
+            g.push_str("<div class=\"tof-grid\">");
+            for y in 0..8 {
+                for x in 0..8 {
+                    let i = y * 8 + x;
+                    let st = f.status[i];
+                    let mm = f.dist[i];
+                    if tof_cell_valid(st) && mm > 0 {
+                        g.push_str(&format!(
+                            "<div class=\"cell\" style=\"background:{};color:{}\">{}</div>",
+                            tof_color(mm),
+                            tof_text_color(mm),
+                            mm
+                        ));
+                    } else {
+                        // ⚠️ 无效格【不是靠颜色区分】—— 是"没有色块 + 一个破折号"
+                        g.push_str("<div class=\"cell none\">–</div>");
+                    }
+                }
+            }
+            g.push_str("</div>");
+
+            format!(
+                "{g}\
+                 <div class=\"tof-meta\">\
+                   <span>有效格 <b>{}/64</b></span>\
+                   <span>最近 <b>{}</b> mm</span>\
+                   <span>最远 <b>{}</b> mm</span>\
+                   <span>平均 <b>{}</b> mm</span>\
+                   <span class=\"legend\">近\
+                     <i style=\"background:#84b9f3\"></i>\
+                     <i style=\"background:#519ced\"></i>\
+                     <i style=\"background:#2370cd\"></i>\
+                     <i style=\"background:#1757ac\"></i>\
+                   远 · 标尺 0–{} mm</span>\
+                 </div>",
+                f.valid, f.min_mm, f.max_mm, f.avg_mm, TOF_SCALE_MM as i32,
+            )
+        }
+    }
+}
+
 // ── 页面 ────────────────────────────────────────────────────────
 fn render_page() -> String {
     let host = read_trim("/etc/hostname");
@@ -318,6 +505,26 @@ fn render_page() -> String {
              white-space:pre-wrap; word-break:break-all; color:var(--ink); }}
   footer {{ color:var(--ink2); font-size:11px; margin-top:16px; }}
   footer a {{ color:var(--ink2); }}
+
+  /* ── ToF 8×8 热图 ──
+     ⚠️ 顺序型编码：单色（蓝）由亮到暗，近处亮、远处暗。
+        间隔 2px 是"表面缝"—— 让相邻色块不糊在一起。 */
+  .tof-grid {{ display:grid; grid-template-columns:repeat(8,1fr);
+               gap:2px; background:var(--surface);
+               border:1px solid var(--border); border-radius:10px;
+               padding:2px; max-width:460px; }}
+  .cell {{ aspect-ratio:1; display:flex; align-items:center; justify-content:center;
+           font-size:11px; font-variant-numeric:tabular-nums; border-radius:3px; }}
+  /* ⚠️ 无效格【不靠颜色】区分：没有色块 + 一个破折号 */
+  .cell.none {{ background:#232323; color:var(--ink2); }}
+  .tof-meta {{ display:flex; flex-wrap:wrap; gap:14px; margin-top:10px;
+               color:var(--ink2); font-size:12px; align-items:center; }}
+  .tof-meta b {{ color:var(--ink); }}
+  .legend {{ display:inline-flex; align-items:center; gap:3px; }}
+  .legend i {{ width:15px; height:10px; border-radius:2px; display:inline-block; }}
+  .tof-note {{ color:var(--ink2); font-size:12px; background:var(--surface);
+               border:1px solid var(--border); border-radius:8px; padding:10px 12px; }}
+  .tof-note code {{ color:var(--ink); }}
 </style></head><body><div class="wrap">
 
 <header>
@@ -332,6 +539,9 @@ fn render_page() -> String {
   <div class="tile"><div class="k">CPU 温度</div>
     <div class="v st {temp_state}"><span class="ic">{temp_icon}</span>{temp_txt}</div></div>
 </div>
+
+<h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
+{tof}
 
 <h2>日志 · /var/log/syslog 最后 {LOG_LINES} 行</h2>
 <pre class="log">{log}</pre>
@@ -348,6 +558,7 @@ fn render_page() -> String {
         temp_txt = temp_txt,
         temp_state = temp_state,
         temp_icon = status_icon(temp_state),
+        tof = render_tof(),
         log = html_escape(&tail(SYSLOG, LOG_LINES)),
     )
 }
@@ -413,5 +624,76 @@ mod tests {
     #[test]
     fn html_转义挡住注入() {
         assert_eq!(html_escape("<script>&"), "&lt;script&gt;&amp;");
+    }
+
+    // ── ToF ─────────────────────────────────────────────────────
+    /// 造一行和 tofd.c 写出来的一模一样的数据
+    fn fake_line(valid_idx: &[usize], mm: i32) -> String {
+        let d: Vec<String> = (0..64)
+            .map(|i| if valid_idx.contains(&i) { mm.to_string() } else { "0".into() })
+            .collect();
+        let s: Vec<String> = (0..64)
+            .map(|i| if valid_idx.contains(&i) { "5".into() } else { "255".into() })
+            .collect();
+        format!(
+            "ts=1733000000000 valid={} min={} max={} avg={} d={} s={}",
+            valid_idx.len(), mm, mm, mm,
+            d.join(","), s.join(",")
+        )
+    }
+
+    #[test]
+    fn 解析_todf_那一行() {
+        let st = tof_parse(&fake_line(&[0, 1, 2], 250));
+        match st {
+            TofState::Ok(f) => {
+                assert_eq!(f.valid, 3);
+                assert_eq!(f.dist.len(), 64);
+                assert_eq!(f.status.len(), 64);
+                assert_eq!(f.dist[0], 250);
+                assert_eq!(f.dist[10], 0);
+                assert_eq!(f.status[0], 5);
+                assert_eq!(f.status[10], 255);
+                assert_eq!(f.min_mm, 250);
+            }
+            _ => panic!("应该解析成功"),
+        }
+    }
+
+    #[test]
+    fn 解析_错误行() {
+        match tof_parse("ts=1733 error=no-sensor") {
+            TofState::Err(e) => assert_eq!(e, "no-sensor"),
+            _ => panic!("应该报错"),
+        }
+    }
+
+    #[test]
+    fn 解析_空的和残缺的() {
+        assert!(matches!(tof_parse(""), TofState::Missing));
+        assert!(matches!(tof_parse("   "), TofState::Missing));
+        // 只有半行（写到一半就断了）——不能被当成好数据
+        assert!(matches!(tof_parse("ts=1 valid=2 d=1,2,3"), TofState::Err(_)));
+    }
+
+    #[test]
+    fn 有效格的判据() {
+        assert!(tof_cell_valid(5));    // 有效
+        assert!(tof_cell_valid(6));
+        assert!(!tof_cell_valid(255)); // 无数据
+        assert!(!tof_cell_valid(0));   // 无目标
+    }
+
+    #[test]
+    fn 配色是顺序型且不越界() {
+        // 近处亮、远处暗 —— 顺序型（单色深浅），不是彩虹
+        assert_eq!(tof_color(0), "#84b9f3");
+        assert_eq!(tof_color(TOF_SCALE_MM as i32 + 9999), "#1757ac");
+        // ⚠️ 最暗的一步不能比 #1757ac 更深，否则和 #191919 的底色分不开
+        for mm in [0, 100, 500, 1000, 2000, 5000] {
+            let c = tof_color(mm);
+            assert!(c.starts_with('#'), "应该是颜色");
+            assert_ne!(c, "#191919", "不能和底色一样");
+        }
     }
 }

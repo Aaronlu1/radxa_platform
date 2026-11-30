@@ -1,0 +1,34 @@
+[Unit]
+Description=ToF 传感器守护（VL53L5CX）—— 读 8x8 距离，写 /run/tof.txt
+Documentation=file:/usr/local/share/doc/tofd/README.md
+After=local-fs.target
+# ⚠️ i2c3 是设备树 overlay 带来的，unit 层面没什么可等的。
+#    守护【自己会重试】—— 传感器没插、i2c3 的引脚复用没换过来，都靠重试兜住，
+#    而不是靠systemd 的顺序。这样"传感器晚插上"也能自己好。
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/tofd --bus /dev/i2c-3 --addr 0x29 --hz 15 --out /run/tofd/frame.txt
+
+# ⚠️ 不进 root：/dev/i2c-3 是 root:i2c 0660，进 i2c 组就够。
+User=tofd
+Group=i2c
+
+# ⭐ 关键：/run 是 root:root 755 —— 非 root 用户【创不出文件】。
+#    RuntimeDirectory 让 systemd 建一个 /run/tofd/ 并【交给这个服务用户】，
+#    比自己去 chown 干净，而且服务停了会自动清掉。
+#    （第一版直接写 /run/tof.txt，结果服务 active、日志正常，文件却不存在。）
+RuntimeDirectory=tofd
+RuntimeDirectoryMode=0755
+
+Restart=always
+RestartSec=5
+
+# 它只碰 i2c 和运行目录
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

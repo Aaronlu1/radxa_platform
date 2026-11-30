@@ -29,6 +29,14 @@ const TOF_SCALE_MM: f64 = 2000.0;
 
 /// 麦克风电平守护（audiod）写的一行数据。格式见 board/audio/audiod.sh。
 const AUDIO_FILE: &str = "/run/audiod/level.txt";
+
+/// 机身 IMU —— 由 **busd**（舵机/IMU 总线守护）写。格式见 board/busd/busd.sh。
+///
+/// ⭐ **为什么是"读文件"而不是 webd 自己去开 /dev/ttyS2**：
+///    读它要先 `stty` 设 1 Mbps，那是"配设备"；而且**那条总线上还挂着 15 个舵机**，
+///    以后发动作指令必须有人独占它。所以让 busd 当那个人，webd 保持
+///    **只读文件、不碰设备、不起子进程** —— 这条线没破。
+const BUS_IMU_FILE: &str = "/run/busd/imu.txt";
 /// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
@@ -684,6 +692,90 @@ fn render_gyro() -> String {
 }
 
 // ── IMU · 机身（舵机总线 ID 200）───────────────────────────────
+/// 机身 IMU 的一次采样（busd 写的一行）。
+struct BodyImuSample {
+    ts_ms: i64,
+    ok: bool,
+    error: String,
+    /// 角速度 rad/s（传感器系）
+    gyro: [f64; 3],
+    /// 四元数 x,y,z,w。`None` = SFLP 还没写表（⚠️ 那**不是**"姿态是原点"）
+    quat: Option<[f64; 4]>,
+    /// 重力方向（传感器系，单位向量）
+    grav: [f64; 3],
+}
+
+/// 解析 busd 写的那一行。格式：
+///   ts=… ok=1 id=200 gx= gy= gz= quat_zero=0 qx= qy= qz= qw= gxb= gyb= gzb=
+///   ts=… ok=0 id=200 error=…
+/// ⭐ 纯函数，**在宿主机上就能测** —— 这一路的规矩：能离线验的别上板。
+fn body_imu_parse(line: &str) -> Option<BodyImuSample> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut s = BodyImuSample {
+        ts_ms: 0,
+        ok: false,
+        error: String::new(),
+        gyro: [0.0; 3],
+        quat: None,
+        grav: [0.0; 3],
+    };
+    let mut quat_zero = false;
+    let mut q = [0.0f64; 4];
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => s.ts_ms = v.parse().unwrap_or(0),
+            "ok" => s.ok = v == "1",
+            "error" => s.error = v.to_string(),
+            "gx" => s.gyro[0] = v.parse().unwrap_or(0.0),
+            "gy" => s.gyro[1] = v.parse().unwrap_or(0.0),
+            "gz" => s.gyro[2] = v.parse().unwrap_or(0.0),
+            "quat_zero" => quat_zero = v == "1",
+            "qx" => q[0] = v.parse().unwrap_or(0.0),
+            "qy" => q[1] = v.parse().unwrap_or(0.0),
+            "qz" => q[2] = v.parse().unwrap_or(0.0),
+            "qw" => q[3] = v.parse().unwrap_or(0.0),
+            "gxb" => s.grav[0] = v.parse().unwrap_or(0.0),
+            "gyb" => s.grav[1] = v.parse().unwrap_or(0.0),
+            "gzb" => s.grav[2] = v.parse().unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    s.quat = if quat_zero { None } else { Some(q) };
+    Some(s)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 数据有多旧。⭐ **这件事必须显示出来** —— 因为 busd 的规矩是
+/// "SFLP 没写表时保留上次好值"，也就是说**文件里的值可能是旧的**。
+/// 不显示新鲜度的话，一个冻住的姿态看起来和真的静止一模一样。
+fn ago_text(ts_ms: i64, now: i64) -> String {
+    if ts_ms <= 0 {
+        return "时间戳无效".into();
+    }
+    let d = (now - ts_ms).max(0) as f64 / 1000.0;
+    if d < 1.5 {
+        "刚刚".into()
+    } else if d < 60.0 {
+        format!("{d:.1} 秒前")
+    } else {
+        format!("{:.0} 分前", d / 60.0)
+    }
+}
+
+
 /// ⚠️ **这一块还没有数据源** —— 如实写出来，别让页面看着像"两颗都通了"。
 ///
 /// ⭐ **两颗 IMU 不是"同一颗的两个读数"，是两个不同角色的设备**：
@@ -704,16 +796,94 @@ fn render_gyro() -> String {
 ///   → 是个**架构选择**（webd 自己开串口 / 还是像 tofd 那样另起一个守护进程写文件），
 ///     **还没定**，所以先如实说"没接进来"，不假装。
 fn render_body_imu() -> String {
-    "<p class=\"tof-note\">⚠️ <b>还没接进页面</b>（但<b>已经能读了</b> —— 两件事不一样）：<br>\
-     · 它在总线上、<code>READ</code> 通了，<b>型号自报 <code>0x4D44</code></b>\
-     （LSM6DSV16X + 片内 SFLP 融合）<br>\
-     · 数据 <b>12 字节</b> = 3 × 陀螺仪（i16）+ 3 × <b>半个四元数</b>（half）<br>\
-     · <code>board/servoprobe read /dev/ttyS2 1000000 200 56 12</code> 就能看<br>\
-     ⚠️ 接进页面要动串口（webd 不碰设备、不起子进程）—— 这个架构选择还没定。<br>\
-     ⚠️ <b>别把上面那块当成「机器人的姿态」</b>：那块在<b>头</b>上，\
-     头会跟着脖子转，所以它测的是<b>头的</b>姿态；<b>躯干</b>姿态要看这一颗 —— \
-     参考实现只读这一颗，正是这个道理。</p>"
-        .into()
+    let raw = match fs::read_to_string(BUS_IMU_FILE) {
+        Ok(v) => v,
+        Err(_) => {
+            return "<p class=\"tof-note\">⚠️ 没有机身 IMU 数据（<code>/run/busd/imu.txt</code> 不存在）\
+                    —— <code>busd</code> 起了吗？（<code>systemctl status busd</code>）</p>"
+                .into()
+        }
+    };
+    let s = match body_imu_parse(raw.lines().next().unwrap_or("")) {
+        Some(s) => s,
+        None => return "<p class=\"tof-note\">⚠️ imu.txt 是空的 —— busd 刚起、还没读到第一帧？</p>".into(),
+    };
+
+    if !s.ok {
+        let hint = match s.error.as_str() {
+            "no-answer" => "总线上没人应答 —— 它上电了吗？（ID 200）",
+            e if e.starts_with("status-") => "它应答了，但报了个状态位 —— 见 journalctl -u busd",
+            _ => "见 journalctl -u busd",
+        };
+        return format!(
+            "<p class=\"tof-note\">⚠️ 机身 IMU 没数据：<code>{}</code><br>{}</p>",
+            html_escape(&s.error),
+            hint
+        );
+    }
+
+    let age = ago_text(s.ts_ms, now_ms());
+    let stale = (now_ms() - s.ts_ms) > 3000; // 3 秒没更新 = 值可能是旧的
+    let (gx, gy, gz) = (s.gyro[0], s.gyro[1], s.gyro[2]);
+    let r2d = 180.0 / std::f64::consts::PI;
+    let mag_dps = (gx * gx + gy * gy + gz * gz).sqrt() * r2d;
+    let (gstate, gicon, gnote) = gyro_verdict(mag_dps);
+
+    // ⭐ 姿态：这里**复用头部那块同一套公式**（把重力方向当水平仪）。
+    //    ⚠️ 但两个传感器的**原始坐标系不同**（安装朝向不同），所以数字不能直接比 ——
+    //    能比的是"**动的时候是不是一起动**"。
+    let grav = ImuReading { x: s.grav[0], y: s.grav[1], z: s.grav[2] };
+    let (pitch, roll) = grav.tilt_deg();
+    // ⭐ 又一个"有已知答案"的判据：重力方向**必须是单位向量**
+    let gm = grav.magnitude();
+    let (astate, aicon, anote) = if (gm - 1.0).abs() < 0.02 {
+        ("good", "●", "模长 1 —— 对上了")
+    } else {
+        ("warning", "▲", "模长不是 1 —— 四元数/反解有问题")
+    };
+
+    let quat_txt = match s.quat {
+        Some(q) => format!("x {:+.3} · y {:+.3} · z {:+.3} · w {:+.3}", q[0], q[1], q[2], q[3]),
+        // ⚠️ SFLP 没写表时，**不编一个"直立"出来**（参考实现说那是最坏的谎）
+        None => "⚠️ SFLP 还没写表（这三个 half 全 0）—— 不是「姿态为 0」".into(),
+    };
+
+    format!(
+        "<div class=\"tiles\">\
+           <div class=\"tile\"><div class=\"k\">合角速度 |ω|</div>\
+             <div class=\"v st {gstate}\"><span class=\"ic\">{gicon}</span>{md:.1} °/s</div>\
+             <div class=\"sub2\">{gnote} · 数据 {age}{stale_warn}</div></div>\
+           <div class=\"tile\"><div class=\"k\">三轴角速度（°/s）</div>\
+             <div class=\"v\" style=\"font-size:15px\">x {gx:+.1} · y {gy:+.1} · z {gz:+.1}</div>\
+             <div class=\"sub2\">🔄 <b>转一下机器人</b>，这三行应该跟着变 —— 这样不用手也能确认它在测</div></div>\
+           <div class=\"tile\"><div class=\"k\">姿态（重力方向）</div>\
+             <div class=\"v st {astate}\"><span class=\"ic\">{aicon}</span>俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°</div>\
+             <div class=\"sub2\">{anote}（|g| = {gm:.3}）</div></div>\
+           <div class=\"tile\"><div class=\"k\">四元数（SFLP 融合，传感器系）</div>\
+             <div class=\"v\" style=\"font-size:14px\">{quat_txt}</div>\
+             <div class=\"sub2\">⚠️ w 是反解出来的（那一半没写在总线上）</div></div>\
+         </div>\
+         <p class=\"tof-note\">⭐ 这一块是<b>躯干</b>姿态 —— 参考实现读的就是它。\
+         上面那块（头部）测的是<b>头</b>，头会跟着脖子转。<br>\
+         ⚠️ 两块的<b>原始坐标系不同</b>（安装朝向不一样），所以<b>数值不能直接比</b>；\
+         能比的是「<b>动的时候是不是一起动</b>」。</p>",
+        gstate = gstate,
+        gicon = gicon,
+        md = mag_dps,
+        gnote = gnote,
+        age = age,
+        stale_warn = if stale { " ⚠️ 值可能是旧的" } else { "" },
+        gx = gx * r2d,
+        gy = gy * r2d,
+        gz = gz * r2d,
+        astate = astate,
+        aicon = aicon,
+        pitch = pitch,
+        roll = roll,
+        anote = anote,
+        gm = gm,
+        quat_txt = quat_txt,
+    )
 }
 
 /// 距离 → 单元格里的文字颜色。
@@ -1237,6 +1407,66 @@ mod tests {
         // ⚠️ 一个容易写错的地方：静止判据是 **<**，负角速度取绝对值后同样成立
         //    （模长天然非负，所以这里只需要确认 0 那一侧）
         assert_eq!(gyro_verdict(-0.0).0, "good");
+    }
+
+    // ── IMU · 机身（busd 写的那一行）──────────────────────────────
+    #[test]
+    fn 解析机身_imu_那一行() {
+        let line = "ts=1796042707562 ok=1 id=200 gx=-0.008858 gy=0.005803 gz=-0.000611 \
+                    quat_zero=0 qx=0.00378 qy=0.00365 qz=0.43506 qw=0.90039 \
+                    gxb=0.0033 gyb=-0.0100 gzb=-0.9999";
+        let s = body_imu_parse(line).expect("应该解析成功");
+        assert_eq!(s.ts_ms, 1796042707562);
+        assert!(s.ok);
+        assert!((s.gyro[0] + 0.008858).abs() < 1e-9);
+        assert!((s.gyro[1] - 0.005803).abs() < 1e-9);
+        let q = s.quat.expect("四元数应该解析出来");
+        assert!((q[3] - 0.90039).abs() < 1e-6, "w 在最后");
+        assert!((s.grav[2] + 0.9999).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 解析机身_imu_没数据的那种行() {
+        let s = body_imu_parse("ts=1 ok=0 id=200 error=no-answer").expect("也要能解析");
+        assert!(!s.ok);
+        assert_eq!(s.error, "no-answer");
+        assert!(body_imu_parse("").is_none());
+        assert!(body_imu_parse("   ").is_none());
+    }
+
+    /// ⭐ 这条是给参考实现那条硬规矩立的碑：
+    /// 三个 half 全 0 = SFLP 还没写表，**不是**"姿态为原点"。
+    /// 解析成 Some([0,0,0,0]) 就等于编了一个"直立"出来 —— 那是最坏的谎。
+    #[test]
+    fn 四元数全零必须解析成_没有_而不是零姿态() {
+        let s = body_imu_parse("ts=1 ok=1 quat_zero=1 gx=0 gy=0 gz=0").unwrap();
+        assert!(s.quat.is_none(), "全零要变成 None，不能是 [0,0,0,0]");
+    }
+
+    #[test]
+    fn 体感姿态用的是和头部同一套公式() {
+        // 重力笔直朝下 → 俯仰横滚都是 0（和头部那颗的判据一致）
+        let g = ImuReading { x: 0.0, y: 0.0, z: -1.0 };
+        let (p, r) = g.tilt_deg();
+        assert!(p.abs() < 1e-9 && r.abs() < 1e-9, "应当水平：{p} {r}");
+        // 重力压向 -x → 横滚 90°，和头部那颗算出来的是同一个约定
+        let g = ImuReading { x: -1.0, y: 0.0, z: 0.0 };
+        let (_p, r) = g.tilt_deg();
+        assert!((r - 90.0).abs() < 1e-9, "实际 {r}");
+    }
+
+    #[test]
+    fn 新鲜度要能看出来() {
+        // ⭐ busd 在 SFLP 没写表时会保留上次好值 —— 所以"值有多旧"必须显示，
+        //   否则一个**冻住的**姿态和真的静止长得一模一样。
+        assert_eq!(ago_text(1000, 1000), "刚刚");
+        assert_eq!(ago_text(1000, 2000), "刚刚");
+        assert_eq!(ago_text(0, 999999), "时间戳无效"); // ts 没解析出来时不瞎猜
+        assert_eq!(ago_text(-5, 1000), "时间戳无效");
+        // 时钟回拨也不能算出负的年龄
+        assert_eq!(ago_text(5000, 1000), "刚刚");
+        assert_eq!(ago_text(1000, 5000), "4.0 秒前");
+        assert_eq!(ago_text(1000, 121000), "2 分前");
     }
 
     #[test]

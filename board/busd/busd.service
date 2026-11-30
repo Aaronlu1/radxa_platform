@@ -1,0 +1,33 @@
+[Unit]
+Description=舵机/IMU 总线守护 —— 唯一碰 /dev/ttyS2 的进程；周期读机身 IMU 写 /run/busd/imu.txt
+After=local-fs.target
+# ⚠️ 不靠 systemd 的顺序兜底：脚本自己会一直重试。
+#    所以"上位机 / HAT 晚一点才上电"这种情况，它自己就能好。
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/busd.sh
+
+# ⚠️ /dev/ttyS2 是 root:dialout 0660 —— 进 dialout 组才开得动。
+#    而 stty（servoprobe 内部调的）也要能打开它，所以这里必须是【设备属组】，
+#    不能只靠 RuntimeDirectory。
+User=busd
+Group=dialout
+
+# ⭐ /run 是 root:root 755 —— 非 root 用户创不出文件。
+#    RuntimeDirectory 让 systemd 建 /run/busd/ 并交给这个服务用户。
+#    （tofd / audiod 都踩过这个坑：服务 active、日志正常、文件却不存在。）
+RuntimeDirectory=busd
+RuntimeDirectoryMode=0755
+
+Restart=always
+RestartSec=5
+
+# 它只碰串口和运行目录
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

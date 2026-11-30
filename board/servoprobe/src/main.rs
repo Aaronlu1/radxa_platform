@@ -186,6 +186,148 @@ fn u16_le(b: &[u8]) -> u16 {
     (b[0] as u16) | ((b[1] as u16) << 8)
 }
 
+/// 有符号 16 位（小端）。陀螺仪是 i16 —— ⚠️ **忘了符号位，静止时的 -28 会变成 65508**。
+fn i16_le(b: &[u8]) -> i16 {
+    u16_le(b) as i16
+}
+
+// ── 机身 IMU（ID 200）：12 字节 = 3 × 陀螺仪 + 3 × 半个四元数 ────────
+/// 陀螺仪一个 LSB 是多少 rad/s。
+///
+/// 参考实现写的是 **17.5 mdps/LSB**（LSM6DSV16X 在 **±500 dps** 量程下的灵敏度）：
+/// `0.0175 × π/180`。⚠️ 这是**抄来的常数**，我们还没有独立验证过它 ——
+/// 要验证得有"已知角速度"（转台 / 匀速转一圈），现在没有。
+const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
+
+/// ⭐ **半精度浮点（binary16）→ f32**。
+/// 四元数的 x/y/z 三个分量是 **half**（各 2 字节），不是 i16 ——
+/// 位布局：符号 1 位 · 阶码 5 位（偏移 15）· 尾数 10 位。
+///
+/// ⚠️ 别和定点 Q 格式搞混：这里 `0x360F` = **0.3787**（浮点），
+///    要是当成 i16 就是 13839 —— 差 3 万倍，而且**看着仍然"有数"**。
+fn half_to_f32(h: u16) -> f32 {
+    let sign = (h >> 15) & 1;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let mant = (h & 0x3FF) as f32;
+    let val = match exp {
+        0 => mant * 2f32.powi(-24),                      // 次正规数
+        31 => {
+            if mant == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => (1.0 + mant / 1024.0) * 2f32.powi(exp - 15), // 正规数
+    };
+    if sign == 1 {
+        -val
+    } else {
+        val
+    }
+}
+
+/// 机身 IMU 的一次读数。
+struct BodyImu {
+    /// 传感器系角速度（rad/s）
+    gyro: [f64; 3],
+    /// 四元数 (x, y, z) —— 三个 half。`w` 不在这 12 字节里。
+    quat_xyz: [f32; 3],
+}
+
+impl BodyImu {
+    fn gyro_magnitude(&self) -> f64 {
+        (self.gyro[0].powi(2) + self.gyro[1].powi(2) + self.gyro[2].powi(2)).sqrt()
+    }
+    /// ⭐ **三个 half 全 0 = SFLP 还没写表** —— 这不是"姿态是原点"。
+    ///    参考实现的注释说得很硬：这时候回落 identity，会让下游收到
+    ///    「**明明姿势未知却报直立**」这种最坏的谎。所以这里**如实报"没有"**。
+    fn quat_missing(&self) -> bool {
+        self.quat_xyz.iter().all(|v| *v == 0.0)
+    }
+    /// 把 (x,y,z) 补成单位四元数。⚠️ w **只能反解**（`sqrt(1-x²-y²-z²)`，取正），
+    ///    因为转子只写了三个 half。所以**姿态的符号（上半球/下半球）是猜的** ——
+    ///    对我们"看它转没转"够用，做控制不够用。
+    fn quat_w(&self) -> f64 {
+        let s: f32 = self.quat_xyz.iter().map(|v| v * v).sum();
+        ((1.0 - s as f64).max(0.0)).sqrt()
+    }
+    /// 把「世界系竖直向下」反旋回**传感器系** → 得到重力方向。
+    /// ⭐ 这样机身和头部就能用**同一个判据**比：静止时模长必须是 1。
+    fn gravity_in_body(&self) -> [f64; 3] {
+        // 用四元数转一个向量：v' = q v q*（这里 q 是从传感器系到世界系的旋转，取逆）
+        let (w, x, y, z) = (self.quat_w(), self.quat_xyz[0] as f64, self.quat_xyz[1] as f64, self.quat_xyz[2] as f64);
+        // 旋转四元数的逆（单位四元数 = 共轭）
+        let (w, x, y, z) = (w, -x, -y, -z);
+        let v = [0.0, 0.0, -1.0]; // 世界系"竖直向下"
+        // q * v * q^-1 的展开（v 的 w 分量为 0）
+        let t = [
+            2.0 * (y * v[2] - z * v[1]),
+            2.0 * (z * v[0] - x * v[2]),
+            2.0 * (x * v[1] - y * v[0]),
+        ];
+        [
+            v[0] + w * t[0] + (y * t[2] - z * t[1]),
+            v[1] + w * t[1] + (z * t[0] - x * t[2]),
+            v[2] + w * t[2] + (x * t[1] - y * t[0]),
+        ]
+    }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// `imu`：读一次机身 IMU，打**一行 key=value**（给 `busd` 用，格式同 tofd/audiod）。
+///
+/// ⭐ 为什么是"打一行"而不是"常驻"：协议和换算留在**这一个**工具里（能离线测），
+///    守护进程那边只是个循环 —— 形状和 `audiod.sh` 一样。
+fn do_imu(f: &mut std::fs::File, dev: &str, baud: &str, rest: &[String]) {
+    let id: u8 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
+    let ts = now_ms();
+    let pkt = read_packet(id, 0x38, 12);
+
+    let (got, _) = exchange_parsed(f, &pkt, id, 3);
+    match got {
+        Some((0, d)) if d.len() >= 12 => {
+            let imu = BodyImu {
+                gyro: [
+                    i16_le(&d[0..2]) as f64 * GYRO_RAD_PER_LSB,
+                    i16_le(&d[2..4]) as f64 * GYRO_RAD_PER_LSB,
+                    i16_le(&d[4..6]) as f64 * GYRO_RAD_PER_LSB,
+                ],
+                quat_xyz: [half_to_f32(u16_le(&d[6..8])), half_to_f32(u16_le(&d[8..10])), half_to_f32(u16_le(&d[10..12]))],
+            };
+            let g = &imu.gyro;
+            // ⭐ 顺手把「重力方向（传感器系）」也算出来 —— 这样**机身和头部就能用同一个判据**：
+            //    静止时它必须是单位向量，而且和头部那颗算出来的倾角应当**接近但不同**
+            //    （头会跟着脖子转）。webd 拿这三个数就能套用头部那套倾角公式。
+            let gv = imu.gravity_in_body();
+            let mut line = format!(
+                "ts={ts} ok=1 id={id} gx={:.6} gy={:.6} gz={:.6}",
+                g[0], g[1], g[2]
+            );
+            if imu.quat_missing() {
+                // ⚠️ 如实说"没有"，**不编一个 identity 出来**（见 quat_missing 的注释）
+                line.push_str(" quat_zero=1");
+            } else {
+                let q = &imu.quat_xyz;
+                line.push_str(&format!(
+                    " quat_zero=0 qx={:.5} qy={:.5} qz={:.5} qw={:.5}",
+                    q[0], q[1], q[2], imu.quat_w()
+                ));
+            }
+            line.push_str(&format!(" gxb={:.4} gyb={:.4} gzb={:.4}", gv[0], gv[1], gv[2]));
+            println!("{line}");
+        }
+        Some((err, _)) => println!("ts={ts} ok=0 id={id} error=status-0x{err:02X}"),
+        None => println!("ts={ts} ok=0 id={id} error=no-answer"),
+    }
+}
+
 /// 顺带认一下"这是什么设备"。
 ///
 /// ⭐ 这是把「**PING 通了**」升级成「**知道它自报是谁**」的关键一步：
@@ -200,7 +342,7 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" => (sub, &args[2..]),
+        "read" | "poke" | "dump" | "imu" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -235,6 +377,7 @@ fn main() {
         "read" => do_read(&mut f, &dev, &baud, rest),
         "poke" => do_poke(&mut f, &dev, &baud, rest),
         "dump" => do_dump(&mut f, &dev, &baud, rest),
+        "imu" => do_imu(&mut f, &dev, &baud, rest),
         _ => do_ping(&mut f, &dev, &baud, rest),
     }
 }
@@ -692,6 +835,84 @@ mod tests {
         assert!(err_meaning(0x80).contains("未知位"), "{s}");
         // ⚠️ 必须**带上"没核实"的警告** —— 这张表是候选，不是定论
         assert!(err_meaning(0x08).contains("未在 HD1910 上核实"), "{s}");
+    }
+
+    // ── 机身 IMU（12 字节块）─────────────────────────────────────
+    /// ⭐⭐ 半精度解码 —— 这条测试是**给"看着有数"立的碑**。
+    /// 把 half 当成 i16 读，`0x360F` 会变成 **13839**；它其实是个浮点数 **0.3787**。
+    /// 两者都"像个数"，页面上都显示得出来 —— **差了 3 万倍也不会报错**。
+    #[test]
+    fn 半精度解码_边界值() {
+        assert_eq!(half_to_f32(0x0000), 0.0);
+        assert_eq!(half_to_f32(0x3C00), 1.0); // 1.0
+        assert_eq!(half_to_f32(0xBC00), -1.0); // -1.0
+        assert_eq!(half_to_f32(0x3800), 0.5); // 0.5
+        assert_eq!(half_to_f32(0xB800), -0.5); // -0.5
+        assert_eq!(half_to_f32(0x4000), 2.0); // 2.0
+        assert_eq!(half_to_f32(0x3555), 0.333251953125); // 1/3 的近似
+        // 实测从板上读到的那个值
+        let v = half_to_f32(0x360F);
+        assert!((v - 0.378662109375).abs() < 1e-9, "实际 {v}");
+    }
+
+    #[test]
+    fn 陀螺仪是有符号的() {
+        // ⚠️ 忘了符号位，静止时的 -28 会变成 65508
+        assert_eq!(i16_le(&[0xE4, 0xFF]), -28);
+        assert_eq!(i16_le(&[0x0F, 0x00]), 15);
+        assert_eq!(i16_le(&[0xFC, 0xFF]), -4);
+    }
+
+    #[test]
+    fn 四元数三个_half_全零要认出来是没数据() {
+        // ⭐ 参考实现的硬规矩：全 0 = SFLP 还没写表 → 绝不能回落 identity
+        let missing = BodyImu { gyro: [0.0; 3], quat_xyz: [0.0, 0.0, 0.0] };
+        assert!(missing.quat_missing(), "全 0 必须被认成「没数据」");
+        let ok = BodyImu { gyro: [0.0; 3], quat_xyz: [0.003, 0.004, 0.379] };
+        assert!(!ok.quat_missing());
+    }
+
+    #[test]
+    fn 四元数_w_反解成单位长度() {
+        // w 只能反解（转子只写了三个 half）—— 反解出来必须是单位四元数
+        let imu = BodyImu { gyro: [0.0; 3], quat_xyz: [0.003, 0.004, 0.379] };
+        let w = imu.quat_w();
+        let norm = (w * w
+            + (imu.quat_xyz[0] as f64).powi(2)
+            + (imu.quat_xyz[1] as f64).powi(2)
+            + (imu.quat_xyz[2] as f64).powi(2))
+        .sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "模长应是 1，实际 {norm}");
+        // ⚠️ 分量和超过 1（数值毛刺）不能让 w 变 NaN —— 要夹到 0
+        let bad = BodyImu { gyro: [0.0; 3], quat_xyz: [0.9, 0.9, 0.9] };
+        assert!(bad.quat_w().is_finite(), "不能出 NaN");
+    }
+
+    /// ⭐ 重力方向是"有已知答案"的判据：**静止时它必须是单位向量**。
+    #[test]
+    fn 反解出的重力方向是单位向量() {
+        // 绕 z 转 90°：q = (0, 0, sin45°, cos45°)
+        let s = (0.5f32).sqrt();
+        let imu = BodyImu { gyro: [0.0; 3], quat_xyz: [0.0, 0.0, s] };
+        let g = imu.gravity_in_body();
+        let m = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+        assert!((m - 1.0).abs() < 1e-5, "模长应为 1，实际 {m}");
+        // 绕竖直轴转，重力方向不该变（还是朝下）
+        assert!((g[2] + 1.0).abs() < 1e-5, "绕 z 转不该改变重力方向：{g:?}");
+        // 单位四元数（没转）→ 重力就是 [0,0,-1]
+        let id = BodyImu { gyro: [0.0; 3], quat_xyz: [0.0, 0.0, 0.0] };
+        assert_eq!(id.gravity_in_body(), [0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn 陀螺仪换算成_rad_s_的量级要对() {
+        // 17.5 mdps/LSB：raw 1 = 0.0175 °/s = 3.054e-4 rad/s
+        let one = 1.0 * GYRO_RAD_PER_LSB;
+        assert!((one - 3.0543e-4).abs() < 1e-8, "实际 {one}");
+        // 实测静止读数 -28 → 约 -0.5 °/s 量级（不是几百度）
+        let imu = BodyImu { gyro: [-28.0 * GYRO_RAD_PER_LSB, 0.0, 0.0], quat_xyz: [0.0; 3] };
+        let dps = imu.gyro_magnitude() * 180.0 / std::f64::consts::PI;
+        assert!(dps < 1.0, "静止读数应该远小于 1 °/s，实际 {dps}");
     }
 
     #[test]

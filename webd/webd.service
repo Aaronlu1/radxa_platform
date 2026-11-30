@@ -19,12 +19,18 @@ Group=adm
 Restart=on-failure
 RestartSec=3
 
-# 收紧权限：它是个只读面板，不该能写系统
+# 收紧限制：它是个只读面板
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-PrivateDevices=true
+# ⚠️ 【不要加 PrivateDevices=true】—— 我一开始加了，结果把 IMU 面板弄坏了，
+#    而且【不报错】：那个开关除了换掉 /dev，还会建一个**最小化的 /sys**，
+#    于是 /sys/bus/iio/devices/ 读不到了。
+#    症状是页面上写"没找到加速度计"，而板上 `ls /sys/bus/iio/devices/` 明明有。
+#    → 教训：**加固本身会成为静默的故障源**。"文件读不到"和"文件不存在"
+#      在代码里是同一个 Err，看不出区别。
+#    webd 只需要【读】/proc /sys /var/log，不碰任何设备节点，这个开关本来也没在防什么。
 
 [Install]
 WantedBy=multi-user.target

@@ -33,6 +33,16 @@ const AUDIO_FILE: &str = "/run/audiod/level.txt";
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
 
+/// IMU（BMI088 加速度计）在 IIO 里的设备名。
+///
+/// ⭐ 这个【不需要守护进程】—— IIO 把读数就放在 sysfs 里当普通文本文件，
+///    直接读就行，不用像 ToF 那样单开一个进程去独占总线。
+///    （原因：ToF 要灌固件、要先跑一段命令序列；加速度计只是几个寄存器，
+///      内核驱动已经把它们映射成文件了。）
+const IMU_DEVICE_NAME: &str = "bmi088-accel";
+/// 重力加速度的公认值。⭐ 这是页面上的自检判据 —— 见 render_imu()。
+const G_STANDARD: f64 = 9.80665;
+
 fn main() {
     let listener = match TcpListener::bind(BIND) {
         Ok(l) => l,
@@ -437,6 +447,135 @@ fn render_audio() -> String {
     )
 }
 
+// ── IMU（BMI088 加速度计）─────────────────────────────────────
+/// 一个加速度读数（已经换算成 m/s²）。
+struct ImuReading {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+impl ImuReading {
+    /// 模长。静止时**必须**等于重力加速度 —— 这就是页面上的自检判据。
+    fn magnitude(&self) -> f64 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+    /// 相对重力方向算倾角（度）。把加速度计当"水平仪"用。
+    /// 返回 (俯仰, 横滚)，绕 x / 绕 y。
+    fn tilt_deg(&self) -> (f64, f64) {
+        let m = self.magnitude();
+        if m < 1e-6 {
+            return (0.0, 0.0);
+        }
+        let pitch = (self.y / m).asin().to_degrees();
+        let roll = (-self.x / m).asin().to_degrees();
+        (pitch, roll)
+    }
+}
+
+/// 在某个目录里找那个加速度计。
+/// ⭐ 不能写死 `iio:deviceN` —— 编号取决于内核枚举顺序，会变。
+///
+/// ⚠️⚠️ **踩过的坑：循环里【不能】用 `?`。**
+///    第一版写的是 `fs::read_to_string(p.join("name")).ok()?` ——
+///    那个 `?` 的意思是"**这个条目读不到就整个放弃搜索**"。
+///    而 /sys/bus/iio/devices/ 里有个 `iio_sysfs_trigger`，**它没有 name 文件**。
+///    于是：读到它 → 失败 → 直接 return None → **永远走不到后面那个真设备**。
+///    症状是页面写"没找到加速度计"，而板上 `ls /sys/bus/iio/devices/` 明明有。
+///    ⭐ 而且 readdir 顺序不保证 —— 这类 bug 会**时好时坏**。
+///
+///    → **"找一个东西"的模式：坏条目要 `continue`，不是 `?`。**
+fn imu_find_in(base: &str) -> Option<(String, f64)> {
+    for entry in fs::read_dir(base).ok()? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue, // 坏条目跳过，不放弃
+        };
+        let p = entry.path();
+        // ⚠️ 读不到 name 的（比如 iio_sysfs_trigger）就跳过 —— 这才是这里该做的
+        let name = match fs::read_to_string(p.join("name")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if name.trim() != IMU_DEVICE_NAME {
+            continue;
+        }
+        let scale = fs::read_to_string(p.join("in_accel_scale"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(1.0);
+        return Some((p.to_string_lossy().into_owned(), scale));
+    }
+    None
+}
+
+fn imu_find() -> Option<(String, f64)> {
+    imu_find_in("/sys/bus/iio/devices")
+}
+
+fn imu_read() -> Option<ImuReading> {
+    let (dir, scale) = imu_find()?;
+    let get = |f: &str| -> Option<f64> {
+        fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<f64>().ok()
+    };
+    Some(ImuReading {
+        x: get("in_accel_x_raw")? * scale,
+        y: get("in_accel_y_raw")? * scale,
+        z: get("in_accel_z_raw")? * scale,
+    })
+}
+
+fn render_imu() -> String {
+    let a = match imu_read() {
+        Some(a) => a,
+        None => {
+            return "<p class=\"tof-note\">⚠️ 没找到加速度计（IIO 里没有 \
+                    <code>bmi088-accel</code>）—— 模块加载了吗？<br>\
+                    两个可能：① <code>bmi088_accel_i2c</code> 没加载；\
+                    ② 设备树 overlay 里没声明 <code>accel@19</code></p>"
+                .into()
+        }
+    };
+    let g = a.magnitude();
+    let (pitch, roll) = a.tilt_deg();
+
+    // ⭐ 自检：模长对得上重力吗？
+    //    这是页面上唯一一个"自然界有已知答案"的判据 —— 不依赖任何参考实现。
+    let (state, icon, note) = if (g - G_STANDARD).abs() < 0.3 {
+        ("good", "●", "对得上重力")
+    } else if (g - G_STANDARD).abs() < 1.5 {
+        ("warning", "▲", "接近重力，但偏了 —— 可能在动 / 有振动")
+    } else if g < 1.0 {
+        ("critical", "■", "几乎为零 —— 传感器没在测（不是「静止」）")
+    } else {
+        ("warning", "▲", "和重力差得多 —— 在加速？还是标定/量程不对？")
+    };
+
+    format!(
+        "<div class=\"tiles\">\
+           <div class=\"tile\"><div class=\"k\">合加速度 |g|</div>\
+             <div class=\"v st {state}\"><span class=\"ic\">{icon}</span>{g:.2} m/s²</div>\
+             <div class=\"sub2\">重力 {gstd:.2} · {note}</div></div>\
+           <div class=\"tile\"><div class=\"k\">倾角</div>\
+             <div class=\"v\">俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°</div>\
+             <div class=\"sub2\">把加速度计当水平仪用</div></div>\
+           <div class=\"tile\"><div class=\"k\">三轴（m/s²）</div>\
+             <div class=\"v\" style=\"font-size:15px\">x {x:+.2} · y {y:+.2} · z {z:+.2}</div>\
+             <div class=\"sub2\">静止时这三行应当【稳】</div></div>\
+         </div>",
+        state = state,
+        icon = icon,
+        g = g,
+        gstd = G_STANDARD,
+        pitch = pitch,
+        roll = roll,
+        note = note,
+        x = a.x,
+        y = a.y,
+        z = a.z,
+    )
+}
+
 /// 距离 → 单元格里的文字颜色。
 /// ⚠️ 规范：**文字用文字色，不能穿系列色**。但这里是"数字压在色块上"，
 ///    属于色块内标签 —— 亮底色用深字、暗底色用亮字。
@@ -609,6 +748,7 @@ fn render_page() -> String {
   .meter {{ height:14px; background:var(--surface); border:1px solid var(--border);
             border-radius:7px; overflow:hidden; max-width:460px; }}
   .meter i {{ display:block; height:100%; background:#519ced; }}
+  .tile .sub2 {{ color:var(--ink2); font-size:11px; margin-top:4px; }}
 </style></head><body><div class="wrap">
 
 <header>
@@ -623,6 +763,9 @@ fn render_page() -> String {
   <div class="tile"><div class="k">CPU 温度</div>
     <div class="v st {temp_state}"><span class="ic">{temp_icon}</span>{temp_txt}</div></div>
 </div>
+
+<h2>IMU · 加速度计（BMI088）</h2>
+{imu}
 
 <h2>ToF · 8×8 距离矩阵（VL53L5CX）</h2>
 {tof}
@@ -645,6 +788,7 @@ fn render_page() -> String {
         temp_txt = temp_txt,
         temp_state = temp_state,
         temp_icon = status_icon(temp_state),
+        imu = render_imu(),
         tof = render_tof(),
         audio = render_audio(),
         log = html_escape(&tail(SYSLOG, LOG_LINES)),
@@ -802,6 +946,82 @@ mod tests {
         assert!(audio_parse("   ").is_none());
         // ⚠️ n=0 表示"这一块没采到样本"——不能被当成一个有效的安静读数
         assert!(audio_parse("ts=1 peak=0 rms=0 dbfs=-99 n=0").is_none());
+    }
+
+    // ── IMU ─────────────────────────────────────────────────────
+    /// ⭐ 回归测试：给一个真 bug 立的碑。
+    ///
+    /// 第一版 `imu_find` 在循环里用了 `.ok()?` —— 意思是"**这个条目读不到就整个放弃**"。
+    /// 而 /sys/bus/iio/devices/ 里有个 `iio_sysfs_trigger`，没有 name 文件；
+    /// 读到它就把搜索中断了，后面那个真设备永远找不到。
+    ///
+    /// ⚠️ 这个测试不是 100% 确定的：readdir 顺序由文件系统决定。
+    ///    所以这里**先造坏条目**（多数文件系统按创建顺序返回小目录），
+    ///    并造好几个 —— 有 bug 的版本大概率会红。
+    #[test]
+    fn 找设备时坏条目不该让整个搜索放弃() {
+        let base = std::env::temp_dir().join(format!("webd-imu-regress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 先造几个"没有 name 文件"的条目 —— 就是 iio_sysfs_trigger 那种
+        for i in 0..8 {
+            fs::create_dir_all(base.join(format!("bad{i}"))).unwrap();
+        }
+        // 再造真设备
+        let dev = base.join("good_device");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("name"), "bmi088-accel\n").unwrap();
+        fs::write(dev.join("in_accel_scale"), "0.001794\n").unwrap();
+
+        let got = imu_find_in(base.to_str().unwrap());
+        let _ = fs::remove_dir_all(&base);
+
+        let (path, scale) = got.expect("应该找到 —— 坏条目不该让整个搜索放弃");
+        assert!(path.ends_with("good_device"), "找错了：{path}");
+        assert!((scale - 0.001794).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 一个设备都没有就返回_none() {
+        let base = std::env::temp_dir().join(format!("webd-imu-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let got = imu_find_in(base.to_str().unwrap());
+        let _ = fs::remove_dir_all(&base);
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn 模长就用勾股定理() {
+        let a = ImuReading { x: 3.0, y: 4.0, z: 0.0 };
+        assert!((a.magnitude() - 5.0).abs() < 1e-9);
+        // 静止时应当等于重力 —— 这条是页面上的自检判据
+        let g = ImuReading { x: 0.0, y: 0.0, z: -G_STANDARD };
+        assert!((g.magnitude() - G_STANDARD).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 倾角_重力朝下就是零度() {
+        let a = ImuReading { x: 0.0, y: 0.0, z: -G_STANDARD };
+        let (p, r) = a.tilt_deg();
+        assert!(p.abs() < 1e-6, "俯仰应为 0，实际 {p}");
+        assert!(r.abs() < 1e-6, "横滚应为 0，实际 {r}");
+    }
+
+    #[test]
+    fn 倾角_重力朝侧面就是九十度() {
+        let a = ImuReading { x: -G_STANDARD, y: 0.0, z: 0.0 };
+        let (_p, r) = a.tilt_deg();
+        assert!((r - 90.0).abs() < 1e-6, "横滚应为 +90，实际 {r}");
+    }
+
+    #[test]
+    fn 倾角_零向量不panic() {
+        // ⚠️ 除以零会出 NaN，页面上就变成 "NaN°" —— 挡掉
+        let a = ImuReading { x: 0.0, y: 0.0, z: 0.0 };
+        let (p, r) = a.tilt_deg();
+        assert_eq!((p, r), (0.0, 0.0));
     }
 
     #[test]

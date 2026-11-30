@@ -50,11 +50,16 @@ KERNEL_OVERLAYS="rk3568-uart2-m0 rk3568-i2c4-m0 radxa-zero3-rpi-camera-v2"
 USER_OVERLAYS="rk3566-i2c5-m0 rk3566-npu-enable rk3566-pihat-i2c3"
 #   i2c5-m0     → /dev/i2c-5
 #   npu-enable  → 打开 NPU（Armbian 只发了 disable）
-#   aic3104     → ⭐ 音频 + ToF：i2c3 换到 M0 引脚 + codec + 声卡
-#                 （顺带禁用 fusb302，代价是失去 USB-C PD 协商，见附录 F.9）
-#                 ⭐ 这一个 overlay 同时解开了 codec / ToF / BMI088 三个设备
+#   pihat-i2c3  → ⭐ **HAT 的那条 i2c3 总线**：换到 M0 引脚 + 禁用 fusb302，
+#                 并声明挂在上面的设备（音频 codec 0x18 + BMI088 accel 0x19）。
+#                 ⚠️ 名字以前叫 `rk3566-aic3104` —— 加上 BMI088 之后那名字就撒谎了，
+#                    因为它解的本来就是【一整条总线】，codec 只是上面的设备之一。
+#                 （禁用 fusb302 的代价是失去 USB-C PD 协商，见附录 F.9）
 
-MODULES_LOAD="snd-soc-tlv320aic3x"
+MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
+#   snd-soc-tlv320aic3x  音频 codec —— Armbian 内核没编，自己编的外部模块
+#   bmi088_accel_i2c     BMI088 加速度计 —— ⚠️ 主线内核 v6.1 连 I2C 版都没有，
+#                        是从 v6.12 回移编出来的，见 board/bmi088/build.sh
 
 # 要装的服务：单元名 → 是否开机启用
 SERVICES="aic3104-mixer tofd audiod webd"

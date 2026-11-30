@@ -812,6 +812,31 @@ IMU  200     ← ⭐ 你说的那个「挂在舵机总线上、地址 200」的 
 
 ⭐ **第 2 条的教训**：**"没扫到"和"不存在"是两件事。** 下结论前先确认**你确实问过了**。
 
+## F.8 ⭐ 加速器（**2026-11-30 实测**）
+
+| 加速器 | 内核里 | 设备节点 | 状态 |
+|---|---|---|---|
+| **NPU** | ✅ `CONFIG_ROCKCHIP_RKNPU=y` | ⭐ **`/dev/dri/card1` + `/dev/dri/renderD129`**（`DRIVER=RKNPU`） | ✅ **已打开** |
+| **GPU** | ✅ | `/dev/dri/card2` + `renderD130`（panfrost） | ✅ |
+| **VPU** | ✅ `rkvenc` `rkvdec` | `/dev/mpp_service` | ✅ |
+| **RGA** | ✅ | `/dev/rga` | ✅ |
+| **ISP / CIF** | ✅ | `/dev/video*` | ✅（配合摄像头 overlay） |
+| **DMA heap** | ✅ | `/dev/dma_heap` | ✅ |
+
+### ⚠️ NPU 的两个"没看到 ≠ 不存在"
+
+1. ⭐ **没有 `/dev/rknpu` 这个节点是正常的** —— 新版 rknpu **走 DRM**
+   （`CONFIG_ROCKCHIP_RKNPU_DRM_GEM=y`），它藏在 `/dev/dri/card1` 和 `renderD129` 里。
+   `dmesg` 里那句 `[drm] Initialized rknpu 0.9.8` 才是它活着的证据。
+2. `dmesg` 里有一堆 `npu-supply` / `bus-supply` / `mem-supply` **not found** 的警告 ——
+   **但驱动最终还是初始化成功了**（跑到 900 MHz）。
+   ⚠️ **"日志里有 error 字样"不等于"功能没起来"** —— 要看到底哪一步失败了。
+
+### ⚠️ 还差一样：用户态运行时
+
+内核侧通了，但 **`librknnrt.so` 没有** —— 要真正跑推理还得装 RKNN 运行时。
+（那是另一件事：内核驱动 ≠ 能用的 AI 栈。）
+
 ## F.6 ⭐ 总线扫描（2026-11-30，加上 overlay 之后）
 
 > 🧪 `i2cdetect -y <n>`，看**物理上**有哪些地址在应答。

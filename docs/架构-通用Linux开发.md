@@ -48,6 +48,7 @@
 │   ├── overlays/               ← 设备树 overlay（i2c3 的 mux、uart2、npu…）
 │   ├── servoprobe/             ← 飞特总线工具（Rust）：探活 / 读写寄存器 / 读 IMU
 │   ├── busd/                   ← ⭐ 总线守护：**唯一碰 /dev/ttyS2 的进程**
+│   ├── camd/                   ← ⭐ 摄像头守护：**唯一碰 /dev/video0 的进程**（按需抓帧）
 │   ├── tof/                    ← ToF（tofd + 用户态驱动）
 │   ├── audio/                  ← 音频（audiod + mixer）
 │   ├── tlv320aic3x/ · bmi088/  ← 内核模块编译

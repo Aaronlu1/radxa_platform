@@ -61,8 +61,14 @@ MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
 #   bmi088_accel_i2c     BMI088 加速度计 —— ⚠️ 主线内核 v6.1 连 I2C 版都没有，
 #                        是从 v6.12 回移编出来的，见 board/bmi088/build.sh
 
-# 要装的服务：单元名 → 是否开机启用
-SERVICES="aic3104-mixer tofd audiod webd"
+# 要装的服务（都会被 enable）。
+# ⭐ 这六个正好是"**每个设备一个持有者**"那张清单：
+#     codec(mixer) / ToF(tofd) / 声卡(audiod) / 串口总线(busd) / 摄像头(camd)
+#     —— 加上只读文件的 webd。
+# ⚠️ 2026-12-01 之前这里只有前四个：【busd / camd 是后来加的，一开始漏了】。
+#    后果是"烧一张新卡 → IMU/舵机/摄像头那三块面板全空"，而老卡上看不出来
+#    （手动装过就一直在）。**漏固化属于"只有换卡才会暴露"的那类错**，特别难发现。
+SERVICES="aic3104-mixer tofd audiod webd busd camd"
 
 [ -f "$BASE" ] || { echo "❌ 缺基镜像：$BASE" >&2; exit 2; }
 [ -d "$PREBUILT" ] || { echo "❌ 缺 $PREBUILT" >&2; exit 2; }
@@ -183,7 +189,12 @@ done
 [ -f "$PREBUILT/tofd" ] && { install -m 755 "$PREBUILT/tofd" "$MNT/usr/local/sbin/tofd"; echo "    tofd                       → /usr/local/sbin/"; }
 install -m 755 "$ROOT/board/audio/aic3104-mixer.sh" "$MNT/usr/local/sbin/aic3104-mixer.sh"
 install -m 755 "$ROOT/board/audio/audiod.sh"        "$MNT/usr/local/bin/audiod.sh"
-echo "    aic3104-mixer.sh / audiod.sh（脚本）"
+install -m 755 "$ROOT/board/busd/busd.sh"           "$MNT/usr/local/bin/busd.sh"
+install -m 755 "$ROOT/board/camd/camd.sh"           "$MNT/usr/local/bin/camd.sh"
+echo "    aic3104-mixer.sh / audiod.sh / busd.sh / camd.sh（脚本）"
+# ⚠️ busd 靠 servoprobe 读总线 —— 上面那个循环已经装了它。
+#    **两个都要在**：少了 servoprobe，busd 会 active 但什么都不出来
+#    （脚本里那句 `"$SP" imu …` 失败 → 只写一次 error 就保留旧值）。
 
 step "8/10  装 systemd 服务并 enable"
 install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
@@ -192,6 +203,8 @@ for s in $SERVICES; do
         aic3104-mixer) src="$ROOT/board/audio/aic3104-mixer.service" ;;
         audiod)        src="$ROOT/board/audio/audiod.service" ;;
         tofd)          src="$ROOT/board/tof/tofd.service" ;;
+        busd)          src="$ROOT/board/busd/busd.service" ;;
+        camd)          src="$ROOT/board/camd/camd.service" ;;
         webd)          src="$ROOT/board/webd.service" ;;
     esac
     [ -f "$src" ] || src="$ROOT/webd/$s.service"
@@ -206,7 +219,7 @@ done
 step "9/10  建系统用户 + webd 凭据"
 install -d -m 755 "$MNT/etc/sysusers.d"
 install -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$MNT/etc/sysusers.d/70-board.conf"
-echo "    sysusers.d/70-board.conf（tofd / audiod / webd + 各自的附加组）"
+echo "    sysusers.d/70-board.conf（tofd / audiod / busd / camd / webd + 各自的附加组）"
 
 # ⚠️ webd 的凭据文件 —— 就是 provision.env 里的那个账号
 printf '%s:%s' "$USER_NAME" "$USER_PASSWORD" > "$MNT/etc/webd.auth"
@@ -237,6 +250,9 @@ echo "📋 这张卡开机后会自己做好这些事："
 echo "   · 静态 IP + WiFi（见 cache/provision.env）· 用户 + 公钥免密登录"
 echo "   · 舵机总线可用（ttyS2 不被控制台占）· 摄像头 / i2c4 / i2c5 / NPU"
 echo "   · 音频 codec 驱动自加载 + 声卡 + mixer 自动配"
-echo "   · ToF 守护（tofd）+ 麦克风电平（audiod）+ 网页控制台（webd）"
-echo "       → http://<板子IP>:8080"
+echo "   · 五个设备守护 + 网页控制台："
+echo "       tofd（ToF）· audiod（声卡：电平 + 录音/回放）· busd（串口总线：机身 IMU + 15 舵机）"
+echo "       camd（摄像头，按需抓帧）· webd → http://<板子IP>:8080"
+echo "   ⚠️ 烧完第一次开机，建议照 tools/verify-board.sh 和 待办-需你验证.md 逐条看一遍："
+echo "      「服务 enabled」只说明它被拉起来了，不说明硬件真的在工作"
 echo "   · 系统用户由 systemd-sysusers 在开机时创建"

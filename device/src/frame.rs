@@ -222,6 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn 同步写的包长得对() {
+        let items = vec![(10u8, vec![0x91, 0x06]), (11, vec![0x14, 0x07])];
+        let p = sync_write_packet(0x2A, 2, &items);
+        assert_eq!(&p[..5], &[0xFF, 0xFF, 0xFE, 10, 0x83], "广播 ID + 指令码 0x83");
+        assert_eq!((p[5], p[6]), (0x2A, 2), "地址 + 每台 2 字节");
+        // ⚠️ ID 和数据是**交错**排的（ID1 数据1 ID2 数据2），不是"ID 表 + 数据表"
+        assert_eq!(&p[7..], &[10, 0x91, 0x06, 11, 0x14, 0x07, checksum(&p[2..p.len() - 1])]);
+        // LEN = (2 + 1) × 2 + 4 = 10
+        assert_eq!(p[3], 10);
+    }
+
+    #[test]
     fn 同步读的两种长度约定() {
         let ids = [10u8, 11, 12];
         let a = sync_read_packet(0x38, 15, &ids, false);
@@ -278,6 +290,29 @@ pub fn sync_read_packet(addr: u8, len: u8, ids: &[u8], sdk_len: bool) -> Vec<u8>
     } else {
         (ids.len() + 4) as u8
     };
+    let chk = checksum(&body);
+    let mut p = vec![0xFF, 0xFF];
+    p.extend_from_slice(&body);
+    p.push(chk);
+    p
+}
+
+/// **同步写**（`0x83`）：**一条请求写多台** —— 写目标就靠它。
+///
+/// ```text
+/// 主机发：FF FF FE <LEN> 83 <地址> <每台写几字节> <ID1> <数据1…> <ID2> <数据2…> <校验>
+/// ```
+///
+/// ⭐ 和同步读不同：写请求**自己带着数据**，所以
+///    "帧自身的约定"和"官方 SDK 的算法"**恰好是同一个** ——
+///    `LEN = (每台字节数 + 1) × 台数 + 4`。（同步读那边两种算法不一致，实测才知道该用哪个。）
+pub fn sync_write_packet(addr: u8, len: u8, items: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut body = vec![0xFE, 0, 0x83, addr, len];
+    for (id, data) in items {
+        body.push(*id);
+        body.extend_from_slice(data);
+    }
+    body[1] = ((len as usize + 1) * items.len() + 4) as u8;
     let chk = checksum(&body);
     let mut p = vec![0xFF, 0xFF];
     p.extend_from_slice(&body);

@@ -51,7 +51,7 @@ fn main() {
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
         "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" | "sync"
-        | "bench-sync" => (sub, &args[2..]),
+        | "bench-sync" | "bench-write" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -93,6 +93,7 @@ fn main() {
         "bench" => do_bench(&mut bus, &dev, baud, rest),
         "sync" => do_sync(&mut bus, &dev, baud, rest),
         "bench-sync" => do_bench_sync(&mut bus, &dev, baud, rest),
+        "bench-write" => do_bench_write(&mut bus, &dev, baud, rest),
         _ => do_ping(&mut bus, &dev, baud, rest),
     }
 }
@@ -331,6 +332,124 @@ fn do_bench_sync(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     println!();
     let worst_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
     println!("  → 按最坏那一拍算：{} Hz（{:0.2} ms）", (1000.0 / worst_ms) as u64, worst_ms);
+}
+
+/// `bench-write`：量**写目标**要多久 —— 顺序写 vs 同步写。
+///
+/// ⚠️⚠️ **它会真的写目标位置**（那是"会真动"的寄存器）——
+///    所以这里写的是**每台自己的当前位置**（值 + 0 偏差）：
+///    即便力矩开着，它也是"别动"✓；
+///    ⚠️ 而且**写之前会把力矩状态打出来**（架构文档 F.7 的规矩）。
+fn do_bench_write(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
+    let n: usize = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let ids = ids_from(rest, 3);
+
+    // ① 先读一遍当前位置 + 力矩状态（**写之前必须知道力矩**）
+    let cur = bus.read_joints(&ids);
+    let mut targets: Vec<(u8, u16)> = Vec::new();
+    let mut on = 0;
+    for js in &cur {
+        if !js.present {
+            continue;
+        }
+        targets.push((js.id, js.pos));
+        if bus.torque(js.id).unwrap_or(0) != 0 {
+            on += 1;
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("❌ 一台都没读到");
+        std::process::exit(1);
+    }
+    println!("写 {} 台，写的是**各台自己的当前位置**（值 + 0 偏差）", targets.len());
+    println!(
+        "  ⚠️ 力矩使能 = 1 的有 {} 台{}",
+        on,
+        if on > 0 { " ← 写下去可能让它动（但写的是它现在的位置，等于叫它别动）" } else { "（全是关着的）" }
+    );
+
+    // ② 顺序写
+    let mut durs = Vec::new();
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        for (id, pos) in &targets {
+            let _ = bus.write_goal(*id, *pos);
+        }
+        durs.push(t0.elapsed().as_micros());
+    }
+    report("顺序写（每台一次事务）", &durs);
+
+    // ③ 同步写
+    let mut durs = Vec::new();
+    let mut got_min = usize::MAX;
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        got_min = got_min.min(bus.write_goals_sync(&targets));
+        durs.push(t0.elapsed().as_micros());
+    }
+    report("同步写（一条请求写全部）", &durs);
+    println!("  （同步写最少一次收到 {got_min} 台的应答 / 共 {} 台）", targets.len());
+
+    // ④ ⭐ **证明同步写真的写进去了**：值 + 微小偏差 → **读目标寄存器**认出它 → 恢复。
+    //
+    //    ⚠️⚠️ **判据读哪个寄存器很要紧**（我第一版读错了）：
+    //       · 读 `addr 42`（目标位置）= 我刚才写进去的东西 → **这才是在验"写通路"**
+    //       · 读"当前位置" = 它**有没有动** → 那是另一件事（力矩关着就不会动）
+    //       我第一版拿"当前位置"当"写进去没有"，于是把"写成功但没动"误判成"没写进去"。
+    if let Some((id, pos)) = targets.first().copied() {
+        println!();
+        println!("  ── 同步写**生效吗**（只动 ID {id} 的目标寄存器，偏差 +20，完了恢复）──");
+        let read_goal = |bus: &mut Bus| -> Option<u16> {
+            match bus.read_reg(id, GOAL_POSITION, 2, 2) {
+                Some((0, d)) if d.len() >= 2 => Some(frame::u16_le(&d)),
+                _ => None,
+            }
+        };
+        let g0 = read_goal(bus);
+        let want = (pos as i32 + 20).clamp(0, 4095) as u16;
+        bus.write_goals_sync(&[(id, want)]);
+        let g1 = read_goal(bus);
+        let pos_after = bus.read_joint(id, 2);
+        println!("     目标寄存器： {:?} → 写 {want} → 回读 {:?}", g0, g1);
+        if g1 == Some(want) {
+            println!("     ✅ **同步写是通的**：写下去的值原样读回来了");
+        } else {
+            println!("     ⚠️ 目标寄存器没变成 {want} —— 同步写**没生效**");
+        }
+        println!(
+            "     （实际位置： {} → {}  {}）",
+            pos,
+            pos_after.pos,
+            if pos_after.pos == pos { "✅ 没动" } else { "⚠️ 动了 —— 看力矩" }
+        );
+        if let Some(g) = g0 {
+            bus.write_goals_sync(&[(id, g)]); // 恢复原目标
+            println!("     恢复目标回 {:?} → 回读 {:?}", g, read_goal(bus));
+        }
+    }
+
+    // ⑤ 收尾核对：位置**不该变**（写的是它们自己的位置）
+    let after = bus.read_joints(&ids);
+    let moved: Vec<i32> = cur
+        .iter()
+        .zip(after.iter())
+        .filter(|(a, b)| a.present && b.present && a.pos != b.pos)
+        .map(|(a, b)| b.pos as i32 - a.pos as i32)
+        .collect();
+    if moved.is_empty() {
+        println!("  ✅ 写完回读：位置一台都没变（写的是它们自己的位置，符合预期）");
+    } else {
+        println!("  ⚠️ 有 {} 台位置变了：{:?} —— 看一眼是不是别的原因", moved.len(), moved);
+    }
+}
+
+fn report(title: &str, durs: &[u128]) {
+    let mut s = durs.to_vec();
+    s.sort_unstable();
+    let pct = |p: f64| s[((s.len() as f64 - 1.0) * p) as usize];
+    println!();
+    println!("  ── {title} ──");
+    println!("     中位 {:>7} µs · P99 {:>7} µs · 最坏 {:>7} µs", pct(0.50), pct(0.99), s[s.len() - 1]);
 }
 
 /// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。

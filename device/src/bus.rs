@@ -94,6 +94,16 @@ impl Bus {
     ///
     /// `want`：期望的字节数（0 = 不设目标，等一小会儿看有什么）。
     pub fn expect(&mut self, pkt: &[u8], want: usize) -> Vec<u8> {
+        self.expect_with(pkt, want, self.deadline_us)
+    }
+
+    /// 同 `expect`，但**这一次**用指定的预算。
+    ///
+    /// ⚠️ 为什么需要它：**同步写基本没有应答**（🧪 实测收到 0 台）——
+    ///    按"每台 6 字节"去等，就**白白等满整个预算**（6 ms），
+    ///    于是"同步写"看起来比顺序写还慢 ✗ 那根本不是总线时间。
+    ///    → 写这类**发出去就算数**的命令，给一个**短预算**（够收到状态帧即可）。
+    pub fn expect_with(&mut self, pkt: &[u8], want: usize, budget_us: u64) -> Vec<u8> {
         if self.f.write_all(pkt).is_err() || self.f.flush().is_err() {
             return Vec::new();
         }
@@ -109,7 +119,7 @@ impl Bus {
             if want > 0 && out.len() >= want {
                 break;
             }
-            if t0.elapsed().as_micros() as u64 >= self.deadline_us {
+            if t0.elapsed().as_micros() as u64 >= budget_us {
                 break;
             }
             // ⚠️ 小睡而不是死转：1 Mbps 下一个字节 ~8 µs，50 µs 的粒度足够，
@@ -185,6 +195,29 @@ impl Bus {
             }
         }
         (Some(out), raw)
+    }
+
+    /// ⭐⭐ **同步写**：一条请求把 N 台的目标位置一起写下去。
+    ///
+    /// ⚠️⚠️ **这是"会真的让它动"的操作**（力矩开着的话）——
+    ///    调用方**必须自己确认力矩状态**，这不是总线层的责任。
+    ///    控制循环里的规矩（架构文档 F.7）：**写之前先读 `addr 40` 看力矩**。
+    ///
+    /// 返回：写了几台（拿到的应答帧数）。⚠️ 同步写的应答**没有数据段**，
+    /// 每台只回一个状态帧（`FF FF ID 02 <错误码> <校验>`）。
+    pub fn write_goals_sync(&mut self, targets: &[(u8, u16)]) -> usize {
+        let items: Vec<(u8, Vec<u8>)> = targets
+            .iter()
+            .map(|(id, pos)| (*id, vec![(pos & 0xFF) as u8, (pos >> 8) as u8]))
+            .collect();
+        let pkt = frame::sync_write_packet(GOAL_POSITION, 2, &items);
+        // ⚠️ 实测**这些舵机不回状态帧** → 不能按"每台 6 字节"去等（会白等满预算）。
+        //    给一个短预算：有应答就收，没有就当它收到了（写的位置是"它现在的位置"，即便没写进去也不会有事）。
+        // ⚠️ 实测这些舵机【不回】同步写的应答（0 台）→ 等待是白等。
+        //    给个很小的窗口：万一有回的就收下。**写没有应答**这件事本身很重要：
+        //    控制循环只能靠"下一拍读回来的位置"判断写有没有生效。
+        let raw = self.expect_with(&pkt, 0, 300);
+        frame::find_all_frames(&raw, &pkt).len()
     }
 
     /// 读总线上的 IMU（ID 200）。

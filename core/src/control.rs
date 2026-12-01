@@ -133,9 +133,14 @@ fn merge(last: &mut Vec<JointState>, fresh: &[JointState]) -> Vec<JointState> {
         .collect()
 }
 
-/// 每拍**实际间隔**的分布（µs）。
+/// 一组时间的分布（µs）—— **周期**用它，**每拍干活耗时**也用它。
+///
+/// ⭐ **为什么给的是四个分位而不是平均值**：架构附录 C 的结论是
+///    「算力 / 抖动 / 总线时间从**同一个预算**里扣」——
+///    而**平均值会把最坏那一拍藏起来**（一条 90 ms 的尾巴，平均下来只多 14 ms）。
+///    → **判据看 `max` 和 `p99`。**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Periods {
+pub struct Spread {
     pub n: usize,
     pub min: u64,
     pub median: u64,
@@ -143,9 +148,9 @@ pub struct Periods {
     pub max: u64,
 }
 
-impl Periods {
-    /// ⭐ **按最坏那一拍**算得出来的频率 —— **判据是它，不是平均值**
-    /// （架构附录 C：算力 / 抖动 / 总线时间从**同一个预算**里扣）。
+impl Spread {
+    /// ⭐ **按最坏那一拍**算得出来的频率
+    /// （用在周期上 = "节拍守不守得住"；用在干活耗时上 = "最多能跑多快"）。
     pub fn worst_hz(&self) -> f64 {
         if self.max == 0 {
             0.0
@@ -153,6 +158,22 @@ impl Periods {
             1e6 / self.max as f64
         }
     }
+}
+
+fn spread(v: &[u64]) -> Option<Spread> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let at = |p: f64| s[((s.len() as f64 - 1.0) * p) as usize];
+    Some(Spread {
+        n: s.len(),
+        min: s[0],
+        median: at(0.50),
+        p99: at(0.99),
+        max: s[s.len() - 1],
+    })
 }
 
 /// 循环的账 —— ⭐ 每一项都是"能被断言"的，不是"看起来在跑"。
@@ -170,24 +191,23 @@ pub struct LoopStats {
     /// 触发过几次卸力（⚠️ 正常应该是 0 或 1 —— 一直重触发说明哪里不对）
     pub releases: u64,
     periods_us: Vec<u64>,
+    work_us: Vec<u64>,
 }
 
 impl LoopStats {
-    /// 间隔分布。⚠️ **`pace = false` 时这个数没有意义**（那是"能跑多快"，不是"周期守没守住"）。
-    pub fn periods(&self) -> Option<Periods> {
-        if self.periods_us.is_empty() {
-            return None;
-        }
-        let mut v = self.periods_us.clone();
-        v.sort_unstable();
-        let at = |p: f64| v[((v.len() as f64 - 1.0) * p) as usize];
-        Some(Periods {
-            n: v.len(),
-            min: v[0],
-            median: at(0.50),
-            p99: at(0.99),
-            max: v[v.len() - 1],
-        })
+    /// **两拍之间隔了多久**（µs）—— **节拍守没守住**看它。
+    /// ⚠️ `pace = false` 时这个数没有意义（那时量的是"能跑多快"，不是"周期准不准"）。
+    pub fn periods(&self) -> Option<Spread> {
+        spread(&self.periods_us)
+    }
+
+    /// ⭐ **每一拍"干活"花了多久**（读 + 算 + 写，µs）—— **占预算的是这个**。
+    ///
+    /// ⚠️ **它和「周期」是两件事**：周期里有一大段是**睡掉的**（在等下一个节拍）。
+    ///    所以"预算够不够"要看 `works().max` 和周期比 ——
+    ///    🧪 一次同步读 10 台中位 3.04 ms，而 50 Hz 的预算是 20 ms。
+    pub fn works(&self) -> Option<Spread> {
+        spread(&self.work_us)
     }
 }
 
@@ -249,6 +269,17 @@ impl<P: Policy> ControlLoop<P> {
         }
         self.last_tick = Some(now);
         self.stats.ticks += 1;
+
+        // ⭐ **"这一拍干活花了多久"和"两拍隔了多久"分开记** ——
+        //    预算够不够看前者，节拍准不准看后者（架构附录 C：同一份预算里扣）。
+        let t_work = Instant::now();
+        let out = self.step_once(io);
+        self.stats.work_us.push(t_work.elapsed().as_micros() as u64);
+        out
+    }
+
+    /// 一拍真正干的活（`tick` 负责记账，这里只管做）。
+    fn step_once(&mut self, io: &mut impl RobotIo) -> Tick {
 
         // ① 读。读不到的那台**也出现在结果里**（`present: false`）—— "没读到"和"不存在"是两件事
         let fresh = io.read_joints(&self.ids);
@@ -406,5 +437,20 @@ mod tests {
         assert!((p.worst_hz() - 11.11).abs() < 0.01, "{}", p.worst_hz());
         // 一拍都没跑 → 没有分布可说（不是"0"）
         assert!(LoopStats::default().periods().is_none());
+        assert!(LoopStats::default().works().is_none());
+    }
+
+    /// ⭐ **周期和预算是两本账**：周期里有一大段是**睡掉的**（在等下一个节拍），
+    ///    真正占预算的是"干活花了多久"。两个都要，混起来就会得出错的结论。
+    #[test]
+    fn 干活耗时是另一本账() {
+        let mut s = LoopStats::default();
+        s.periods_us = vec![20000; 5]; // 周期稳稳 20 ms
+        s.work_us = vec![3000, 3050, 3100, 3200, 9000]; // 但有一拍干了 9 ms
+        assert_eq!(s.periods().unwrap().max, 20000, "节拍守住了");
+        let w = s.works().unwrap();
+        assert_eq!(w.max, 9000, "⚠️ 最坏那一拍干了 9 ms —— 周期的 max 看不见它");
+        assert_eq!(w.median, 3100);
+        assert_eq!(w.n, 5);
     }
 }

@@ -18,7 +18,12 @@ board/<模块>/
     deploy-<模块>.sh       从宿主机装上去（scp + install + 建用户 + 起服务 + 核验）
 ```
 
-现有：`busd/`（串口总线）· `camd/`（摄像头）· `audio/`（声卡，含 mixer）· `tof/`（ToF，C）
+现有：`camd/`（摄像头）· `audio/`（声卡，含 mixer）· `tof/`（ToF，C）
+
+⚠️ **2026-12-01：原来这里还有一个 `busd/`（串口总线，bash）—— 已删。**
+串口总线守护换成了 **`services/robotd/`**（Rust 常驻）。它**不在这层**，
+因为它**是可移植的**（换块板子、换条总线照样用）——
+⭐ 而 `board/` 只放**平台特有**的东西。这条搬迁正是那套分层的第一个实例。
 
 **硬规矩（这几条是踩出来的）**：
 
@@ -94,10 +99,13 @@ overlays.user   = rk3566-i2c5-m0 rk3566-npu-enable rk3566-pihat-i2c3
 
 # 二、要装的服务（`|` 分隔）
 #   服务名 | unit | 脚本(源:目标) | 用户:组 | 环境变量 | 说明
-busd|board/busd/busd.service|board/busd/busd.sh:/usr/local/bin/busd.sh|busd:dialout|BUS_SERVO_IDS=20 21 …|串口总线
+robotd|services/robotd/robotd.service||robotd:dialout|ROBOTD_SERVO_IDS=20 21 …|总线守护（二进制在 cache/prebuilt/）
 ```
 
-⭐ **哪些算"机器事实"**：`BUS_SERVO_IDS`（这条腿拆没拆）· overlay（板子上有什么）·
+⚠️ 注意这一行的 `unit` **指向 `services/`**（不在 `board/` 里）——
+机器清单管的是"**这台机器装哪些服务**"，不要求那些服务都住在 `board/`。
+
+⭐ **哪些算"机器事实"**：`ROBOTD_SERVO_IDS`（这条腿拆没拆）· overlay（板子上有什么）·
 "这台装了哪几个服务"。它们**不该写在模块自己的文件里** ——
 机器特有的值由构建/部署写成 **systemd drop-in**（`<svc>.service.d/machine.conf`），
 **模块的 unit 保持可移植**。
@@ -113,7 +121,9 @@ busd|board/busd/busd.service|board/busd/busd.sh:/usr/local/bin/busd.sh|busd:dial
 
 - `Source::Builtin` —— webd 自己读平台数据 + 判（判据在 Rust 里，能单测）
 - `Source::Contract` —— **模块自描述**：模块按契约格式写一个文件，webd 通用渲染
-  （样板：`servoprobe panel` → `busd` 写 `/run/busd/servo-panel` → webd 渲染）
+  （样板：`robotd` 写 `/run/robotd/servo-panel` → webd 渲染。
+   ⭐ 一块面板的**内容**由 `robot_device::servo::servo_panel()` 出，`servoprobe panel` 和
+   `robotd` **调的是同一个函数** —— 所以"人看到的"和"网页看到的"不可能漂开）
 
 ⭐ **判据留在懂它、而且能单测的地方** —— 契约只解决"怎么描述"，不解决"怎么判"。
 ⛔ 不要把判据搬进配置文件：那会把可测的东西变成不可测的。

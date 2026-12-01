@@ -13,7 +13,7 @@
 //     servoprobe dump  <设备> <波特率> <ID>                  只看线上原始字节
 //     servoprobe imu   <设备> <波特率> [ID]                  读机身 IMU
 //     servoprobe scan  <设备> <波特率> [ID…]                 逐台读反馈（一台一行）
-//     servoprobe panel <设备> <波特率> [ID…]                 ⭐ 出**面板契约**（给 busd）
+//     servoprobe panel <设备> <波特率> [ID…]                 ⭐ 出**面板契约**（给 robotd）
 //     servoprobe bench <设备> <波特率> <几拍> [ID…]          ⭐ 量"一拍有多久"
 //
 // ── 帧长什么样 / 半双工的坑 ──────────────────────────────────────
@@ -208,7 +208,7 @@ fn do_dump(bus: &mut Bus, dev: &str, baud: u32, rest: &[String]) {
 /// `imu`：读机身 IMU。
 ///
 /// ⚠️ **那一行的格式不在这里** —— `robot_device::imu::imu_line()` 里。
-/// 因为 `robotd` 写的是**同一行**（`/run/busd/imu.txt`），两边各写一份迟早漂开。
+/// 因为 `robotd` 写的是**同一行**（`/run/robotd/imu.txt`），两边各写一份迟早漂开。
 fn do_imu(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     let id: u8 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(BUS_IMU_ID);
     if id != BUS_IMU_ID {
@@ -570,13 +570,13 @@ fn report(title: &str, durs: &[u128]) {
     println!("     中位 {:>7} µs · P99 {:>7} µs · 最坏 {:>7} µs", pct(0.50), pct(0.99), s[s.len() - 1]);
 }
 
-/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。
+/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `robotd` 用）。
 ///
 /// ⭐⭐ **契约的格式不在这里维护** —— `to_text()` 在 `robot-core` 里，
 ///    和解析它的那半边（`parse()`）住在一起。所以不可能出现
 ///    "产出侧和解析侧悄悄漂开"这种事故（round-trip 测试钉着）。
 ///    ⚠️ 以前这里是**手写的一串 println!** —— 那就是第二份实现。
-/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` / `robotd` 用）。
+/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `robotd` 用）。
 ///
 /// ⚠️ **内容不在这里** —— 读 + 判据 + 排版都在 `robot_device::servo::servo_panel()`。
 ///    这一层只做"打印"这一件事。⭐ **薄壳**。

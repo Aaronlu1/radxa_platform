@@ -836,7 +836,7 @@ fn gyro_read() -> Option<GyroReading> {
 }
 
 // ── IMU · 机身（舵机总线 ID 200）───────────────────────────────
-/// 机身 IMU 的一次采样（busd 写的一行）。
+/// 机身 IMU 的一次采样（`robotd` 写的一行）。
 struct BodyImuSample {
     ts_ms: i64,
     ok: bool,
@@ -849,7 +849,7 @@ struct BodyImuSample {
     grav: [f64; 3],
 }
 
-/// 解析 busd 写的那一行。格式：
+/// 解析 `robotd` 写的那一行。格式：
 ///   ts=… ok=1 id=200 gx= gy= gz= quat_zero=0 qx= qy= qz= qw= gxb= gyb= gzb=
 ///   ts=… ok=0 id=200 error=…
 /// ⭐ 纯函数，**在宿主机上就能测** —— 这一路的规矩：能离线验的别上板。
@@ -902,7 +902,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 数据有多旧。⭐ **这件事必须显示出来** —— 因为 busd 的规矩是
+/// 数据有多旧。⭐ **这件事必须显示出来** —— 因为 robotd 的规矩是
 /// "SFLP 没写表时保留上次好值"，也就是说**文件里的值可能是旧的**。
 /// 不显示新鲜度的话，一个冻住的姿态看起来和真的静止一模一样。
 fn ago_text(ts_ms: i64, now: i64) -> String {
@@ -976,7 +976,7 @@ const PROVIDERS: &[Source] = &[
     Source::Builtin(panel_tof),
     Source::Builtin(panel_body_imu),
     // ⭐ 舵机总线已经是"自描述"的了：判据在 `servoprobe panel`（Rust，有测试），
-    //    busd 把它的输出写进这个文件 —— **webd 这边一行硬件知识都没有**。
+    //    robotd 把它的输出写进这个文件 —— **webd 这边一行硬件知识都没有**。
     Source::Contract {
         path: SERVO_PANEL_FILE,
         title: "舵机总线",
@@ -989,7 +989,7 @@ enum Source {
     /// ⭐ **契约来源要自带"身份"（叫什么、属于哪一组）** —— 不能等文件来了才知道。
     ///    ⚠️ 这是测试抓出来的：早先读不到时拿**路径**当标题，
     ///    于是页面上的模块名会**随"守护起没起"变来变去**。
-    ///    用户该看到"舵机总线（没数据）"，而不是"（/run/busd/servo-panel）"。
+    ///    用户该看到"舵机总线（没数据）"，而不是"（/run/robotd/servo-panel）"。
     Contract {
         path: &'static str,
         title: &'static str,
@@ -1267,7 +1267,7 @@ fn panel_body_imu() -> Panel {
                 rows: vec![],
                 actions: vec![],
                 body: None,
-                note: Some("busd 起了吗？（systemctl status busd）".into()),
+                note: Some("robotd 起了吗？（systemctl status robotd）".into()),
             }
         }
         Some(s) => s,
@@ -2582,7 +2582,7 @@ mod tests {
         }
     }
 
-    // ── IMU · 机身（busd 写的那一行）──────────────────────────────
+    // ── IMU · 机身（robotd 写的那一行）──────────────────────────────
     #[test]
     fn 解析机身_imu_那一行() {
         let line = "ts=1796042707562 ok=1 id=200 gx=-0.008858 gy=0.005803 gz=-0.000611 \
@@ -2619,7 +2619,7 @@ mod tests {
 
     #[test]
     fn 新鲜度要能看出来() {
-        // ⭐ busd 在 SFLP 没写表时会保留上次好值 —— 所以"值有多旧"必须显示，
+        // ⭐ robotd 在 SFLP 没写表时会保留上次好值 —— 所以"值有多旧"必须显示，
         //   否则一个**冻住的**姿态和真的静止长得一模一样。
         assert_eq!(ago_text(1000, 1000), "刚刚");
         assert_eq!(ago_text(1000, 2000), "刚刚");

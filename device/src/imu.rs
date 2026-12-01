@@ -9,7 +9,7 @@ use robot_core::ImuReading;
 ///
 /// ⭐ **格式和生产它的地方住在一起** —— 因为现在有**两个**消费者：
 ///    · `servoprobe imu`（人看）
-///    · `robotd`（写 `/run/busd/imu.txt` 给网页看）
+///    · `robotd`（写 `/run/robotd/imu.txt` 给网页看）
 /// 而**解析它的那半边在 webd 里**。格式写在两边 = 迟早漂开。
 ///
 /// ⚠️ `quat_zero=1` 是**如实说"没有姿态"** —— 绝不回落成一个 identity

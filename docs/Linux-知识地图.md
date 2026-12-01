@@ -822,6 +822,27 @@ sudo cat "$D/Mic Bias"                          # → "Mic Bias: On/Off  in N ou
 - **5 Hz 这个采样率是拍的**（依据是"页面 5 秒才刷一次"）——
   真要做姿态解算，得按控制环的周期重新定（见附录 C 的仿真结论：**频率需求由扰动决定**）
 
+### 🔁 2026-12-01 追记：那个守护换人了 —— `busd` → `robotd`
+
+> ⚠️ **上面那条"命令"已经过期**（留着是为了记住当时的做法）。现在：
+
+- `cat /run/robotd/imu.txt` · `cat /run/robotd/servo-panel` —— 看机身 IMU / 舵机面板
+- `systemctl status robotd` · `journalctl -u robotd` —— 起没起 / 报什么错
+- `make deploy-robotd` —— 一键重装（⭐ **不连 servoprobe 了** —— 它直接调 `robot-device`）
+
+⭐ 换人的**理由**不是"Rust 比 bash 好"，是两条具体的：
+① **低功耗**：bash 每 2 秒 fork 两个子进程、每次都 `stty`；常驻进程不做这些。
+② **所有权**：子进程只在"读的那几毫秒"持有设备，常驻进程**一直**持有
+（🧪 `fuser -v /dev/ttyS2` 现在只有它一个）。
+
+⚠️ **同时学到的一条 systemd 坑，值得单独记**（详见 `board/audio/aic3104-mixer.service` 的注释）：
+**`After=` 里不许出现「自己被它 `WantedBy` 的那个目标」** ——
+`aic3104-mixer` 写了 `After=multi-user.target`，而它自己被 `multi-user.target` 拉着，
+于是 `multi-user → mixer → audiod → multi-user` **成环**；
+systemd 解环的办法是**砍掉一个 job**，砍掉的正是 `audiod` ——
+**`enabled`、脚本没问题、开机就是不起**，全程只有开机日志里**一行**。
+（排查命令：`journalctl -b | grep "ordering cycle"`）
+
 ## 2026-11-30 · 音频：**不用耳朵怎么证明扬声器在响**
 
 ### 学到

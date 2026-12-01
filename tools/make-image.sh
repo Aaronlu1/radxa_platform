@@ -201,9 +201,8 @@ machine_lines | while IFS='|' read -r _svc _unit scripts _ug _envs _note; do
         printf '    %-34s → %s\n' "$src" "$dst"
     done
 done
-# ⚠️ busd 靠 servoprobe 读总线 —— 上面那个循环已经装了它。
-#    **两个都要在**：少了 servoprobe，busd 会 active 但什么都不出来
-#    （脚本里那句 `"$SP" imu …` 失败 → 只写一次 error 就保留旧值）。
+# ⚠️ 工具类模块（servoprobe / webd / robotd）的二进制从 cache/prebuilt/ 来，
+#    上面的循环已经装过它们了。**少了谁，对应的服务就会 active 但什么都不出来。**
 
 step "8/10  装 systemd 服务并 enable"
 install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
@@ -245,7 +244,7 @@ done
 step "9/10  建系统用户 + webd 凭据"
 install -d -m 755 "$MNT/etc/sysusers.d"
 install -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$MNT/etc/sysusers.d/70-board.conf"
-echo "    sysusers.d/70-board.conf（tofd / audiod / busd / camd / webd + 各自的附加组）"
+echo "    sysusers.d/70-board.conf（tofd / audiod / robotd / camd / webd + 各自的附加组）"
 
 # ⚠️ webd 的凭据文件 —— 就是 provision.env 里的那个账号
 printf '%s:%s' "$USER_NAME" "$USER_PASSWORD" > "$MNT/etc/webd.auth"
@@ -277,7 +276,7 @@ echo "   · 静态 IP + WiFi（见 cache/provision.env）· 用户 + 公钥免�
 echo "   · 舵机总线可用（ttyS2 不被控制台占）· 摄像头 / i2c4 / i2c5 / NPU"
 echo "   · 音频 codec 驱动自加载 + 声卡 + mixer 自动配"
 echo "   · 五个设备守护 + 网页控制台："
-echo "       tofd（ToF）· audiod（声卡：电平 + 录音/回放）· busd（串口总线：机身 IMU + 15 舵机）"
+echo "       tofd（ToF）· audiod（声卡：电平 + 录音/回放）· robotd（串口总线：机身 IMU + 舵机）"
 echo "       camd（摄像头，按需抓帧）· webd → http://<板子IP>:8080"
 echo "   ⚠️ 烧完第一次开机，建议照 tools/verify-board.sh 和 待办-需你验证.md 逐条看一遍："
 echo "      「服务 enabled」只说明它被拉起来了，不说明硬件真的在工作"

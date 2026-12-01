@@ -18,7 +18,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-TARGETS="board/webd/src board/servoprobe/src board/busd board/camd board/audio board/tof"
+TARGETS="board/webd/src board/servoprobe/src services/robotd/src board/camd board/audio board/tof"
 # 平台专有名词（换平台这些全都要重新量）
 TOKENS="rk3566 rk3568 rockchip aic3104 imx219 bmi088 bmg160 rk817 fusb302
         /dev/ttyS2 /dev/i2c-3 /dev/i2c-4 /dev/video0 /dev/dsp /dev/snd/pcmC1D0c
@@ -35,8 +35,14 @@ for tok in $TOKENS; do
     printf '  %s\n' "$tok"
     echo "$out" | while IFS= read -r line; do
         case "$line" in
-            *':-'"$tok"*|*'="${'*"$tok"*'}"'*) mark="  ✓ 可覆盖的默认值" ;;
-            *'#'*)                              mark="  · 注释（不算）" ;;
+            # ⭐ "可覆盖的默认值"有三种写法，都算合格：
+            #   shell: `${VAR:-默认}` · `"${VAR}"`     Rust: `env_str("K", "默认")` / `env_num(…)`
+            #   ⚠️ 少了 Rust 那两种的话，`env_str("ROBOTD_DEV", "/dev/ttyS2")` 会被误报成
+            #      "写死的字面量" —— 而**喊狼来了的体检器会被无视**（这比不检查更糟）。
+            *':-'"$tok"*|*'="${'*"$tok"*'}"'*|*'env_str('*"$tok"*|*'env_num('*"$tok"*) \
+                mark="  ✓ 可覆盖的默认值" ;;
+            # ⚠️ Rust 的注释是 `//` —— 只认 `#` 的话，`//! … /dev/ttyS2 …` 也会被算成写死的
+            *'#'*|*'//'*)                       mark="  · 注释（不算）" ;;
             *)                                  mark="  ⚠️ 写死的字面量 —— 换平台要改" ;;
         esac
         printf '    %s%s\n' "$line" "$mark"

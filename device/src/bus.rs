@@ -94,7 +94,7 @@ impl Bus {
                        而且症状会**伪装成「硬件坏了」**（架构 F.7 那条排查就是这个坑）。\n\
                      先看是谁占着：\n\
                        sudo fuser -v {dev}        # 谁开着这个设备\n\
-                       systemctl status busd      # 大概率是它（它是常态的持有者）\n\
+                       systemctl status robotd    # 大概率是它（它是常态的持有者）\n\
                      要么停掉它，要么别在这一刻读。"
                 ),
             ));

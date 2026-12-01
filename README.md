@@ -7,6 +7,26 @@
 
 ---
 
+## 版本
+
+⭐ **每张烧出来的卡都带版本戳**：`VERSION`（人手维护的语义版本）+ commit + 脏没脏 +
+构建时间 + **里面每个二进制的指纹**。
+
+| 在哪看 | 怎么看 |
+|---|---|
+| **仓库** | `make version` |
+| **`.img` 文件名** | `radxa-zero3w-provisioned-<版本>-<commit>.img`（脏的话带 `-dirty`）|
+| **卡里**（开机后） | `cat /etc/radxa-platform-release` |
+| **网页页脚** | 右下角：`版本 v0.1.0 · 7c1b97e` |
+
+⚠️ **`-dirty` 不是小事**：同一个 commit **编不出**那张卡（有改动没提交）。
+卡里会如实记着 `BUILD_DIRTY=yes` —— **别拿它当「某次提交的产物」用**。
+
+⭐ 为什么要有它：以前**烧出来的卡少两个服务，老卡上完全看不出来** ——
+手里那张是哪次构建的，只能拆开看。
+
+---
+
 ## 现在能做什么
 
 一张卡开机之后，板上跑 **6 个服务** + 一个网页控制台（`http://<板子IP>:8080`）：
@@ -29,6 +49,7 @@
 
 ```bash
 source env.sh     # PATH（cargo / zig / uv）—— ⚠️ 非登录 shell 里必须 source
+make version      # 这个仓库是什么版本（VERSION + git 状态）
 make help         # 所有命令
 make check        # 工具链 + 全部测试 + 脚本语法 + 可移植性体检 + **分层体检**
 make build        # 交叉编译板上二进制

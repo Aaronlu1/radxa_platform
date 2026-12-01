@@ -83,6 +83,39 @@ const SERVO_PANEL_FILE: &str = "/run/robotd/servo-panel";
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
 
+/// **这张卡是什么版本** —— 读构建时写进去的 `/etc/radxa-platform-release`。
+///
+/// ⭐ 它回答的是「**手里这张卡是哪次构建**」。🧪 这个需求是真吃过亏才有的：
+///    烧出来的卡少了两个服务，而**老卡上完全看不出来** —— 只能拆开看。
+///
+/// 格式仿 `/etc/os-release`（`KEY="value"`），由 `tools/make-image.sh` 写。
+/// ⚠️ 读不到就**什么都不显示**（`None`）—— **绝不编一个版本号出来**，
+///    因为一个假版本号比没有版本号更坏（你会拿它当依据）。
+fn card_version() -> Option<String> {
+    let s = fs::read_to_string("/etc/radxa-platform-release").ok()?;
+    parse_release(&s)
+}
+
+/// `/etc/radxa-platform-release` 的**解析**（纯函数 —— 好测）。
+///
+/// ⚠️ 判据在这儿而不是在文件读取那儿：**能脱机验的就别上板**。
+///    ⚠️ 读不到 `VERSION`（或它是空的）→ `None`，**不编**。
+fn parse_release(s: &str) -> Option<String> {
+    let get = |k: &str| {
+        let pfx = format!("{k}=\"");
+        s.lines()
+            .find_map(|l| l.strip_prefix(pfx.as_str()))
+            .map(|v| v.trim_end_matches('"').to_string())
+    };
+    let ver = get("VERSION").filter(|v| !v.is_empty())?;
+    let commit = get("BUILD_ID").unwrap_or_default();
+    let dirty = get("BUILD_DIRTY").unwrap_or_default();
+    Some(format!(
+        "v{ver} · {commit}{}",
+        if dirty == "yes" { "（脏）" } else { "" }
+    ))
+}
+
 /// 读一条**机器特有的配置**。
 ///
 /// ⭐ 值来自 `board/machine.conf` 的环境变量列 —— 构建/部署时写成 systemd drop-in
@@ -1997,10 +2030,15 @@ fn page_shell(mode: Mode, inner: &str) -> String {
     ));
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
     h.push_str(&format!("<div id=\"live\" data-api=\"{api}\">\n{inner}\n</div>\n"));
-    h.push_str(
-        "<footer>局域网明文（Basic 认证）· 别暴露到公网\
-         <noscript> · ⚠️ 没开 JS：页面不会自动更新，手动刷新即可</noscript></footer>\n",
-    );
+    // ⭐ 页脚带上**这张卡的版本** —— "手里这张是哪次构建"必须能一眼看到。
+    //    🧪 已经吃过一次亏：烧出来的卡少两个服务，**老卡上完全看不出来**。
+    let ver = card_version()
+        .map(|v| format!(" · 版本 {v}"))
+        .unwrap_or_default();
+    h.push_str(&format!(
+        "<footer>局域网明文（Basic 认证）· 别暴露到公网{ver}\
+         <noscript> · ⚠️ 没开 JS：页面不会自动更新，手动刷新即可</noscript></footer>\n"
+    ));
     h.push_str(&format!(
         "<script>window.WEB_DEFAULT_RATE={REFRESH_SECS};</script>\n<script>{JS}</script>\n"
     ));
@@ -2552,6 +2590,30 @@ mod tests {
         assert!(cam_status_parse("   ").is_none());
         // 没有 state 就是残缺的一行，不能当成"空闲"
         assert!(cam_status_parse("ts=1 ok=1").is_none());
+    }
+
+    /// ⭐ **这张卡是什么版本** —— 页脚要能一眼看到（吃过亏：残卡在旧卡上看不出来）。
+    #[test]
+    fn 版本戳要能解析出来_读不到就什么都不显示() {
+        let s = "# 注释
+NAME=\"radxa_platform\"
+VERSION=\"0.1.0\"
+BUILD_ID=\"7c1b97e\"
+BUILD_DIRTY=\"no\"
+";
+        assert_eq!(parse_release(s).as_deref(), Some("v0.1.0 · 7c1b97e"));
+        // ⚠️ 脏工作区编出来的卡**必须自曝** —— 同一个 commit 编不出它
+        let d = s.replace("BUILD_DIRTY=\"no\"", "BUILD_DIRTY=\"yes\"");
+        assert_eq!(parse_release(&d).as_deref(), Some("v0.1.0 · 7c1b97e（脏）"));
+        // ⚠️ 没有版本号 → **什么都不显示**（不编一个）
+        assert_eq!(parse_release("NAME=\"x\"
+"), None);
+        assert_eq!(parse_release("VERSION=\"\"
+"), None, "空版本号也算没有");
+        assert_eq!(parse_release(""), None);
+        // 缺 commit 也还能显示版本（别因为少一个字段就整块不给）
+        assert_eq!(parse_release("VERSION=\"1.2.3\"
+").as_deref(), Some("v1.2.3 · "));
     }
 
     /// ⭐⭐ 这条是给一个**真踩过的坑**立的碑：**"还没抓过帧"不是"抓帧失败"**。

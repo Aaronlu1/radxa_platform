@@ -29,8 +29,29 @@ ENV="$ROOT/cache/provision.env"
 # shellcheck disable=SC1090
 . "$ENV"
 
+# ── 这张卡是什么版本（⭐ 构建时算出来，**写进镜像也写进文件名**）──────────
+#    ⭐ 为什么必须有它：**"烧出来的卡少两个服务，老卡上完全看不出来"** ——
+#      没有版本号，手里那张卡是哪次构建的，谁都说不清，只能拆开看。
+#    版本号 = ① 人手维护的语义版本（`VERSION`，唯一一份说法）
+#             + ② 自动的构建信息（commit / 脏没脏 / 什么时候 / 里面装了什么）
+VER="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')"
+[ -n "$VER" ] || { echo "❌ 读不到 $ROOT/VERSION" >&2; exit 2; }
+COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILT_AT="$(date -Is)"
+DIRTY=no
+if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then DIRTY=yes; fi
+
+if [ "$DIRTY" = yes ]; then
+    echo "⚠️⚠️ **工作区是脏的** —— 这张卡【不可复现】：" >&2
+    echo "     同一个 commit ${COMMIT} 编不出它（有改动没提交）。" >&2
+    echo "     卡里会如实记着 BUILD_DIRTY=yes —— 别拿它当「某次提交的产物」用。" >&2
+    echo "     ⚠️ 要出干净的卡：先提交（或 git stash）。" >&2
+fi
+echo "版本：$VER · commit $COMMIT$( [ "$DIRTY" = yes ] && echo '（脏）')"
+
 BASE="$ROOT/cache/Armbian_26.8.1_Radxa-zero3_trixie_vendor_6.1.115_minimal.img"
-OUT="$ROOT/cache/radxa-zero3w-provisioned.img"
+# ⭐ 版本写进**文件名**：两个 .img 摆在一起时，不用挂载就能分辨谁是谁
+OUT="$ROOT/cache/radxa-zero3w-provisioned-${VER}-${COMMIT}$( [ "$DIRTY" = yes ] && echo '-dirty').img"
 OVL_SRC="$ROOT/board/overlays"
 PREBUILT="$ROOT/cache/prebuilt"
 MNT=""
@@ -279,6 +300,28 @@ chmod 640 "$MNT/etc/webd.auth"
 chown 0:4 "$MNT/etc/webd.auth" 2>/dev/null || true   # root:adm（webd 服务在那个组里）
 echo "    /etc/webd.auth（640 root:adm）"
 
+# ⭐ 版本戳进镜像 —— 开机后 `cat /etc/radxa-platform-release` 就知道这是哪张卡。
+#    格式仿 /etc/os-release（KEY=value，能被 shell source）。
+{
+    echo "# 这张卡是什么版本 —— 由 tools/make-image.sh 构建时写入，**别手改**"
+    echo "# 格式仿 /etc/os-release（KEY=value）"
+    echo "NAME=\"radxa_platform\""
+    echo "VERSION=\"$VER\""
+    echo "VERSION_ID=\"$VER\""
+    echo "BUILD_ID=\"$COMMIT\""
+    echo "BUILD_DIRTY=\"$DIRTY\""
+    echo "BUILD_DATE=\"$BUILT_AT\""
+    echo "BASE_IMAGE=\"$(basename "$BASE")\""
+    # ⭐ 每个预编译二进制的指纹（前 12 位）+ 大小 ——
+    #    用来回答"卡里那个 robotd 是不是我刚编的"
+    for b in robotd servoprobe webd tofd; do
+        [ -f "$PREBUILT/$b" ] && \
+            echo "BIN_$b=\"$(sha256sum "$PREBUILT/$b" | cut -c1-12) $(stat -c %s "$PREBUILT/$b")\"" || true
+    done
+} > "$MNT/etc/radxa-platform-release"
+chmod 644 "$MNT/etc/radxa-platform-release"
+echo "    /etc/radxa-platform-release（版本 $VER · commit $COMMIT · 脏=$DIRTY）"
+
 step "10/10  provisioning.sh + 卸载 + fsck"
 cat > "$MNT/root/provisioning.sh" <<EOF
 #!/bin/bash
@@ -294,9 +337,17 @@ e2fsck -fy "${LOOP}p1" >/dev/null 2>&1 || true
 losetup -d "$LOOP"; LOOP=""
 
 echo
+# ⭐ 校验值单独存一份（仿 Armbian 基镜像的 .sha 旁挂文件）——
+#    于是"这个 .img 有没有坏"不用再算一遍全盘。
+SHA="$(sha256sum "$OUT" | cut -d' ' -f1)"
+printf '%s  %s\n' "$SHA" "$(basename "$OUT")" > "$OUT.sha256"
+
 echo "✅ 产物：$OUT"
-ls -la "$OUT"
-echo "   校验：$(sha256sum "$OUT" | cut -d' ' -f1)"
+ls -la "$OUT" "$OUT.sha256"
+echo "   版本：$VER · commit $COMMIT · 脏=$DIRTY · 构建于 $BUILT_AT"
+echo "   校验：$SHA"
+echo "        （也写进了 $OUT.sha256）"
+echo "   ⭐ 卡开机后：cat /etc/radxa-platform-release（网页页脚也会显示）"
 echo
 echo "📋 这张卡开机后会自己做好这些事："
 echo "   · 静态 IP + WiFi（见 cache/provision.env）· 用户 + 公钥免密登录"

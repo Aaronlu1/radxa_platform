@@ -29,7 +29,7 @@ define board_ip
 	 echo $$IP
 endef
 
-.PHONY: help check test build image deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
+.PHONY: help version check test build image deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
         deploy-audio deploy-tof verify sim portability dissect profile clean
 
 help:  ## 显示所有命令
@@ -67,6 +67,12 @@ build:  ## 交叉编译板上二进制（robotd / servoprobe / webd）
 	@echo "== 从 workspace 根编（产物在根 target/）=="
 	@cargo zigbuild --release --target $(TARGET) -p robotd -p servoprobe -p webd 2>&1 | tail -2
 	@ls -l target/$(OUTDIR)/release/robotd target/$(OUTDIR)/release/servoprobe target/$(OUTDIR)/release/webd
+
+version:  ## 这个仓库现在是什么版本（VERSION + git 状态）
+	@printf '  VERSION : %s\n' "$$(head -1 VERSION)"
+	@printf '  commit  : %s\n' "$$(git rev-parse --short HEAD)"
+	@printf '  脏      : %s\n' "$$( [ -n "$$(git status --porcelain)" ] && echo 'yes（这张卡不可复现）' || echo no )"
+	@echo '  ⭐ 组镜像时这份信息会写进卡里：/etc/radxa-platform-release（网页页脚也显示）'
 
 image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"

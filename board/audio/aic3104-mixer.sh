@@ -34,23 +34,45 @@ if ! amixer -c "$CARD" info >/dev/null 2>&1; then
     exit 1
 fi
 
+# ⚠️⚠️ **每一条都要能被看见失败** —— 早先这里是 `amixer … >/dev/null`，
+#    结果：**控件名对不上也照样打印"配好了"**（错误被 2>/dev/null 吞掉），
+#    服务显示 active，而实际上一条都没配上。
+#    ⭐ 这正是这一路反复撞的那类假象："跑通了"和"配上了"是两件事。
+#    → 现在逐条记账，**有失败就打印是哪条、并且 exit 1**
+#      （unit 是 Type=oneshot，非零退出会让 systemctl 把它标成 failed）。
+fail=0
+setmix() {   # 用法：setmix cset name='X' 1,1
+    if ! amixer -c "$CARD" "$@" >/dev/null; then
+        echo "aic3104-mixer: ⚠️ 这条没配上：$*" >&2
+        fail=$((fail + 1))
+    fi
+}
+
 # ── 放音：扬声器挂在 codec 的线输出（LEFT_LOP / RIGHT_LOP）上 ──
-amixer -c "$CARD" cset name='PCM Playback Volume'      127,127 >/dev/null
-amixer -c "$CARD" cset name='Line DAC Playback Volume' 118,118 >/dev/null
-amixer -c "$CARD" cset name='Line Playback Switch'     on,on   >/dev/null   # ⚠️ 见上，必须 on
-amixer -c "$CARD" cset name='Line Playback Volume'     9,9     >/dev/null
+setmix cset name='PCM Playback Volume'      127,127
+setmix cset name='Line DAC Playback Volume' 118,118
+setmix cset name='Line Playback Switch'     on,on     # ⚠️ 见上，必须 on
+setmix cset name='Line Playback Volume'     9,9
 
 # ── 拾音：板载 mic 走 Mic3R → 只开【右】PGA ──
-amixer -c "$CARD" sset 'Right PGA Mixer Mic3R'  on  >/dev/null
-amixer -c "$CARD" sset 'Left PGA Mixer Mic3R'   off >/dev/null
-amixer -c "$CARD" sset 'Left PGA Mixer Mic3L'   off >/dev/null
-amixer -c "$CARD" sset 'Right PGA Mixer Mic3L'  off >/dev/null
-amixer -c "$CARD" sset 'Right PGA Mixer Line1R' off >/dev/null
-amixer -c "$CARD" sset 'Right PGA Mixer Line1L' off >/dev/null
-amixer -c "$CARD" sset 'Left PGA Mixer Line1R'  off >/dev/null
-amixer -c "$CARD" sset 'Left PGA Mixer Line1L'  off >/dev/null
-amixer -c "$CARD" sset 'Right PGA Mixer Line2R' off >/dev/null
-amixer -c "$CARD" cset name='PGA Capture Switch' on,on >/dev/null
-amixer -c "$CARD" cset name='PGA Capture Volume' 60,60 >/dev/null
+# ⚠️ 这九条是**简单控件**，要用 `sset '<简单名>' on/off`；
+#    写成 `cset name='…'` 会报 "Cannot find the given element" ——
+#    🧪 2026-12-01 实测：我图省事把它们统一成 cset，**9 条全挂**，
+#    而正因为加了下面的记账才被发现（不然就是"配好了"+静音）。
+setmix sset 'Right PGA Mixer Mic3R'  on
+setmix sset 'Left PGA Mixer Mic3R'   off
+setmix sset 'Left PGA Mixer Mic3L'   off
+setmix sset 'Right PGA Mixer Mic3L'  off
+setmix sset 'Right PGA Mixer Line1R' off
+setmix sset 'Right PGA Mixer Line1L' off
+setmix sset 'Left PGA Mixer Line1R'  off
+setmix sset 'Left PGA Mixer Line1L'  off
+setmix sset 'Right PGA Mixer Line2R' off
+setmix cset name='PGA Capture Switch' on,on
+setmix cset name='PGA Capture Volume' 60,60
 
-echo "aic3104-mixer: 配好了"
+if [ "$fail" -gt 0 ]; then
+    echo "aic3104-mixer: ❌ 有 $fail 条没配上（见上面）—— 声音可能不对，别当成功" >&2
+    exit 1
+fi
+echo "aic3104-mixer: 16 条都配上了"

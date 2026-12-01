@@ -161,7 +161,12 @@ snap() {
 LAST_REQ=""
 [ -f "$REQ" ] && LAST_REQ="$(req_ts)"
 
-status "state=idle ok=0 note=还没抓过帧"
+# ⚠️⚠️ `state=never` **不是 `state=idle`** —— "**还没抓过帧**"和"**抓帧失败**"是两件事。
+#    🧪 原来这里写的是 `state=idle ok=0`，而 webd 那边的判据先命中 `ok==false` →
+#       页面上显示成「抓帧失败：」（`error` 还是空的，看着像出了个说不清的故障）。
+#    ⭐ 开机后 `/run` 是空的、摄像头又**按需**抓帧 —— 所以"没抓过"是**常态**，
+#      它对应的状态是「未接入」（`State::Muted`），**不是「故障」**。
+status "state=never ok=0 note=还没抓过帧"
 while :; do
     cur="$(req_ts)"
     if [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ]; then

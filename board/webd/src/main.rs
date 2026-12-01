@@ -1588,6 +1588,36 @@ fn nv12_to_data_uri(path: &str, w: usize, h: usize) -> Option<String> {
     Some(uri)
 }
 
+/// 摄像头面板的**判据**（纯函数 —— 好测；`panel_camera` 只管读文件和排版）。
+///
+/// ⚠️⚠️ **分支顺序在这里是判据的一部分**：
+///    🧪 "还没抓过帧"原来排在 `ok == false` **后面** → 永远命中不到 →
+///       页面上显示成「抓帧失败：」，而 `error` 是空的（看着像个说不清的故障）。
+///    ⭐ **「没有数据源」≠「坏了」** —— 这正是 `State::Muted` 存在的理由。
+///    ⚠️ 摄像头**按需**抓帧、`/run` 又是 tmpfs → **开机后"没抓过"是常态**。
+fn cam_verdict(st: Option<&CamStatus>) -> (State, String) {
+    match st {
+        None => (State::Muted, "无数据".into()),
+        Some(s) if s.state == "capturing" => (State::Busy, "正在抓帧…".into()),
+        // 两个判据都收：显式的 `state=never`（新版 camd），
+        // 以及"说了失败却没说为什么"（老版 camd 写的是 `state=idle ok=0`）
+        Some(s) if s.state == "never" || (s.ok == Some(false) && s.error.is_empty()) => {
+            (State::Muted, "还没抓过帧".into())
+        }
+        Some(s) if s.ok == Some(false) => (State::Critical, format!("抓帧失败：{}", s.error)),
+        Some(s) if s.ok == Some(true) && s.var < CAM_FLAT_VAR => (
+            State::Warning,
+            format!("{}×{} · 画面一片纯色（方差 {:.0}）", s.w, s.h, s.var),
+        ),
+        Some(s) if s.ok == Some(true) => (
+            State::Good,
+            format!("{}×{} · 有画面结构（方差 {:.0}）", s.w, s.h, s.var),
+        ),
+        // 状态行在、但没给出 ok —— 那是"还不知道结果"，同样**不是故障**
+        Some(_) => (State::Muted, "还没有结果".into()),
+    }
+}
+
 /// 摄像头面板。
 fn panel_camera() -> Panel {
     // 传感器认没认：看 sysfs 里有没有那个 v4l 节点（这是"最外面一层"，够了吗？不够，
@@ -1607,20 +1637,7 @@ fn panel_camera() -> Panel {
         .ok()
         .and_then(|raw| cam_status_parse(raw.lines().next().unwrap_or("")));
 
-    let (state, summary) = match &st {
-        None => (State::Muted, "无数据".into()),
-        Some(s) if s.state == "capturing" => (State::Busy, "正在抓帧…".into()),
-        Some(s) if s.ok == Some(false) => (State::Critical, format!("抓帧失败：{}", s.error)),
-        Some(s) if s.ok == Some(true) && s.var < CAM_FLAT_VAR => (
-            State::Warning,
-            format!("{}×{} · 画面一片纯色（方差 {:.0}）", s.w, s.h, s.var),
-        ),
-        Some(s) if s.ok == Some(true) => (
-            State::Good,
-            format!("{}×{} · 有画面结构（方差 {:.0}）", s.w, s.h, s.var),
-        ),
-        Some(_) => (State::Muted, "还没抓过帧".into()),
-    };
+    let (state, summary) = cam_verdict(st.as_ref());
 
     let age = st.as_ref().map(|s| ago_text(s.ts_ms, now_ms())).unwrap_or_default();
     let rows = vec![
@@ -2446,6 +2463,40 @@ mod tests {
         assert!(cam_status_parse("   ").is_none());
         // 没有 state 就是残缺的一行，不能当成"空闲"
         assert!(cam_status_parse("ts=1 ok=1").is_none());
+    }
+
+    /// ⭐⭐ 这条是给一个**真踩过的坑**立的碑：**"还没抓过帧"不是"抓帧失败"**。
+    ///
+    /// 🧪 症状：开机后摄像头那块一直显示「故障」，点一次「抓取」就好了。
+    ///    根因不在 camd —— 是这里的**分支顺序**：`ok == false` 排在前面先命中了，
+    ///    而"没抓过"那一行也是 `ok=0` → 于是被报成故障，`error` 还是空的
+    ///    （页面上就是「抓帧失败：」后面什么都没有）。
+    #[test]
+    fn 没抓过帧不是故障() {
+        // 新版 camd 的写法
+        let never = cam_status_parse("ts=1 state=never ok=0 note=还没抓过帧").unwrap();
+        let (st, s) = cam_verdict(Some(&never));
+        assert_eq!(st, State::Muted, "⚠️ 没抓过 = 未接入，不是故障：{s}");
+        assert!(s.contains("没抓过"), "{s}");
+
+        // ⚠️ 老版 camd（`state=idle ok=0` + note）也得认 —— 部署有先后
+        let old = cam_status_parse("ts=1 state=idle ok=0 note=还没抓过帧").unwrap();
+        assert_eq!(cam_verdict(Some(&old)).0, State::Muted, "老版写法也要认");
+
+        // 而**真失败**必须还是故障（别为了修这个把那个也放过去）
+        let fail = cam_status_parse("ts=1 state=idle ok=0 error=capture-failed steps=3").unwrap();
+        let (st, s) = cam_verdict(Some(&fail));
+        assert_eq!(st, State::Critical, "{s}");
+        assert!(s.contains("capture-failed"), "故障要带上原因：{s}");
+
+        // 抓帧中 · 抓到了 · 一片纯色 · 文件都没有
+        let busy = cam_status_parse("ts=1 state=capturing").unwrap();
+        assert_eq!(cam_verdict(Some(&busy)).0, State::Busy);
+        let good = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 bytes=460800 mean=91 var=2523").unwrap();
+        assert_eq!(cam_verdict(Some(&good)).0, State::Good);
+        let flat = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 bytes=460800 mean=16 var=0.3").unwrap();
+        assert_eq!(cam_verdict(Some(&flat)).0, State::Warning, "一片死色");
+        assert_eq!(cam_verdict(None).0, State::Muted, "文件都没有 = 未接入");
     }
 
 

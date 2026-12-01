@@ -1890,7 +1890,9 @@ fn panel_servo_bus() -> Panel {
     }
 
     Panel {
-        title: "舵机总线（15 舵机）",
+        // ⚠️ 标题里**不写台数** —— 台数是会变的（拆了一条腿就少 5 台），
+        //    写死就会撒谎。台数在 summary 里（"10/10 在"），那个是**实测**的。
+        title: "舵机总线",
         bus: "ttyS2",
         state,
         summary,

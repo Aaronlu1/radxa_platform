@@ -37,6 +37,13 @@ OUT="${BUS_OUT:-/run/busd/imu.txt}"
 #    半双工线上这就是在跟别人抢带宽。所以**每 N 个循环扫一次**（默认 0.5 Hz）。
 SERVOS="${BUS_SERVOS:-/run/busd/servos.txt}"
 SCAN_EVERY="${BUS_SCAN_EVERY:-10}"
+# ⭐ **这台机器现在应该有哪些舵机** —— 是【配置事实】，不是代码事实。
+#   默认是这块 HAT 全套 15 个（10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）。
+#   ⚠️ 拆掉的（比如某条腿卸下来维修）**要从这张单子里去掉** ——
+#      否则网页会把它报成"故障 · 缺 N 台"，那是**误报**：
+#      "不在"和"坏了"是两件事，判据得先有个基准才知道该跟什么比。
+#   （在 busd.service 的 Environment= 里改，见那里的注释。）
+IDS="${BUS_SERVO_IDS:-10 11 12 13 14 20 21 22 23 24 30 31 32 33 34}"
 SLEEP="${BUS_SLEEP:-0.2}"
 SP="${BUS_SERVOPROBE:-/usr/local/bin/servoprobe}"
 
@@ -70,7 +77,7 @@ while :; do
     if [ $((n % SCAN_EVERY)) -eq 0 ]; then
         # ⚠️ 扫不到就【保留上一次】—— 和 IMU 那边一个规矩：
         #    一次读不到不代表设备不在（总线上会撞、会超时）。ts 会变旧，页面据此显示新鲜度。
-        out="$("$SP" scan "$DEV" "$BAUD" 2>/dev/null || true)"
+        out="$("$SP" scan "$DEV" "$BAUD" $IDS 2>/dev/null || true)"
         if [ -n "$out" ]; then
             printf '%s\n' "$out" > "$SERVOS.tmp" && mv "$SERVOS.tmp" "$SERVOS"
         fi

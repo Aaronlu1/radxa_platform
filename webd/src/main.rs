@@ -1053,12 +1053,21 @@ impl Row {
     }
 }
 
-/// 一个动作按钮。⚠️ `on=false` 时渲染成**灰的、不隐藏** ——
-///    隐藏会让人以为"按钮没了"。
+/// 一个按钮。
+///
+/// ⚠️ `on=false` 时渲染成**灰的、不隐藏** —— 隐藏会让人以为"按钮没了"。
+///
+/// ⚠️⚠️ `nav` 是**必须分开的**（踩过）：
+///   · `nav=false` → 动作类（录音/回放/抓帧）：`onclick=act()` 走 fetch、**不跳页**
+///   · `nav=true`  → **导航/下载类**（下载录音）：必须是**普通链接**！
+///   ⭐ 一开始给所有按钮都套了 `act()`，于是「下载录音」被劫持 ——
+///     `return false` 把浏览器导航拦住了，URL 的内容被 fetch 下来**直接丢掉**，
+///     表现就是**点了没反应、文件也下不来**。**"动作"和"下载"不是一回事。**
 struct Action {
     label: &'static str,
     href: String,
     on: bool,
+    nav: bool,
 }
 
 struct Panel {
@@ -1221,9 +1230,10 @@ fn panel_audio() -> Panel {
         summary,
         rows,
         actions: vec![
-            Action { label: "🎙 录音 5 秒", href: "/rec".into(), on: !busy },
-            Action { label: "🔊 回放", href: "/play".into(), on: !busy && has_wav },
-            Action { label: "⬇ 下载录音", href: "/rec.wav".into(), on: has_wav },
+            Action { label: "🎙 录音 5 秒", href: "/rec".into(), on: !busy, nav: false },
+            Action { label: "🔊 回放", href: "/play".into(), on: !busy && has_wav, nav: false },
+            // ⭐ nav: true —— 这是**下载**，必须让浏览器自己去取，不能 fetch 完丢掉
+            Action { label: "⬇ 下载录音", href: "/rec.wav".into(), on: has_wav, nav: true },
         ],
         body: meter,
         note: Some("👋 拍一下手 —— 这一行要跳；下载来的 WAV 能在你电脑上听"),
@@ -1423,6 +1433,94 @@ fn panel_body_imu() -> Panel {
     }
 }
 
+/// 极简 base64 **编码**（`b64_decode` 的镜像；std 里没有）。
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// 把 Y 平面**隔点抽样**成一半大小（640×480 → 320×240）。
+/// ⭐ 卡片只有 ~296px 宽，**传 640 是白费**；而且内联进 HTML 之后，
+///    每一帧的体积直接乘 4/3（base64）—— 抽样把 308 KB 压到 77 KB，值得。
+fn half_scale(y: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let (nw, nh) = (w / 2, h / 2);
+    let mut out = Vec::with_capacity(nw * nh);
+    for r in (0..nh * 2).step_by(2) {
+        let base = r * w;
+        out.extend((0..nw * 2).step_by(2).map(|c| y[base + c]));
+    }
+    (out, nw, nh)
+}
+
+/// 算一张**拉伸查找表**：把像素按**帧内**的 1% / 99% 分位拉到 0..255。
+///
+/// ⭐⭐ 为什么必须做：这台机器**没有自动曝光**（没跑 rkaiq），实测抓出来
+///    **mean 20/255** —— 图里明明有东西（提亮 4 倍能看清房间和桌上的物件），
+///    但在页面上就是**一块黑的**，用户的原话是"图片看不到，好像坏了"。
+///    → 出图时按帧内亮度拉伸，**看得见**；而**判据（mean/var）仍然报原始值**，
+///      所以"能看见"不会把"其实很暗"这件事盖掉。
+///
+/// ⚠️ 用**分位数**而不是 min/max：单个坏点或一点高光就能把 min/max 拉到两端，
+///    那样拉伸等于没做（一个热像素就把整幅图压扁）。
+/// ⚠️ 它**放大噪声**：很暗的帧提亮之后会变糙 —— 这是诚实的代价，
+///    所以页面上同时写着原始亮度，别让人以为相机就这水平。
+fn auto_levels_lut(y: &[u8]) -> [u8; 256] {
+    let mut hist = [0u32; 256];
+    for &v in y {
+        hist[v as usize] += 1;
+    }
+    let total: u32 = y.len() as u32;
+    let mut lo = 0usize;
+    let mut acc = 0u32;
+    for (i, h) in hist.iter().enumerate() {
+        acc += h;
+        if acc > total / 100 {
+            lo = i;
+            break;
+        }
+    }
+    let mut hi = 255usize;
+    let mut acc = 0u32;
+    for (i, h) in hist.iter().enumerate() {
+        acc += h;
+        if acc >= total * 99 / 100 {
+            hi = i;
+            break;
+        }
+    }
+    if hi <= lo {
+        hi = lo + 1; // 纯色帧：别除以 0
+    }
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let t = ((i as f64 - lo as f64) / (hi - lo) as f64).clamp(0.0, 1.0);
+        // ⭐ 拉伸之后再套一道 **gamma 2.2**（显示用的标准 gamma）：
+        //    只做线性拉伸的时候，这一帧的直方图太集中（绝大多数像素挤在 16–20），
+        //    结果**暗的还是暗的**（实测均值反而从 19.9 掉到 12.2）。
+        //    抬完暗部之后，均值 ~48，画面能看清了。
+        // ⚠️ 代价是**噪声一起被抬起来**（很暗的帧提亮就是会糙）—— 这是诚实的代价。
+        *slot = (t.powf(1.0 / 2.2) * 255.0).round() as u8;
+    }
+    lut
+}
+
 /// 把 NV12 的 **Y 平面**写成 **8 位灰度 BMP**。
 ///
 /// ⭐ 为什么是 BMP 不是 PNG：PNG 要 DEFLATE（zlib），而 webd 是**零依赖**的 ——
@@ -1457,9 +1555,11 @@ fn nv12_y_to_bmp(y: &[u8], w: usize, h: usize) -> Vec<u8> {
         out.extend_from_slice(&[i as u8, i as u8, i as u8, 0]);
     }
     // ── 像素（自下而上）──
+    // ⭐ 出图时按帧内亮度拉伸（见 auto_levels_lut 的注释：没自动曝光，原始图太暗）
+    let lut = auto_levels_lut(y);
     for y0 in (0..h).rev() {
         let s = y0 * w;
-        out.extend_from_slice(&y[s..s + w]);
+        out.extend(y[s..s + w].iter().map(|&v| lut[v as usize]));
         out.resize(out.len() + (row - w), 0); // 行尾补齐
     }
     out
@@ -1515,6 +1615,38 @@ fn cam_status_parse(line: &str) -> Option<CamStatus> {
         return None;
     }
     Some(s)
+}
+
+/// 把当前那一帧做成 `<img src="data:image/bmp;base64,…">`。
+///
+/// ⭐ **按帧时间戳缓存**：同一帧只读盘+编码一次 —— 页面每几秒就重画一遍，
+///    不缓存的话每次都白读 460 KB 再 base64 一遍。
+/// ⚠️ 用 `Mutex<Option<…>>` 而不是每帧重算：这是唯一一块**要跨请求记住**的状态，
+///    而且它只是缓存，**锁的粒度小、丢了也不影响正确性**（大不了重算）。
+fn cam_data_uri(ts: i64, w: usize, h: usize) -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<(i64, String)>> = std::sync::Mutex::new(None);
+    {
+        let g = CACHE.lock().ok()?;
+        if let Some((cached_ts, uri)) = g.as_ref() {
+            if *cached_ts == ts {
+                return Some(uri.clone());
+            }
+        }
+    }
+    let frame = fs::read(CAM_FRAME).ok()?;
+    if frame.len() < w * h {
+        return None;
+    }
+    let (small, nw, nh) = half_scale(&frame[..w * h], w, h);
+    let bmp = nv12_y_to_bmp(&small, nw, nh);
+    let uri = format!(
+        "<img class=\"cam\" src=\"data:image/bmp;base64,{}\" alt=\"摄像头抓的一帧（灰度，已提亮）\">",
+        b64_encode(&bmp)
+    );
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((ts, uri.clone()));
+    }
+    Some(uri)
 }
 
 /// 摄像头面板。
@@ -1592,12 +1724,17 @@ fn panel_camera() -> Panel {
     ];
 
     // ⭐ 把图**画出来** —— 平台的意义就是"看得见"。
-    //    URL 里带 ts，所以内容不变的帧可以缓存（不然每次刷新都重传 300 KB）。
+    //
+    // ⚠️⚠️ **内联成 data URI，不用 `<img src="/cam.bmp">`**（这是个真踩过的坑）：
+    //   `<img>` 是一个**独立的子资源请求**，而浏览器**不会把"页面 URL 里带的凭据"
+    //   转发给它** —— 那个请求拿到 401，页面上就是一张**破图**。
+    //   （用 `curl` 取 /cam.bmp 是好的、把它单独当页面打开也是好的 ——
+    //     只有"作为子资源去取"这条路会断。**所以从服务端怎么测都测不出来。**）
+    //   → 内联之后**没有第二次请求**，也就没有这个问题。
+    //   代价是 HTML 变大：所以图**抽成一半**（640→320）≈ 77 KB → base64 约 103 KB。
+    //   ⭐ 而且按帧的时间戳**缓存**：同一帧只编码一次，不是每次刷新都算。
     let body = match &st {
-        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => Some(format!(
-            "<img class=\"cam\" src=\"/cam.bmp?t={}\" alt=\"摄像头抓的一帧（灰度）\">",
-            s.ts_ms
-        )),
+        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => cam_data_uri(s.ts_ms, s.w, s.h),
         _ => None,
     };
 
@@ -1611,9 +1748,10 @@ fn panel_camera() -> Panel {
             label: "📷 抓一帧",
             href: "/cam".into(),
             on: st.as_ref().map(|s| s.state != "capturing").unwrap_or(true),
+            nav: false,
         }],
         body,
-        note: Some("判据：方差≈0 = 没成像；但方差大也不等于画面对 —— 还要看图"),
+        note: Some("图已按帧内亮度拉伸（原始亮度见上面「亮度均值」）；方差≈0 = 没成像"),
     }
 }
 
@@ -2026,16 +2164,18 @@ fn render_debug_cards() -> String {
             .actions
             .iter()
             .map(|a| {
-                if a.on {
-                    // ⭐ onclick=act(...) 走 fetch、**不跳页** ——
-                    //    跳页会把模式/滚动位置全丢掉（用户点出来的那个问题）。
+                if !a.on {
+                    format!("<span class=\"btn off\">{}</span>", a.label)
+                } else if a.nav {
+                    // ⭐ 导航/下载类：**什么都不加**。加了 onclick 就下不来了。
+                    format!("<a class=\"btn\" href=\"{}\">{}</a>", a.href, a.label)
+                } else {
+                    // ⭐ 动作类：走 fetch、不跳页（跳页会把模式/滚动位置全丢掉）。
                     //    href 留着当无 JS 的退路。
                     format!(
                         "<a class=\"btn\" href=\"{}\" onclick=\"return act(this)\">{}</a>",
                         a.href, a.label
                     )
-                } else {
-                    format!("<span class=\"btn off\">{}</span>", a.label)
                 }
             })
             .collect();
@@ -2445,7 +2585,7 @@ mod tests {
 
     #[test]
     fn 灰度_bmp_的头和大小都对() {
-        // 造一个 4×2 的小图：像素 [10,20,30,40 / 50,60,70,80]
+        // 造一个 4×2 的小图：第一行暗 [10,20,30,40]，第二行亮 [50,60,70,80]
         let y: Vec<u8> = vec![10, 20, 30, 40, 50, 60, 70, 80];
         let b = nv12_y_to_bmp(&y, 4, 2);
         assert_eq!(&b[0..2], b"BM", "要 BM 开头");
@@ -2455,8 +2595,46 @@ mod tests {
         assert_eq!(u16::from_le_bytes([b[28], b[29]]), 8, "每像素 8 位");
         assert_eq!(i32::from_le_bytes([b[18], b[19], b[20], b[21]]), 4, "宽");
         assert_eq!(i32::from_le_bytes([b[22], b[23], b[24], b[25]]), 2, "高");
-        // ⚠️ 自下而上：最后一行像素先存
-        assert_eq!(&b[54 + 1024..], &[50, 60, 70, 80, 10, 20, 30, 40]);
+        // ⚠️ 自下而上：**源图最后一行先存**。
+        //    注意像素会被"自动提亮"查表改过，所以这里只比**大小关系**、不比死值。
+        let px = &b[54 + 1024..];
+        assert!(
+            px[0] > px[4],
+            "文件里先存的应该是源图最后那行（更亮的那行）：{px:?}"
+        );
+    }
+
+    #[test]
+    fn 自动提亮_把暗帧拉开_但不被单个亮点击穿() {
+        // 一帧几乎全暗（10..20），只有一个热像素 255
+        let mut y: Vec<u8> = (0..1000).map(|i| 10 + (i % 11) as u8).collect();
+        y.push(255);
+        let lut = auto_levels_lut(&y);
+        // ⚠️ 分位数：那个 255 只占 0.1%，不该把整幅图压扁 →
+        //    暗处（~10）应当被压到接近 0，亮处（~20）拉到接近 255
+        assert!(lut[10] < 20, "最暗那档该被压到很低，实际 {}", lut[10]);
+        assert!(lut[20] > 235, "较亮那档该被拉到接近白，实际 {}", lut[20]);
+        // ⭐ gamma：中点必须**高于线性拉伸的 127** —— 这就是"把暗部抬起来"
+        //    （实测那帧光做线性拉伸，均值反而从 19.9 掉到 12.2，画面还是黑的）
+        assert!(
+            lut[15] > 150,
+            "gamma 要把中点抬到线性之上（>150），实际 {}",
+            lut[15]
+        );
+        // 单调不减（别把图拉出负片效果）
+        for i in 1..256 {
+            assert!(lut[i] >= lut[i - 1], "查找表必须单调不减：{i}");
+        }
+    }
+
+    #[test]
+    fn 自动提亮_纯色帧不能除零() {
+        // 一整帧同一个值（死黑）：hi 会等于 lo → 不能崩、不能出 NaN
+        let y = vec![16u8; 640];
+        let lut = auto_levels_lut(&y);
+        assert_eq!(lut.len(), 256);
+        assert_eq!(lut[16], 0, "该值以下全黑");
+        assert_eq!(lut[255], 255);
     }
 
     #[test]
@@ -2465,8 +2643,40 @@ mod tests {
         let y: Vec<u8> = vec![1, 2, 3, 4, 5, 6];
         let b = nv12_y_to_bmp(&y, 3, 2);
         assert_eq!(b.len(), 54 + 1024 + 4 * 2, "行要补齐到 4 的倍数");
-        // 补的那个字节是 0
-        assert_eq!(&b[54 + 1024..], &[4, 5, 6, 0, 1, 2, 3, 0]);
+        // ⚠️ 补齐的那个字节必须是 0（**不能是像素**）——
+        //    不然右边会多出一条假的竖线。每行第 4 个位置分别是第 3、第 7 个字节。
+        let px = &b[54 + 1024..];
+        assert_eq!(px[3], 0, "第一行尾部的补齐字节");
+        assert_eq!(px[7], 0, "第二行尾部的补齐字节");
+    }
+
+    #[test]
+    fn 图片要内联_所以得有_base64_编码器() {
+        // ⚠️ 这条是给"破图"那个坑立的碑：`<img src="/cam.bmp">` 是**子资源请求**，
+        //    浏览器不会把页面 URL 里的凭据转发给它 → 401 → 破图。
+        //    → 改成 data URI，就需要一个编码器（原来只有解码器）。
+        assert_eq!(b64_encode(b""), "");
+        assert_eq!(b64_encode(b"a"), "YQ==");
+        assert_eq!(b64_encode(b"ab"), "YWI=");
+        assert_eq!(b64_encode(b"abc"), "YWJj");
+        // ⭐ 往返一致：拿解码器验编码器（同一套字母表，最硬的验法）
+        for s in ["", "a", "ab", "abc", "k:pass", "user:password", "\u{4f60}\u{597d}"] {
+            assert_eq!(
+                b64_decode(&b64_encode(s.as_bytes())).unwrap(),
+                s.as_bytes().to_vec(),
+                "往返不一致：{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn 抽样缩图_尺寸和内容都对() {
+        // 4×4 的 Y 平面，每个像素值 = 行号
+        let y: Vec<u8> = (0..4).flat_map(|r| std::iter::repeat(r as u8).take(4)).collect();
+        let (out, w, h) = half_scale(&y, 4, 4);
+        assert_eq!((w, h), (2, 2));
+        // 隔点抽：取第 0、2 行 × 第 0、2 列 → 行号 0,0,2,2
+        assert_eq!(out, vec![0, 0, 2, 2]);
     }
 
     #[test]

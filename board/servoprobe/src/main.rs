@@ -261,9 +261,6 @@ struct BodyImu {
 }
 
 impl BodyImu {
-    fn gyro_magnitude(&self) -> f64 {
-        (self.gyro[0].powi(2) + self.gyro[1].powi(2) + self.gyro[2].powi(2)).sqrt()
-    }
     /// ⭐ **三个 half 全 0 = SFLP 还没写表** —— 这不是"姿态是原点"。
     ///    参考实现的注释说得很硬：这时候回落 identity，会让下游收到
     ///    「**明明姿势未知却报直立**」这种最坏的谎。所以这里**如实报"没有"**。
@@ -304,6 +301,116 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// `nudge`：**最小的"让它动一下"测试** —— 相对【当前位置】挪一点点，然后**自动关力矩**。
+///
+/// `servoprobe nudge <设备> <波特率> <ID> <偏移>`
+///
+/// ⚠️⚠️ **为什么必须是"相对当前位置"**（这是被一次事故逼出来的）：
+///   这台舵机的**目标位置寄存器现在是 0**（陈旧的）。如果我直接写一个绝对值，
+///   比如"目标 = 30"，它会以为要走到 30 —— 那是一次**跨越大半个行程**的狂奔，
+///   正好撞进上次把它憋住的那个方向。
+///   → 所以只允许写 **`当前位置 + 偏移`**，而且偏移封顶 ±200 计数（≈17.6°）。
+///
+/// ⚠️ 力矩**开完必关**（恢复成进来时的状态）：
+///   留着力矩开着 = 它一直使劲顶在那儿 = 就是上次发热的原因。
+///
+/// 它回答的问题：**电机和齿轮还活着吗？**
+///   · 位置跟着动了       → 电机/齿轮是好的（那卡住的就是外面的东西）
+///   · 一点没动 + 有负载  → 内部憋住了（或顶死了）
+fn do_nudge(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
+    let (id, delta) = match (
+        rest.get(2).and_then(|s| s.parse::<u8>().ok()),
+        rest.get(3).and_then(|s| s.parse::<i32>().ok()),
+    ) {
+        (Some(a), Some(b)) if b.abs() <= 200 && b != 0 => (a, b),
+        (Some(_), Some(b)) if b == 0 => {
+            eprintln!("偏移不能是 0 —— 那是「什么都不做」");
+            std::process::exit(2);
+        }
+        (Some(_), Some(b)) => {
+            eprintln!("⚠️ 偏移 {b} 太大（上限 ±200 计数 ≈ 17.6°）—— 这是**测试**，不是控制。");
+            std::process::exit(2);
+        }
+        _ => {
+            eprintln!("用法：servoprobe nudge <设备> <波特率> <ID> <偏移(±200 以内)>");
+            std::process::exit(2);
+        }
+    };
+
+    let read_pos = |f: &mut std::fs::File| -> Option<(u16, u8, u8, u16)> {
+        let (err, d) = transact(f, &read_packet(id, 0x38, 15), id, 2)?;
+        if err != 0 {
+            return None;
+        }
+        let fb = servo_feedback(&d)?;
+        Some((fb.pos, fb.volt, fb.temp, u16_le(&d[4..6]))) // 最后那个是"负载"（⚠️ 未核实）
+    };
+    // 力矩：addr 40，1 字节
+    let read_torque = |f: &mut std::fs::File| -> Option<u8> {
+        let (err, d) = transact(f, &read_packet(id, 40, 1), id, 2)?;
+        if err != 0 || d.is_empty() {
+            return None;
+        }
+        Some(d[0])
+    };
+
+    let before = match read_pos(f) {
+        Some(v) => v,
+        None => {
+            eprintln!("❌ 读不到 ID {id} 的位置 —— 先确认它在（servoprobe ping）");
+            std::process::exit(1);
+        }
+    };
+    let tq0 = read_torque(f).unwrap_or(255);
+    println!("① 现状： pos={} · {} °C · {:.1} V · 力矩={}", before.0, before.2, before.1 as f64 / 10.0, tq0);
+
+    let target = (before.0 as i32 + delta).clamp(0, 4095) as u16;
+    println!("② 开力矩（addr 40 = 1）");
+    let _ = transact(f, &write_packet(id, 40, 1), id, 2);
+    println!("③ 目标 = 当前位置 {delta:+} = {target}（写 addr 42）");
+    if transact(f, &write_packet(id, 42, target), id, 2).is_none() {
+        eprintln!("❌ 写目标失败 —— 保险起见把力矩关回去");
+        let _ = transact(f, &write_packet(id, 40, tq0 as u16), id, 2);
+        std::process::exit(1);
+    }
+
+    // ④ 采样 ~1.2 秒（**不长时间堵转**：这是上次发热的教训）
+    let mut peak_load = 0u16;
+    let mut last = before;
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if let Some(v) = read_pos(f) {
+            peak_load = peak_load.max(v.3);
+            last = v;
+        }
+    }
+
+    // ⑤ 力矩关回去（**恢复成进来时的状态**）—— 不让它一直顶在那儿
+    println!("④ 关力矩（写回 addr 40 = {tq0}）");
+    let _ = transact(f, &write_packet(id, 40, tq0 as u16), id, 2);
+    let after = read_pos(f).unwrap_or(last);
+
+    let moved = after.0 as i32 - before.0 as i32;
+    println!(
+        "⑤ 结果： pos {} → {}  （实际动了 {moved:+}，目标是 {delta:+}）· 峰值负载 {peak_load} · 温度 {} → {} °C",
+        before.0, after.0, before.2, after.2
+    );
+    println!();
+    if (moved as i32 - delta).abs() <= 2 {
+        println!("  ✅ **电机和齿轮是好的** —— 它照指令走完了。");
+        println!("     → 那之前「转不动」就是【外面】的东西卡着（连杆/关节），不是舵机本身。");
+    } else if moved != 0 {
+        println!("  ⚠️ **动了一部分**（{moved:+} / {delta:+}）—— 中途被什么东西挡住了。");
+        println!("     → 大概率是【外部】的机械限位，但也可能是齿轮在打滑。");
+    } else if peak_load > 0 {
+        println!("  ❌ **一点没动，而且有负载** —— 它在使劲但顶住了。");
+        println!("     → 内憋住（齿轮/轴承）或者外面顶死，两者都可能。用手拆开连杆再单独试。");
+    } else {
+        println!("  ❌ **一点没动，负载也是 0** —— 更像是【没在驱动】。");
+        println!("     → 要么 addr 40 不是力矩开关（我们那张表错了），要么电机没通上电。");
+    }
 }
 
 /// `scan`：把总线上的设备**逐个读一遍**，一台一行（给 `busd` 用）。
@@ -357,7 +464,7 @@ fn do_scan(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
 ///
 /// ⭐ 为什么是"打一行"而不是"常驻"：协议和换算留在**这一个**工具里（能离线测），
 ///    守护进程那边只是个循环 —— 形状和 `audiod.sh` 一样。
-fn do_imu(f: &mut std::fs::File, dev: &str, baud: &str, rest: &[String]) {
+fn do_imu(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
     let id: u8 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
     let ts = now_ms();
     let pkt = read_packet(id, 0x38, 12);
@@ -414,7 +521,7 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" | "imu" | "scan" => (sub, &args[2..]),
+        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -451,6 +558,7 @@ fn main() {
         "dump" => do_dump(&mut f, &dev, &baud, rest),
         "imu" => do_imu(&mut f, &dev, &baud, rest),
         "scan" => do_scan(&mut f, &dev, &baud, rest),
+        "nudge" => do_nudge(&mut f, &dev, &baud, rest),
         _ => do_ping(&mut f, &dev, &baud, rest),
     }
 }
@@ -984,7 +1092,7 @@ mod tests {
         assert!((one - 3.0543e-4).abs() < 1e-8, "实际 {one}");
         // 实测静止读数 -28 → 约 -0.5 °/s 量级（不是几百度）
         let imu = BodyImu { gyro: [-28.0 * GYRO_RAD_PER_LSB, 0.0, 0.0], quat_xyz: [0.0; 3] };
-        let dps = imu.gyro_magnitude() * 180.0 / std::f64::consts::PI;
+        let dps = imu.gyro[0].abs() * 180.0 / std::f64::consts::PI;
         assert!(dps < 1.0, "静止读数应该远小于 1 °/s，实际 {dps}");
     }
 

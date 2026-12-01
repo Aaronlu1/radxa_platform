@@ -61,14 +61,14 @@ MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
 #   bmi088_accel_i2c     BMI088 加速度计 —— ⚠️ 主线内核 v6.1 连 I2C 版都没有，
 #                        是从 v6.12 回移编出来的，见 board/bmi088/build.sh
 
-# 要装的服务（都会被 enable）。
-# ⭐ 这六个正好是"**每个设备一个持有者**"那张清单：
-#     codec(mixer) / ToF(tofd) / 声卡(audiod) / 串口总线(busd) / 摄像头(camd)
-#     —— 加上只读文件的 webd。
-# ⚠️ 2026-12-01 之前这里只有前四个：【busd / camd 是后来加的，一开始漏了】。
-#    后果是"烧一张新卡 → IMU/舵机/摄像头那三块面板全空"，而老卡上看不出来
-#    （手动装过就一直在）。**漏固化属于"只有换卡才会暴露"的那类错**，特别难发现。
-SERVICES="aic3104-mixer tofd audiod webd busd camd"
+# ⭐ 要装的服务**不写在这里** —— 从 board/machine.conf 读（那是"这台机器有什么"的唯一说法）。
+# ⚠️ 以前这里手写一份、下面装脚本一份、case 里再一份：**同一件事写三遍**，
+#    而 2026-12-01 的教训正是"漏了一处 → 烧出来的卡少两个服务，老卡上看不出来"。
+MACHINE="$ROOT/board/machine.conf"
+[ -f "$MACHINE" ] || { echo "❌ 缺 $MACHINE" >&2; exit 2; }
+# machine.conf 的每行：服务名|unit|脚本(源:目标,逗号分隔)|用户:组|说明
+machine_lines() { grep -vE '^\s*(#|$)' "$MACHINE"; }
+SERVICES="$(machine_lines | cut -d'|' -f1 | tr '\n' ' ')"
 
 [ -f "$BASE" ] || { echo "❌ 缺基镜像：$BASE" >&2; exit 2; }
 [ -d "$PREBUILT" ] || { echo "❌ 缺 $PREBUILT" >&2; exit 2; }
@@ -187,27 +187,37 @@ for b in servoprobe vl53l5cx-demo webd; do
     printf '    %-26s → /usr/local/bin/\n' "$b"
 done
 [ -f "$PREBUILT/tofd" ] && { install -m 755 "$PREBUILT/tofd" "$MNT/usr/local/sbin/tofd"; echo "    tofd                       → /usr/local/sbin/"; }
-install -m 755 "$ROOT/board/audio/aic3104-mixer.sh" "$MNT/usr/local/sbin/aic3104-mixer.sh"
-install -m 755 "$ROOT/board/audio/audiod.sh"        "$MNT/usr/local/bin/audiod.sh"
-install -m 755 "$ROOT/board/busd/busd.sh"           "$MNT/usr/local/bin/busd.sh"
-install -m 755 "$ROOT/board/camd/camd.sh"           "$MNT/usr/local/bin/camd.sh"
-echo "    aic3104-mixer.sh / audiod.sh / busd.sh / camd.sh（脚本）"
+# ⭐ 各模块的脚本也从 machine.conf 读（"源:目标"对，逗号分隔）
+machine_lines | while IFS='|' read -r _svc _unit scripts _ug _note; do
+    [ -z "$scripts" ] && continue
+    echo "$scripts" | tr ',' '\n' | while IFS=: read -r src dst; do
+        [ -n "$src" ] || continue
+        [ -f "$ROOT/$src" ] || { echo "❌ machine.conf 指的脚本不存在：$src" >&2; exit 1; }
+        install -D -m 755 "$ROOT/$src" "$MNT$dst"
+        printf '    %-34s → %s\n' "$src" "$dst"
+    done
+done
 # ⚠️ busd 靠 servoprobe 读总线 —— 上面那个循环已经装了它。
 #    **两个都要在**：少了 servoprobe，busd 会 active 但什么都不出来
 #    （脚本里那句 `"$SP" imu …` 失败 → 只写一次 error 就保留旧值）。
 
 step "8/10  装 systemd 服务并 enable"
 install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
-for s in $SERVICES; do
-    case "$s" in
-        aic3104-mixer) src="$ROOT/board/audio/aic3104-mixer.service" ;;
-        audiod)        src="$ROOT/board/audio/audiod.service" ;;
-        tofd)          src="$ROOT/board/tof/tofd.service" ;;
-        busd)          src="$ROOT/board/busd/busd.service" ;;
-        camd)          src="$ROOT/board/camd/camd.service" ;;
-        webd)          src="$ROOT/board/webd/webd.service" ;;
-    esac
-    [ -f "$src" ] || { echo "❌ 找不到 $s 的 unit" >&2; exit 1; }
+# ⭐ unit 的路径也来自 machine.conf —— **不再有一个需要手工同步的 case 表**
+#    （那个表曾经把 webd 指到一个不存在的路径，靠一句兜底活着）
+machine_lines | while IFS='|' read -r s unit _scripts ug _note; do
+    src="$ROOT/$unit"
+    [ -f "$src" ] || { echo "❌ machine.conf 里 $s 的 unit 不存在：$unit" >&2; exit 1; }
+    # ⚠️ 顺带核一条**很容易对不上、又很难倒查**的：unit 里的 User=/Group=
+    #    必须和 machine.conf 那一列一致（对不上的症状是"服务起不来"）
+    if [ "$ug" != "-" ]; then
+        u="${ug%%:*}"; g="${ug##*:}"
+        grep -q "^User=$u$" "$src" || { echo "❌ $s：unit 里没有 User=$u（machine.conf 说应该是它）" >&2; exit 1; }
+        grep -q "^Group=$g$" "$src" || { echo "❌ $s：unit 里没有 Group=$g" >&2; exit 1; }
+        # 再核 sysusers.d 里声明了这个人（三处对不上，服务就是起不来）
+        grep -q "^u $u " "$ROOT/board/sysusers.d/70-board.conf" || {
+            echo "❌ $s：sysusers.d/70-board.conf 里没声明用户 $u" >&2; exit 1; }
+    fi
     install -m 644 "$src" "$MNT/etc/systemd/system/$s.service"
     # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）
     ln -sf "/etc/systemd/system/$s.service" \

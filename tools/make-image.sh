@@ -51,7 +51,12 @@ echo "版本：$VER · commit $COMMIT$( [ "$DIRTY" = yes ] && echo '（脏）')"
 
 BASE="$ROOT/cache/Armbian_26.8.1_Radxa-zero3_trixie_vendor_6.1.115_minimal.img"
 # ⭐ 版本写进**文件名**：两个 .img 摆在一起时，不用挂载就能分辨谁是谁
-OUT="$ROOT/cache/radxa-zero3w-provisioned-${VER}-${COMMIT}$( [ "$DIRTY" = yes ] && echo '-dirty').img"
+# ⚠️⚠️ **别写成 `OUT="…$( [ … ] && echo x )"`** —— `set -e` 下那个 `[ ]` 为假时
+#    返回 1，而【赋值语句的退出码就是它的】→ **整个脚本静默中止**。
+#    🧪 踩过：脏的那次跑通了，干净的那次跑到这儿就没了（还只报一句 Error 1）。
+DIRTY_SUFFIX=""
+[ "$DIRTY" = yes ] && DIRTY_SUFFIX="-dirty"
+OUT="$ROOT/cache/radxa-zero3w-provisioned-${VER}-${COMMIT}${DIRTY_SUFFIX}.img"
 OVL_SRC="$ROOT/board/overlays"
 PREBUILT="$ROOT/cache/prebuilt"
 MNT=""

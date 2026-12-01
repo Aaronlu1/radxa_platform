@@ -222,6 +222,21 @@ mod tests {
     }
 
     #[test]
+    fn 同步读的两种长度约定() {
+        let ids = [10u8, 11, 12];
+        let a = sync_read_packet(0x38, 15, &ids, false);
+        assert_eq!(&a[..3], &[0xFF, 0xFF, 0xFE], "广播 ID 是 0xFE");
+        assert_eq!(a[4], 0x82, "同步读的指令码");
+        assert_eq!((a[5], a[6]), (0x38, 15), "地址 + 每台读几字节");
+        assert_eq!(&a[7..10], &[10, 11, 12], "后面跟 ID 表");
+        assert_eq!(checksum(&a[2..a.len() - 1]), a[a.len() - 1], "校验要自洽");
+        assert_eq!(a[3], 7, "A 约定：台数 + 4");
+        let b = sync_read_packet(0x38, 15, &ids, true);
+        assert_eq!(b[3] as usize, (15 + 1) * 3 + 4, "B 约定（官方 SDK）");
+        assert_eq!(checksum(&b[2..b.len() - 1]), b[b.len() - 1]);
+    }
+
+    #[test]
     fn 半精度解码_边界值() {
         assert_eq!(half_to_f32(0x0000), 0.0);
         assert_eq!(half_to_f32(0x3C00), 1.0);
@@ -238,4 +253,61 @@ mod tests {
         assert_eq!(i16_le(&[0x0F, 0x00]), 15);
         assert_eq!(i16_le(&[0xFC, 0xFF]), -4);
     }
+}
+
+/// **同步读**（`0x82`）：**一条请求读多台** —— 这才是控制循环能省时间的地方。
+///
+/// ```text
+/// 主机发：FF FF FE <LEN> 82 <地址> <每台读几字节> <ID1> <ID2> … <校验>
+///         ⚠️ ID 位是 **0xFE（广播）**，不是某一台
+/// 设备回：**依次**各回一帧：FF FF <ID> <LEN> <错误码> <数据…> <校验>
+/// ```
+///
+/// ⚠️ **它是"全有或全无"的**（参考实现量过）：**只要有一台没应答，整条事务就算失败** ——
+///    它不会给"短答复"。所以调用方**必须能容忍失败**（拿上一拍的值），
+///    而且**ID 表里只能放真的装着的那些**（少一台就整拍读不到）。
+pub fn sync_read_packet(addr: u8, len: u8, ids: &[u8], sdk_len: bool) -> Vec<u8> {
+    let mut body = vec![0xFE, 0, 0x82, addr, len];
+    body.extend_from_slice(ids);
+    // ⚠️ LEN 有两种算法，**飞特官方 SDK 用的是后者**（把"预期应答长度"也算进去）：
+    //    A) 按帧本身的约定：ID(1)+指令(1)+地址(1)+长度(1)+台数 + 校验(1) = 台数 + 4
+    //    B) 官方 SDK：`(每台读几字节 + 1) × 台数 + 4`
+    //    🧪 两种都实现，**上板试哪个有用** —— 猜不如量。
+    body[1] = if sdk_len {
+        ((len as usize + 1) * ids.len() + 4) as u8
+    } else {
+        (ids.len() + 4) as u8
+    };
+    let chk = checksum(&body);
+    let mut p = vec![0xFF, 0xFF];
+    p.extend_from_slice(&body);
+    p.push(chk);
+    p
+}
+
+/// 在字节流里找**所有**合法帧（同步读的应答是**连着来**的一串）。
+/// 返回 `(ID, 错误码, 数据)` 的列表 —— 顺序就是设备应答的顺序。
+pub fn find_all_frames(buf: &[u8], sent: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 4 < buf.len() {
+        if buf[i] == 0xFF && buf[i + 1] == 0xFF && buf[i + 2] != 0xFF {
+            let id = buf[i + 2];
+            let len = buf[i + 3] as usize;
+            if len >= 2 {
+                let end = i + 4 + len;
+                if end <= buf.len() && checksum(&buf[i + 2..end - 1]) == buf[end - 1] {
+                    if &buf[i..end] == sent {
+                        i += 1;
+                        continue; // 自己的回声
+                    }
+                    out.push((id, buf[i + 4], buf[i + 5..end - 1].to_vec()));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }

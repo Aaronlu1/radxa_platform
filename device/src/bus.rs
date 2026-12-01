@@ -25,18 +25,28 @@ pub const GOAL_POSITION: u8 = 42;
 
 pub struct Bus {
     f: std::fs::File,
-    /// 读超时（毫秒）。
-    /// ⚠️⚠️ **控制循环最重要的一个参数**：`stty` 默认给的是 300 ms，
-    ///    于是**一次没应答就白等 300 ms** —— 🧪 实测过：10 台一拍的中位是 4.8 ms，
-    ///    而 P99 是 **322 ms**，那个尾巴**全是我们自己的超时**，不是总线慢。
-    ///    控制循环里要把它降到几毫秒（读不到就用上一拍的值，**不能停下来等**）。
-    pub timeout_ds: u8,
+    /// 一次事务的**等待预算**（微秒）。
+    ///
+    /// ⚠️⚠️ **这个数是控制循环的分水岭**，而且**不能交给 `stty`**：
+    ///    `stty` 的 `time N` 单位是 **0.1 秒** —— 最小非零值就是 **100 ms**，
+    ///    控制循环要的"几毫秒"它给不了。而且它等不到**一整串**应答
+    ///    （同步读的应答是分段来的，每台之间隔着它的返回延时）。
+    ///    🧪 实测证据：一次同步读只收到 26 字节（第一帧还缺了 `FF FF` 头、第二帧只到一半）。
+    ///    → 所以串口设成 **`min 0 time 0`（立刻返回）**，**等待由这里在用户态做**。
+    pub deadline_us: u64,
+}
+
+impl Bus {
+    /// 改一次事务的等待预算（控制循环用得上）
+    pub fn set_deadline_us(&mut self, us: u64) {
+        self.deadline_us = us;
+    }
 }
 
 impl Bus {
     /// 打开总线。⚠️ 波特率用 `stty` 设（std 里没有 termios）——
     ///    这是"配设备"，所以这一步要能打开设备（进对组）。
-    pub fn open(dev: &str, baud: u32, timeout_ds: u8) -> std::io::Result<Bus> {
+    pub fn open(dev: &str, baud: u32, deadline_us: u64) -> std::io::Result<Bus> {
         let st = Command::new("stty")
             .args([
                 "-F",
@@ -46,8 +56,11 @@ impl Bus {
                 "-echo",
                 "min",
                 "0",
+                // ⚠️ `time 0` = **立刻返回**（有多少读多少）—— 等待由 `expect()` 在用户态做。
+                //    为什么不用 `time 3`：它的单位是 **0.1 秒**（最小非零值 100 ms），
+                //    控制循环要的"几毫秒"它给不了；而且它**等不到一整串**同步读应答。
                 "time",
-                &timeout_ds.to_string(),
+                "0",
             ])
             .status();
         match st {
@@ -60,7 +73,7 @@ impl Bus {
             }
         }
         let f = OpenOptions::new().read(true).write(true).open(dev)?;
-        Ok(Bus { f, timeout_ds })
+        Ok(Bus { f, deadline_us })
     }
 
     /// 发一个包，把**收到的全部字节**原样返回（不解析）。
@@ -70,27 +83,60 @@ impl Bus {
     ///    是设备的真实应答，还是我们自己回声的残渣。
     ///    **"看不懂结果"的时候，退回到原始字节。**
     pub fn raw_exchange(&mut self, pkt: &[u8]) -> Vec<u8> {
+        self.expect(pkt, 0)
+    }
+
+    /// 发一包，然后**读到"够了"或者超预算**。
+    ///
+    /// **为什么要自己等**：同步读的应答是**分段**来的（每台之间隔着它的返回延时），
+    /// 一次 `read()` 只拿到第一段 —— 🧪 实测就是这样（26 字节，第一帧还缺了头）。
+    /// ⚠️ 而 `stty` 的等待粒度是 0.1 s，太粗 —— 所以串口设成立刻返回，等待在这里做。
+    ///
+    /// `want`：期望的字节数（0 = 不设目标，等一小会儿看有什么）。
+    pub fn expect(&mut self, pkt: &[u8], want: usize) -> Vec<u8> {
         if self.f.write_all(pkt).is_err() || self.f.flush().is_err() {
             return Vec::new();
         }
-        let mut buf = [0u8; 256];
-        let n = self.f.read(&mut buf).unwrap_or(0);
-        buf[..n].to_vec()
+        let mut out = Vec::new();
+        let t0 = std::time::Instant::now();
+        loop {
+            let mut buf = [0u8; 1024];
+            match self.f.read(&mut buf) {
+                Ok(0) => {}   // `time 0`：没数据就立刻回来 → 我们小睡一下再问
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+            if want > 0 && out.len() >= want {
+                break;
+            }
+            if t0.elapsed().as_micros() as u64 >= self.deadline_us {
+                break;
+            }
+            // ⚠️ 小睡而不是死转：1 Mbps 下一个字节 ~8 µs，50 µs 的粒度足够，
+            //    又不至于把 CPU 烧掉（这条总线是电池供电的）
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        out
     }
 
     /// 重试若干次，返回 `(解析结果, 最后一次的原始字节)`。
     ///
     /// ⚠️ **重试是必要的**：这条总线上还挂着十几台别的设备，
     ///    别的东西说话时我们可能收到半截帧。**一次读不到不代表设备不在。**
+    ///
+    /// `want`：**这一条命令该收多少字节**（应答帧 = 头2 + ID1 + LEN1 + 错误码1 + 数据n + 校验1 = n+6）。
+    /// ⚠️ 不传的话就得**一直等到预算用完** —— 🧪 实测过：10 台逐个读因此从 4.4 ms 变成 61 ms。
+    ///    **知道该收多少，就要收够就返回。**
     pub fn exchange(
         &mut self,
         pkt: &[u8],
         id: u8,
         tries: usize,
+        want: usize,
     ) -> (Option<(u8, Vec<u8>)>, Vec<u8>) {
         let mut last = Vec::new();
         for _ in 0..tries {
-            last = self.raw_exchange(pkt);
+            last = self.expect(pkt, want);
             if let Some(frame) = find_frame(&last, id, pkt) {
                 return (Some(frame), last);
             }
@@ -103,17 +149,48 @@ impl Bus {
     ///    "没读到"和"不存在"是两件事，上层要能分开处理。
     pub fn read_joint(&mut self, id: u8, tries: usize) -> JointState {
         let pkt = frame::read_packet(id, FEEDBACK_ADDR, FEEDBACK_LEN);
-        match self.exchange(&pkt, id, tries).0 {
+        match self.exchange(&pkt, id, tries, FEEDBACK_LEN as usize + 6).0 {
             Some((err, data)) => servo::servo_feedback(id, &data, err)
                 .unwrap_or(JointState { id, present: false, ..Default::default() }),
             None => JointState { id, present: false, ..Default::default() },
         }
     }
 
+    /// ⭐⭐ **同步读**：**一条请求读多台** —— 控制循环能省时间就靠它。
+    ///
+    /// ⚠️⚠️ **全有或全无**（参考实现量过）：只要**有一台没应答**，
+    ///    这条事务就整拍失败 —— 它**不会**给"短答复"。
+    ///    所以返回 `None` 的意思是"这一拍没读到"，而**不是**"这些设备不存在"。
+    ///    调用方**要保留上一拍的值**，别把一次没读到当成新闻。
+    ///
+    /// ⚠️ 另一条直接后果：**ID 表里只能放真的装着的那些** ——
+    ///    少一台就整拍读不到（这正是 `machine.conf` 里那张表要准的原因）。
+    ///
+    /// `sdk_len`：LEN 字段的两种算法（见 `frame::sync_read_packet`）。
+    pub fn read_joints_sync(&mut self, ids: &[u8], sdk_len: bool) -> (Option<Vec<JointState>>, Vec<u8>) {
+        let pkt = frame::sync_read_packet(FEEDBACK_ADDR, FEEDBACK_LEN, ids, sdk_len);
+        // ⚠️ 期望长度 = 每台一帧：头(FF FF) + ID + LEN + 错误码 + 15 字节 + 校验 = 21
+        let raw = self.expect(&pkt, ids.len() * 21);
+        let frames = frame::find_all_frames(&raw, &pkt);
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            // ⚠️ 少一台就整个 None —— 见上面那条
+            let f = match frames.iter().find(|(fid, _, _)| *fid == id) {
+                Some(f) => f,
+                None => return (None, raw),
+            };
+            match servo::servo_feedback(id, &f.2, f.1) {
+                Some(js) => out.push(js),
+                None => return (None, raw),
+            }
+        }
+        (Some(out), raw)
+    }
+
     /// 读总线上的 IMU（ID 200）。
     pub fn read_bus_imu(&mut self, tries: usize) -> Option<ImuReading> {
         let pkt = frame::read_packet(BUS_IMU_ID, FEEDBACK_ADDR, 12);
-        let (got, _) = self.exchange(&pkt, BUS_IMU_ID, tries);
+        let (got, _) = self.exchange(&pkt, BUS_IMU_ID, tries, 12 + 6);
         match got {
             Some((0, data)) => imu::parse_imu(&data),
             _ => None,
@@ -123,7 +200,7 @@ impl Bus {
     /// 读力矩使能（⚠️ 写任何东西之前都该先看它 —— 那是会真的让舵机动的开关）
     pub fn torque(&mut self, id: u8) -> Option<u8> {
         let pkt = frame::read_packet(id, TORQUE_ENABLE, 1);
-        match self.exchange(&pkt, id, 2).0 {
+        match self.exchange(&pkt, id, 2, 1 + 6).0 {
             Some((0, d)) if !d.is_empty() => Some(d[0]),
             _ => None,
         }
@@ -132,19 +209,19 @@ impl Bus {
     /// 读一个任意寄存器（给工具用）
     pub fn read_reg(&mut self, id: u8, addr: u8, len: u8, tries: usize) -> Option<(u8, Vec<u8>)> {
         let pkt = frame::read_packet(id, addr, len);
-        self.exchange(&pkt, id, tries).0
+        self.exchange(&pkt, id, tries, len as usize + 6).0
     }
 
     /// 写一个任意寄存器（⚠️ 调用方要先过 `servo::poke_guard`）
     pub fn write_reg(&mut self, id: u8, addr: u8, val: u16, tries: usize) -> Option<u8> {
         let pkt = frame::write_packet(id, addr, val);
-        self.exchange(&pkt, id, tries).0.map(|(e, _)| e)
+        self.exchange(&pkt, id, tries, 6).0.map(|(e, _)| e)
     }
 
     /// 探活（PING）
     pub fn ping(&mut self, id: u8, tries: usize) -> Option<u8> {
         let pkt = frame::ping_packet(id);
-        self.exchange(&pkt, id, tries).0.map(|(e, _)| e)
+        self.exchange(&pkt, id, tries, 6).0.map(|(e, _)| e)
     }
 }
 

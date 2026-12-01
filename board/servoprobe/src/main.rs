@@ -50,9 +50,8 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" => {
-            (sub, &args[2..])
-        }
+        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" | "sync"
+        | "bench-sync" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -64,12 +63,18 @@ fn main() {
 
     // ⭐ 读超时：默认 3（= 0.3 s）。
     //    ⚠️ 控制循环里要把它降到 ~0.2（= 2 ms）—— 见 bus.rs 里 `timeout_ds` 的注释。
-    let timeout_ds: u8 = std::env::var("SERVOPROBE_TIMEOUT_DS")
+    let deadline_us: u64 = std::env::var("SERVOPROBE_DEADLINE_US")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6000)   // 默认 6 ms：够一次单台事务（中位 0.44 ms），又不给 300 ms 那种尾巴
+        ;
+    #[allow(unused)]
+    let _old_timeout_ds: u8 = std::env::var("SERVOPROBE_TIMEOUT_DS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3);
 
-    let mut bus = match Bus::open(&dev, baud, timeout_ds) {
+    let mut bus = match Bus::open(&dev, baud, deadline_us) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("打不开 {dev}：{e}");
@@ -86,6 +91,8 @@ fn main() {
         "scan" => do_scan(&mut bus, &dev, baud, rest),
         "panel" => do_panel(&mut bus, &dev, baud, rest),
         "bench" => do_bench(&mut bus, &dev, baud, rest),
+        "sync" => do_sync(&mut bus, &dev, baud, rest),
+        "bench-sync" => do_bench_sync(&mut bus, &dev, baud, rest),
         _ => do_ping(&mut bus, &dev, baud, rest),
     }
 }
@@ -151,7 +158,7 @@ fn do_read(bus: &mut Bus, dev: &str, baud: u32, rest: &[String]) {
     println!("读 ID {id} 地址 {addr}（0x{addr:02X}）{len} 字节 @ {dev} {baud}");
     println!("  发： {}", hex(&pkt));
 
-    let (got, raw) = bus.exchange(&pkt, id, 3);
+    let (got, raw) = bus.exchange(&pkt, id, 3, len as usize + 6);
     println!("  线上原始： {} 字节  {}", raw.len(), hex(&raw));
     println!("    （⭐ 前面那一截通常是我们自己的回声 —— 半双工，发什么都自己听得到）");
 
@@ -185,7 +192,7 @@ fn do_dump(bus: &mut Bus, dev: &str, baud: u32, rest: &[String]) {
     let pkt = frame::ping_packet(id);
     println!("PING ID {id} @ {dev} {baud}");
     println!("  发：     {}", hex(&pkt));
-    let (got, raw) = bus.exchange(&pkt, id, 1);
+    let (got, raw) = bus.exchange(&pkt, id, 1, 6);
     println!("  线上原始： {}", hex(&raw));
     println!("    ⭐ 前 {} 字节应当是我们的回声", pkt.len());
     match got {
@@ -249,6 +256,81 @@ fn do_scan(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     for l in lines {
         println!("{l}");
     }
+}
+
+/// LEN 字段用哪种算法：默认 **B（飞特官方 SDK 那种）**，
+/// 设 `SERVOPROBE_SYNC_A=1` 换成 A 试。（🧪 猜不如量 —— 哪种有用是试出来的。）
+fn sync_len_mode() -> bool {
+    std::env::var("SERVOPROBE_SYNC_A").is_err()
+}
+
+/// `sync`：**一条请求读多台**，把结果打出来。
+///
+/// ⚠️ **全有或全无** —— 少一台就什么都读不到（见 `Bus::read_joints_sync`）。
+fn do_sync(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
+    let ids = ids_from(rest, 2);
+    let sdk = sync_len_mode();
+    let pkt = frame::sync_read_packet(0x38, 15, &ids, sdk);
+    println!(
+        "同步读 {} 台（LEN 约定 {}）—— 一条请求，设备依次应答",
+        ids.len(),
+        if sdk { "B：官方 SDK" } else { "A：帧自身" }
+    );
+    println!("  发： {}", hex(&pkt));
+    let t0 = std::time::Instant::now();
+    let (got, raw) = bus.read_joints_sync(&ids, sdk);
+    let us = t0.elapsed().as_micros();
+    // ⭐ 结果反常时**先看线上有什么** —— 是设备没答，还是我们解析错了
+    println!("  线上原始： {} 字节  {}", raw.len(), hex(&raw));
+    match got {
+        Some(states) => {
+            println!("  ⏱  {} µs（{:.2} ms）", us, us as f64 / 1000.0);
+            for js in states {
+                println!(
+                    "  d={} pos={} volt={} temp={} status=0x{:02X}",
+                    js.id, js.pos, js.volt, js.temp, js.status
+                );
+            }
+        }
+        None => {
+            println!("  ❌ 整条事务失败（⚠️ **全有或全无**：只要有一台没应答就什么都没有）");
+            println!("     排查：① 是不是有 ID 真的不在总线上（ID 表要只放装着的）");
+            println!("           ② 换个 LEN 约定再试：SERVOPROBE_SYNC_A=1 servoprobe sync …");
+        }
+    }
+}
+
+/// `bench-sync`：和 `bench` 一样量时序，但用**同步读** ——
+/// 这两条数放在一起才说明问题（⭐ 控制循环的预算就是它们决定的）。
+fn do_bench_sync(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
+    let n: usize = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let ids = ids_from(rest, 3);
+    let sdk = sync_len_mode();
+
+    println!("跑 {n} 拍，每拍**同步读** {} 台（LEN 约定 {}）", ids.len(), if sdk { "B" } else { "A" });
+    println!("  （等待预算 {} µs）", bus.deadline_us);
+    let mut durs: Vec<u128> = Vec::with_capacity(n);
+    let mut fails = 0usize;
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        let (got, _) = bus.read_joints_sync(&ids, sdk);
+        durs.push(t0.elapsed().as_micros());
+        if got.is_none() {
+            fails += 1;
+        }
+    }
+    let mut sorted = durs.clone();
+    sorted.sort_unstable();
+    let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize];
+    println!();
+    println!("  一拍(min)   {:>7} µs", sorted[0]);
+    println!("  一拍(中位)  {:>7} µs", pct(0.50));
+    println!("  一拍(P99)   {:>7} µs", pct(0.99));
+    println!("  一拍(max)   {:>7} µs   ← ⚠️ 最坏那一拍才是判据", sorted[sorted.len() - 1]);
+    println!("  整拍失败    {fails} / {n} 次   ← ⚠️ 同步读是**全有或全无**");
+    println!();
+    let worst_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
+    println!("  → 按最坏那一拍算：{} Hz（{:0.2} ms）", (1000.0 / worst_ms) as u64, worst_ms);
 }
 
 /// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。
@@ -318,7 +400,7 @@ fn do_bench(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     let ids = ids_from(rest, 3);
 
     println!("跑 {n} 拍，每拍读 {} 台（各 15 字节反馈）", ids.len());
-    println!("  （读超时 {} ms —— ⚠️ 这个数一变，「最坏那一拍」就跟着变）", bus.timeout_ds as u32 * 100);
+    println!("  （等待预算 {} µs —— ⚠️ 这个数一变，「最坏那一拍」就跟着变）", bus.deadline_us);
     let mut durs: Vec<u128> = Vec::with_capacity(n);
     let mut missed_total = 0usize;
     for _ in 0..n {

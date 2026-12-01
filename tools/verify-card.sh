@@ -1,0 +1,93 @@
+#!/bin/bash
+# 这张卡**开机后是不是都对** —— 判据清单
+#
+# 用法（在宿主机上跑，脚本走 stdin 送到板上，**避免引号打架**）：
+#     ssh k@<板子IP> 'bash -s' < tools/verify-card.sh
+#
+# ⚠️ 它和 `verify-board.sh` 的分工（**别混**）：
+#    · `verify-board.sh`  验【硬件事实】：CPU / I2C / 设备节点 / 加速器（附录 B.2 那八项）
+#    · 本脚本            验【这张卡】：**版本戳 · 服务 · 设备所有权 · 数据在不在动**
+#
+# ⭐ 为什么必须有它：**"服务 enabled"不等于"东西在工作"**。
+#    🧪 两次都是这么骗过去的：
+#      · `audiod` enabled + 脚本没问题，却被 systemd 从**开机事务**里删掉了（ordering cycle）
+#      · 烧出来的卡**少一个二进制**，服务起来就退，而构建期一声不吭
+#    → 所以这里每条都问"**东西真的在动吗**"，不问"配置对不对"。
+
+export PATH=/usr/sbin:/sbin:$PATH      # ⚠️ 非交互 SSH 的 PATH 里没有 /usr/sbin
+bad=0
+hdr() { printf '\n\033[1m=== %s\033[0m\n' "$*"; }
+ok()  { printf '  ✅ %s\n' "$*"; }
+no()  { printf '  ❌ %s\n' "$*"; bad=1; }
+kv()  { printf '  %-22s %s\n' "$1" "$2"; }
+
+hdr "0. ⭐ 这是哪张卡（版本戳）"
+# ⭐ 先看版本再验别的：不然"验过了"到底是验的哪张卡，说不清。
+if [ -f /etc/radxa-platform-release ]; then
+    . /etc/radxa-platform-release
+    kv "版本"   "${VERSION:-?}"
+    kv "commit" "${BUILD_ID:-?}$( [ "${BUILD_DIRTY:-}" = yes ] && echo ' ⚠️ 脏 —— 这张卡不可复现')"
+    kv "构建于" "${BUILD_DATE:-?}"
+    kv "基镜像" "${BASE_IMAGE:-?}"
+    for b in robotd servoprobe webd; do
+        var="BIN_$b"; v="${!var}"
+        [ -n "$v" ] && kv "$b" "$v"
+    done
+    [ "${BUILD_DIRTY:-}" = yes ] && no "这张卡是【脏工作区】编出来的 —— 同一个 commit 编不出它"
+else
+    no "没有 /etc/radxa-platform-release —— 这张卡**不是**我们组出来的（或是版本管控之前的老卡）"
+fi
+
+hdr "1. 六个服务（enabled 是"会拉起"，active 是"现在活着"）"
+for s in aic3104-mixer tofd audiod robotd camd webd; do
+    en=$(systemctl is-enabled "$s" 2>&1); ac=$(systemctl is-active "$s" 2>&1)
+    if [ "$en" = enabled ] && [ "$ac" = active ]; then ok "$s"
+    else no "$s  enabled=$en  active=$ac"; fi
+done
+
+hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
+users=$(fuser -v /dev/ttyS2 2>/dev/null | awk 'NR>1{print $1}' | sort -u | tr '\n' ' ')
+case "$users" in
+    "robotd ") ok "/dev/ttyS2 上只有 robotd 一个" ;;
+    "")        no "/dev/ttyS2 没人占 —— 总线守护没在跑？（页面会全空）" ;;
+    *)         no "/dev/ttyS2 上不止一个：$users（半双工线上会互相踩）" ;;
+esac
+
+hdr "3. ⭐ 数据在不在动（看 ts 走不走 —— 冻住和静止长得一模一样）"
+t1=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
+sleep 2
+t2=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
+if [ -n "$t1" ] && [ -n "$t2" ] && [ "$t2" -gt "$t1" ]; then
+    ok "机身 IMU 的 ts 在走（$t1 → $t2）"
+else
+    no "机身 IMU 的 ts 没动（$t1 → $t2）—— 守护写了文件但没在更新？"
+fi
+
+sum=$(sed -n 's/^summary=//p' /run/robotd/servo-panel 2>/dev/null | head -1)
+case "$sum" in
+    "")    no "舵机面板：/run/robotd/servo-panel 是空的" ;;
+    *缺*)  no "舵机面板：$sum" ;;
+    *)     ok "舵机面板：$sum" ;;
+esac
+
+lv=$(sed -n 's/.*dbfs=\([-0-9.]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+[ -n "$lv" ] && ok "麦克风电平：${lv} dBFS" || no "麦克风：/run/audiod/level.txt 没数据"
+
+[ -s /run/tofd/frame.txt ] && ok "ToF：有帧" || no "ToF：/run/tofd/frame.txt 没数据"
+
+cs=$(head -1 /run/camd/status.txt 2>/dev/null)
+case "$cs" in
+    *state=never*) ok "摄像头：还没抓过帧（页面上该是「未接入」—— **那是对的**）" ;;
+    *ok=1*)        ok "摄像头：抓过帧了（$(echo "$cs" | grep -o 'var=[0-9.]*')）" ;;
+    "")            no "摄像头：/run/camd/status.txt 不存在" ;;
+    *)             kv "摄像头" "$cs" ;;
+esac
+
+hdr "完"
+if [ "$bad" = 0 ]; then
+    printf '  \033[1m✅ 这张卡起来了，判据全过\033[0m\n'
+    echo "  ⚠️ 但——【重启后仍然成立】这条本脚本测不了，要真的重启一次（架构第五节判据 3）"
+else
+    printf '  \033[1m❌ 有没过的（上面标 ❌ 的）\033[0m\n'
+fi
+exit "$bad"

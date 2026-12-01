@@ -116,10 +116,23 @@ deploy-tof:  ## 部署 ToF 守护（⚠️ 二进制只能在板上编）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
 	 sh board/tof/deploy.sh $$IP
 
-verify:  ## 上板逐项核验（附录 B.2 那八项）
-	@IP="$(BOARD)"; if [ -z "$$IP" ] && [ -f $(ENVFILE) ]; then \
-	   IP=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $$STATIC_IP); fi; \
-	 sh tools/verify-board.sh $$IP
+verify:  ## 上板逐项核验：**这张卡**（版本/服务/所有权/数据在动）+ **硬件事实**（附录 B.2）
+	@IP="$(BOARD)"; U="k"; \
+	 if [ -f $(ENVFILE) ]; then \
+	   [ -n "$$IP" ] || IP=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $$STATIC_IP); \
+	   U=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $${USER_NAME:-k}); \
+	 fi; \
+	 [ -n "$$IP" ] || { echo "❌ 不知道板子地址：给 BOARD=<ip>，或写 $(ENVFILE)" >&2; exit 2; }; \
+	 echo "== ⭐ 送到【板上】跑（$$U@$$IP）—— 不是在这台机器上 =="; \
+	 ssh -o BatchMode=yes -o ConnectTimeout=6 $$U@$$IP 'bash -s' < tools/verify-card.sh; rc=$$?; \
+	 echo; \
+	 ssh -o BatchMode=yes -o ConnectTimeout=6 $$U@$$IP 'bash -s' < tools/verify-board.sh; \
+	 exit $$rc
+# ⚠️⚠️ **必须 `ssh … 'bash -s' <`** —— 这两个脚本是【在板上跑的】。
+#     🧪 这里原来写的是 `sh tools/verify-board.sh $$IP`（**本地跑**）——
+#        于是它验的是**宿主机（WSL）**：`sshd`、监听端口、`/etc/os-release` 全是宿主机的。
+#        ⚠️ 而它**看起来很像回事**（Linux 输出都差不多）→ 你会以为"板子都对"。
+#        这就是这一路反复撞的那种**假象**：**验的东西不对，比没验更糟。**
 
 sim:  ## 跑控制环仿真（倒立摆，见附录 C）
 	@cd sim && uv run python balance.py

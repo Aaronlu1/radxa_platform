@@ -5,10 +5,11 @@
 #    不抽成库，就只能复制粘贴，然后两份慢慢漂开。
 #
 # 分层（见 docs/软件分层-方案.md）：
-#    core/    ① 逻辑：**跨设备、跨平台都不变**（模型 · 判据 · 面板契约 · 接口定义）
-#    device/  ② 设备：协议 + 适配器（实现 core 的接口）
-#    services/（待建）应用：webd / robotd
-#    board/   ③ 平台特有：overlays · 内核模块 · machine.conf
+#    core/    ① 逻辑：**跨设备、跨平台都不变**（模型 · 判据 · 面板契约 · 接口定义 · 控制循环骨架）
+#    device/  ② 设备：协议 + 适配器（实现 core 的接口）· 假躯体
+#    services/ 应用：**把 core + device 组装成一个能跑的东西**
+#                 · robotd（守护）· webd（网页）· servoprobe（CLI 工具）
+#    board/   ③ 平台特有：overlays · 内核模块 · machine.conf · 各设备的胶水
 #
 # ⚠️ **依赖方向**：services → core ← device
 #    **接口住在 core**（高层定义它需要的），device 去实现它。反过来就白分层了。
@@ -19,11 +20,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "core",             # robot-core：纯逻辑 + 接口
-    "device",           # robot-device：设备协议 + 适配
-    "services/robotd",  # ⭐ 总线守护（唯一碰 /dev/ttyS2 的进程）
-    "board/servoprobe", # 板上工具（CLI）
-    "board/webd",       # 网页控制台
+    "core",                 # robot-core：纯逻辑 + 接口
+    "device",               # robot-device：设备协议 + 适配
+    "services/robotd",      # ⭐ 总线守护（唯一碰 /dev/ttyS2 的进程）
+    "services/servoprobe",  # 总线调试工具（CLI）
+    "services/webd",        # 网页控制台
 ]
 
 # ⚠️ 产物统一落在**根目录的 `target/`**（各成员不再有各自的 target/）——

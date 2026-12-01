@@ -4,7 +4,7 @@
 #     . cache/provision.env                       # 里面有明文凭据，gitignore 了
 #     scp -q target/aarch64-unknown-linux-gnu/release/webd k@$STATIC_IP:/tmp/webd
 #     scp -q webd.service                                 k@$STATIC_IP:/tmp/webd.service
-#     ssh k@$STATIC_IP "bash -s -- $USER_NAME:$USER_PASSWORD" < board/webd/deploy.sh
+#     ssh k@$STATIC_IP "bash -s -- $USER_NAME:$USER_PASSWORD" < services/webd/deploy.sh
 #
 # ⚠️ 两条纪律：
 #   1. **凭据只作为参数传进来，本脚本里没有任何默认值** ——
@@ -16,7 +16,7 @@ set -eu
 
 CRED="${1:-}"
 if [ -z "$CRED" ]; then
-    echo "❌ 缺凭据。用法：ssh k@<板子> 'bash -s -- user:pass' < board/webd/deploy.sh" >&2
+    echo "❌ 缺凭据。用法：ssh k@<板子> 'bash -s -- user:pass' < services/webd/deploy.sh" >&2
     echo "   凭据请从 cache/provision.env 取（那里 gitignore 了）" >&2
     exit 2
 fi

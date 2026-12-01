@@ -29,8 +29,8 @@ define board_ip
 	 echo $$IP
 endef
 
-.PHONY: help check test build image deploy deploy-webd deploy-robotd deploy-camd deploy-audio deploy-tof \
-        verify sim portability dissect profile clean
+.PHONY: help check test build image deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
+        deploy-audio deploy-tof verify sim portability dissect profile clean
 
 help:  ## 显示所有命令
 	@echo "radxa_platform —— 命令一览"
@@ -82,13 +82,17 @@ deploy: deploy-robotd deploy-webd deploy-camd deploy-audio verify  ## 部署全�
 deploy-webd:  ## 只部署网页控制台
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
 	 scp -q target/$(OUTDIR)/release/webd $$USER_NAME@$$IP:/tmp/webd && \
-	 cd board/webd && \
+	 cd services/webd && \
 	 scp -q webd.service $$USER_NAME@$$IP:/tmp/webd.service && \
 	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD" < deploy.sh | tail -6
 
 deploy-robotd:  ## 部署总线守护（⭐ 带一次交班：busd → robotd）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
 	 sh services/robotd/deploy-robotd.sh $$IP $$USER_NAME | tail -30
+
+deploy-servoprobe:  ## 只部署总线调试工具（servoprobe）—— ⚠️ 要先停 robotd 才敲得动
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 sh services/servoprobe/deploy-servoprobe.sh $$IP $$USER_NAME | tail -10
 
 deploy-camd:  ## 只部署摄像头守护
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \

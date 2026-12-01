@@ -46,15 +46,15 @@
 │   └── profile-rootfs.sh       ← 把 rootfs 提炼成可 diff 的画像
 ├── core/                   ← ① 逻辑：模型 · 判据 · 面板契约 · **控制循环骨架**（跨设备跨平台都不变）
 ├── device/                 ← ② 设备：飞特协议 / 寄存器 / 适配器 · **假躯体**（脱机跑）
-├── services/               ← 应用：把 core + device 组装成能跑的东西
-│   └── robotd/                 ← ⭐ 总线守护：**唯一碰 /dev/ttyS2 的进程**（2026-12-01 从 board/busd 换过来）
+├── services/               ← 应用：**把 core + device 组装成一个能跑的东西**
+│   ├── robotd/                 ← ⭐ 总线守护：**唯一碰 /dev/ttyS2 的进程**
+│   ├── webd/                   ← 网页控制台
+│   └── servoprobe/             ← 飞特总线工具（CLI，**薄壳**）：探活 / 读写寄存器 / 出面板
 ├── board/                  ← ③ 平台特有：一个模块一个目录
 │   │                          （`README.md` 里写了模块的形状 + "想加一个抄哪个"）
-│   ├── webd/                   ← 网页控制台（Rust，交叉编译）
-│   ├── servoprobe/             ← 飞特总线工具（CLI，**薄壳**）：探活 / 读写寄存器 / 出面板
 │   ├── camd/                   ← ⭐ 摄像头守护：**唯一碰 /dev/video0 的进程**（按需抓帧）
-│   ├── tof/                    ← ToF（tofd + 用户态驱动）
-│   ├── audio/                  ← 音频（audiod + mixer）
+│   ├── tof/                    ← ToF（tofd + 用户态驱动 + 探针）
+│   ├── audio/                  ← 音频（audiod + mixer + 探针）
 │   ├── overlays/               ← 设备树 overlay（i2c3 的 mux、uart2、npu…）
 │   ├── tlv320aic3x/ · bmi088/  ← 内核模块：**源码不在仓库里，脚本去钉 tag 拉**（见 README）
 │   ├── npu/                    ← librknnrt 安装 + 真模型跑一次
@@ -63,8 +63,11 @@
 └── sim/                    ← 资产：控制环仿真（uv 项目，见附录 C）
 ```
 
-⚠️ **`webd/` 和 `servoprobe/` 还挂在 `board/` 下面** —— 按分层它们该搬去 `services/` 和
-`services/tools/`（软件分层方案第 4 步，**还没做**）。现在这样写是**如实**，不是设计。
+⭐ **2026-12-01：`webd/` 和 `servoprobe/` 从 `board/` 搬进了 `services/`**
+（软件分层方案第 4 步）。**判据是变化源**：它们**换板子、换外设都不该改** ——
+留在 `board/` 就等于说它们和"引脚复用"是一类东西。
+⚠️ 而 `camd/` `audio/` `tof/` **留在这儿是对的**：迁移指南里 A 类（换外设）的判据正是
+「**只动 `board/<新模块>/` + machine.conf 一行**」—— 那些 bash/C 是**这台机器的外设事实**。
 
 （文中的路径**都相对于仓库根** `~/radxa_platform/`。）
 
@@ -816,7 +819,7 @@ valid interface combinations:
 
 ## F.7 ⭐ 舵机总线（**2026-11-30 打通，实测**）
 
-> 🧪 工具：`board/servoprobe`（自己写的，飞特/Feetech 协议探活）。
+> 🧪 工具：`services/servoprobe`（自己写的，飞特/Feetech 协议探活）。
 > `sudo servoprobe /dev/ttyS2 1000000 <ID…>`
 
 | 项 | 值 |

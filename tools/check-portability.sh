@@ -18,7 +18,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-TARGETS="board/webd/src board/servoprobe/src services/robotd/src board/camd board/audio board/tof"
+TARGETS="services/webd/src services/servoprobe/src services/robotd/src board/camd board/audio board/tof"
 # 平台专有名词（换平台这些全都要重新量）
 TOKENS="rk3566 rk3568 rockchip aic3104 imx219 bmi088 bmg160 rk817 fusb302
         /dev/ttyS2 /dev/i2c-3 /dev/i2c-4 /dev/video0 /dev/dsp /dev/snd/pcmC1D0c

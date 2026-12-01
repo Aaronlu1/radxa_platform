@@ -1,5 +1,12 @@
-# board/ —— 板上跑的一切
+# board/ —— **这台机器特有**的东西
 
+> ⛔ **不是"板上跑的一切"**（这句话 2026-12-01 改掉了 —— 它原来是错的）。
+> ⭐ 这里**只放"换了板子 / 换了外设就得改"的那部分**。
+>
+> 🔁 **板上跑的程序住在 `services/`**（可移植）：`robotd`（总线守护）· `webd`（网页）·
+> `servoprobe`（总线工具）—— 它们**换了板子也不该改**。判据与逻辑在 `core/` `device/`。
+> 四层怎么分、为什么这么分 → [软件分层方案](../docs/软件分层-方案.md)。
+>
 > ⭐ **一个模块一个目录**。目录里通常放三样：**源码 / systemd unit / 部署脚本** ——
 > 这样"删掉一个模块"是干净的（不用去别处找残留）。
 >
@@ -53,13 +60,18 @@ board/<模块>/
 ### ③ 工具类 —— "不常驻，但要在板上跑"
 
 ```
-board/<工具>/             Cargo 项目（Rust） 或 单个 .c
+board/<模块>/<工具>.c     单个 .c —— **跟着它服务的那个设备住在一起**
+services/<工具>/          ⭐ Cargo 项目（Rust）—— **不在这层**
 ```
 
-现有：`servoprobe/`（Rust：探活 / 读写寄存器 / 读 IMU / **出面板契约**）·
-`tof/probe-tof.c` `tof/demo.c` · `npu/rknn-test.c`
+现在留在 `board/` 的：`tof/probe-tof.c` `tof/demo.c` · `npu/rknn-test.c`
+—— 它们**跟着自己那个外设走**（换 ToF 就得连探针一起换）。
 
-⭐ **判据尽量放在这里**（Rust，`cargo test` 能在宿主机上跑）——
+⛔ **Rust 工具不在这里**：`servoprobe` 原来住在这儿（`board/servoprobe/`），
+2026-12-01 搬去了 **`services/servoprobe/`** —— 因为**换板子、换舵机都不该改它**，
+它的变化源是"我想加条调试命令"，不是"这台机器有什么"。
+
+⭐ **判据住 `core/` + `device/`**（Rust，`cargo test` 在宿主机上跑）——
 **判据不要放在 bash 守护里**：那边的逻辑上不了测试台，而"能离线验的就别上板"是这一路的规矩。
 
 ### ④ 数据类 —— "一个文件就是全部"
@@ -117,7 +129,7 @@ robotd|services/robotd/robotd.service||robotd:dialout|ROBOTD_SERVO_IDS=20 21 …
 
 ## 三、`webd` 怎么看你的模块：两种来源
 
-见 `board/webd/src/main.rs` 的 `PROVIDERS` 和"模块契约"那一节：
+见 `services/webd/src/main.rs` 的 `PROVIDERS` 和"模块契约"那一节：
 
 - `Source::Builtin` —— webd 自己读平台数据 + 判（判据在 Rust 里，能单测）
 - `Source::Contract` —— **模块自描述**：模块按契约格式写一个文件，webd 通用渲染

@@ -19,7 +19,7 @@
 #      snd-soc-tlv320aic3x.ko      → 只能在板上编（要板上的内核头文件）
 #      tofd / vl53l5cx-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
 #   对应的构建脚本：board/tlv320aic3x/build.sh · board/tof/deploy.sh ·
-#                   ( cd board/webd && cargo zigbuild … ) · ( cd board/servoprobe && … )
+#                   ( cd services/webd && cargo zigbuild … ) · ( cd services/servoprobe && … )
 
 set -eu
 
@@ -87,8 +87,8 @@ for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe; do
         echo "        sh board/tlv320aic3x/build.sh <板子IP>" >&2
         echo "        sh board/tof/deploy.sh <板子IP>" >&2
         echo "    servoprobe / webd                                宿主机交叉编译：" >&2
-        echo "        ( cd board/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
-        echo "        ( cd board/webd && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
+        echo "        ( cd services/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
+        echo "        ( cd services/webd && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
     }
 done
 

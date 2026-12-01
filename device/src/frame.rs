@@ -222,6 +222,19 @@ mod tests {
     }
 
     #[test]
+    fn write_pos_ex_块长得对() {
+        // ⚠️ 这个块的字段顺序是参考实现量出来的：acc | pos(2) | torque(2) | speed(2)
+        let b = write_pos_ex(0x1234, 980);
+        assert_eq!(b, [0x00, 0x34, 0x12, 0xD4, 0x03, 0x00, 0x00]);
+        // 980 = 0x03D4 ✓（= 98% 扭矩上限）
+        assert_eq!(u16_le(&b[3..5]), 980);
+        // 多字节写的包：地址 + 7 字节数据
+        let p = write_block_packet(10, 41, &b);
+        assert_eq!(&p[..5], &[0xFF, 0xFF, 0x0A, 0x0A, 0x03], "LEN = 1+参数(8)+1");
+        assert_eq!((p[5], p[6]), (41, 0x00), "地址 41、acc=0");
+    }
+
+    #[test]
     fn 同步写的包长得对() {
         let items = vec![(10u8, vec![0x91, 0x06]), (11, vec![0x14, 0x07])];
         let p = sync_write_packet(0x2A, 2, &items);
@@ -295,6 +308,23 @@ pub fn sync_read_packet(addr: u8, len: u8, ids: &[u8], sdk_len: bool) -> Vec<u8>
     p.extend_from_slice(&body);
     p.push(chk);
     p
+}
+
+/// 写**多字节块**（寄存器表左边那一列，按地址顺序连着写）。和 `write_packet` 的区别只是长度。
+pub fn write_block_packet(id: u8, addr: u8, data: &[u8]) -> Vec<u8> {
+    let mut params = vec![addr];
+    params.extend_from_slice(data);
+    packet(id, WRITE, &params)
+}
+
+/// HD1910 的 `WritePosEx` 块：`acc | pos(2) | torque(2) | speed(2)`（7 字节，写在 `ACCEL(41)`）。
+///
+/// ⚠️ `acc = 0` 和 `speed = 0` 都表示**最大**（不是"零"）—— 这点反直觉，别按字面读。
+pub fn write_pos_ex(pos: u16, torque: u16) -> [u8; 7] {
+    let p = pos.to_le_bytes();
+    let t = torque.to_le_bytes();
+    // speed = 0 = 最大速度（参考实现的常量）；acc = 0 = 最大加速度
+    [0, p[0], p[1], t[0], t[1], 0, 0]
 }
 
 /// **同步写**（`0x83`）：**一条请求写多台** —— 写目标就靠它。

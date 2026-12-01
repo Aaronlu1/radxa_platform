@@ -8,7 +8,8 @@
 //     servoprobe <设备> [波特率] [ID…]                      探活（PING）
 //     servoprobe read  <设备> <波特率> <ID> <地址> <字节数>
 //     servoprobe poke  <设备> <波特率> <ID> <地址> <偏差>    ⚠️ 写测试（读→写→读→写回）
-//     servoprobe nudge <设备> <波特率> <ID> <偏差>           ⚠️ 让它挪一点（自动关力矩）
+//     servoprobe nudge <设备> <波特率> <ID> <偏差>           ⚠️ 让它挪一点（只写 2 字节目标）
+//     servoprobe move  <设备> <波特率> <ID> <偏差>           ⚠️ 同上，但写**7 字节块**（会真动）
 //     servoprobe dump  <设备> <波特率> <ID>                  只看线上原始字节
 //     servoprobe imu   <设备> <波特率> [ID]                  读机身 IMU
 //     servoprobe scan  <设备> <波特率> [ID…]                 逐台读反馈（一台一行）
@@ -23,7 +24,7 @@
 
 use robot_core::panel::{Group, Panel, Row};
 use robot_core::{RobotIo, State};
-use robot_device::{frame, servo, Bus, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE};
+use robot_device::{frame, servo, Bus, ACCEL, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE, TORQUE_LIMIT};
 
 /// 默认的舵机 ID 表（这块 HAT：10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）
 fn default_ids() -> Vec<u8> {
@@ -51,7 +52,7 @@ fn main() {
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
         "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" | "sync"
-        | "bench-sync" | "bench-write" | "release" | "torque" => (sub, &args[2..]),
+        | "bench-sync" | "bench-write" | "release" | "torque" | "move" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -94,6 +95,7 @@ fn main() {
         "sync" => do_sync(&mut bus, &dev, baud, rest),
         "bench-sync" => do_bench_sync(&mut bus, &dev, baud, rest),
         "bench-write" => do_bench_write(&mut bus, &dev, baud, rest),
+        "move" => do_move(&mut bus, rest),
         "release" => do_torque(&mut bus, 0, rest),
         "torque" => do_torque(&mut bus, 1, rest),
         _ => do_ping(&mut bus, &dev, baud, rest),
@@ -334,6 +336,101 @@ fn do_bench_sync(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     println!();
     let worst_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
     println!("  → 按最坏那一拍算：{} Hz（{:0.2} ms）", (1000.0 / worst_ms) as u64, worst_ms);
+}
+
+/// `move`：**真的让它动一下** —— 按参考实现量出来的做法（7 字节块）。
+///
+/// ⚠️⚠️ **和 `nudge` 的区别只有一处**，但那一处就是参考实现的关键主张：
+///    `nudge` 只写 2 字节目标位置（42）；`move` 写 **7 字节块 @ `ACCEL(41)`**
+///    （`acc | pos(2) | cur(2) | spd(2)`）—— 因为它说**只戳 42 不够**，
+///    HD1910 的固件**不"武装"这次运动**。
+///
+/// 🧪 **2026-12-01 实测（ID 10）：块写进去了，但一步没走。**
+///    `move … 10 +20` → 回读 `addr 42` = **`1134`**（= 位置 1114 + 20 ✓），
+///    实际位置停在 `1113`。⭐ 12 台里只有这一台的目标寄存器不是 `0`。
+///    → 所以**"块没写进去"排除了**；至于那台为什么不动，**还缺对照组**：
+///      同一条命令打一台**已知能动**的舵机（ID 11）—— 它动 = 那台坏了；
+///      它不动 = **问题在我们这边**。📌 2026-12-01 决定先搁置。
+///
+/// ⚠️ 这是**会真的让它动**的操作。所以：读当前位置 → 相对它 + 小偏差 →
+///    写完**卸力**（回到"软"的状态）。偏差上限 ±200 计数（≈17.6°）。
+fn do_move(bus: &mut Bus, rest: &[String]) {
+    let (id, delta) = match (
+        rest.get(2).and_then(|s| s.parse::<u8>().ok()),
+        rest.get(3).and_then(|s| s.parse::<i32>().ok()),
+    ) {
+        (Some(a), Some(b)) if b.abs() <= 200 && b != 0 => (a, b),
+        (Some(_), Some(b)) => {
+            eprintln!("⚠️ 偏差 {b} 超出范围（±200 计数以内，且不为 0）");
+            std::process::exit(2);
+        }
+        _ => {
+            eprintln!("用法：servoprobe move <设备> <波特率> <ID> <偏差>");
+            std::process::exit(2);
+        }
+    };
+
+    let before = bus.read_joint(id, 2);
+    if !before.present {
+        eprintln!("❌ 读不到 ID {id} —— 先确认它在");
+        std::process::exit(1);
+    }
+    let tq = bus.torque(id).unwrap_or(255);
+    println!(
+        "① 现状： pos={} · {} °C · {:.1} V · 力矩={} · 状态位 0x{:02X}",
+        before.pos, before.temp, before.volt as f64 / 10.0, tq, before.status
+    );
+
+    let target = (before.pos as i32 + delta).clamp(0, 4095) as u16;
+    println!("② 开力矩（addr 40 = 1）→ {}", if bus.write_reg(id, TORQUE_ENABLE, 1, 2) == Some(0) { "它收下了" } else { "⚠️ 没应答" });
+    println!("③ ⭐ 写 **7 字节块** @ addr {ACCEL}： acc=0 · pos={target} · torque={TORQUE_LIMIT} · speed=0");
+    println!("    （⚠️ 这是「启动一次运动」，和只写目标位置 2 字节【不是一回事】）");
+    match bus.arm_move(id, target, TORQUE_LIMIT) {
+        Some(0) => {}
+        other => {
+            eprintln!("   ⚠️ 写块返回 {other:?} —— 可能没武装起来");
+        }
+    }
+
+    // ④ 采样 2 秒看它走没走
+    let mut last = before;
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let s = bus.read_joint(id, 2);
+        if s.present {
+            last = s;
+        }
+    }
+
+    // ⑤ **卸力**（回到"软"的状态，也和进来时一致）
+    let _ = bus.write_reg(id, TORQUE_ENABLE, 0, 2);
+    let after = {
+        let s = bus.read_joint(id, 2);
+        if s.present {
+            s
+        } else {
+            last
+        }
+    };
+    let moved = after.pos as i32 - before.pos as i32;
+    println!(
+        "④ 结果： pos {} → {} （动了 {moved:+}，目标是 {delta:+}）· 温度 {} → {} °C · 力矩已回 {}",
+        before.pos,
+        after.pos,
+        before.temp,
+        after.temp,
+        bus.torque(id).unwrap_or(255)
+    );
+    println!();
+    if moved.abs() >= 5 {
+        println!("  ✅ **它会动** —— 电机、齿轮、驱动都是好的。");
+        println!("     ⭐ 那它之前「推不动」就只是【力矩开着】，不是坏了。");
+    } else {
+        println!("  ❌ **写 7 字节块也没能让它动** —— 这次真的不像「没武装」，更像【它不动了】：");
+        println!("     · 电机/齿轮损坏，或者");
+        println!("     · 它被机械卡住（那个关节现在是什么状态？）");
+        println!("     ⚠️ 两种都要人看一眼才能分。");
+    }
 }
 
 /// `release` / `torque`：**卸力** / 上力（写 `addr 40`）。

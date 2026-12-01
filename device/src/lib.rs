@@ -11,4 +11,4 @@ pub mod frame;
 pub mod imu;
 pub mod servo;
 
-pub use bus::{Bus, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE};
+pub use bus::{Bus, ACCEL, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE, TORQUE_LIMIT};

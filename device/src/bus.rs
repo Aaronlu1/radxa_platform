@@ -19,9 +19,31 @@ pub const BUS_IMU_ID: u8 = 200;
 const FEEDBACK_ADDR: u8 = 0x38;
 const FEEDBACK_LEN: u8 = 15;
 /// 力矩使能寄存器（⚠️ RAM 区，断电就回 0）
+///
+/// ⚠️⚠️ **别只写它** —— 目标位置寄存器里可能躺着一个**陈旧的 `0`**
+///    （⭐ 上电**不会**把当前位置拷进目标寄存器），于是"上力"本身
+///    就成了一条"走到行程起点"的命令。
+///    🧪 2026-12-01：12 台里 **11 台**的目标寄存器是 `0`，而位置在 1100–3300 之间。
+///    → **规矩：上力之前，目标必须先写成"当前位置"。**
 pub const TORQUE_ENABLE: u8 = 40;
-/// 目标位置寄存器
+/// 目标位置寄存器（⚠️ **单写它不足以启动运动**，见 `arm_move`）
 pub const GOAL_POSITION: u8 = 42;
+/// `WritePosEx` 那个 7 字节块的起点。
+///
+/// ```text
+/// 41     42 43     44 45     46 47
+/// acc  │   pos   │   cur   │   spd      （低字节在前，2 字节一组）
+/// ```
+/// ⚠️ **名字仍存疑**：参考实现把这个函数参数叫 `torque`，
+///    而它自己的 `reg` 表把 44 叫 `GOAL_CURRENT`（目标电流，6.5 mA/LSB）。
+///    **地址和用法是清楚的，名字没有定论。**
+pub const ACCEL: u8 = 41;
+/// 写进 `44` 的那个数（0.1% 单位 → 980 = 98%）。
+///
+/// ⚠️ **它不是我们独有的魔数** —— `980` 是 EEPROM 里 `16`（最大扭矩）和
+///    `48`（转矩限制）的**出厂值**（12 台全一样）。参考实现选它，
+///    理由就是"和出厂上限一致"（它源码里的注释：*the same cap as `max_torque` / `TORQUE_LIMIT`*）。
+pub const TORQUE_LIMIT: u16 = 980;
 
 pub struct Bus {
     f: std::fs::File,
@@ -249,6 +271,39 @@ impl Bus {
     pub fn write_reg(&mut self, id: u8, addr: u8, val: u16, tries: usize) -> Option<u8> {
         let pkt = frame::write_packet(id, addr, val);
         self.exchange(&pkt, id, tries, 6).0.map(|(e, _)| e)
+    }
+
+    /// 写一段**多字节**（寄存器表左边那一列，按地址顺序）。
+    pub fn write_block(&mut self, id: u8, addr: u8, data: &[u8], tries: usize) -> Option<u8> {
+        let pkt = frame::write_block_packet(id, addr, data);
+        self.exchange(&pkt, id, tries, 6).0.map(|(e, _)| e)
+    }
+
+    /// ⭐⭐ **启动一次运动** —— 参考实现量出来的做法。
+    ///
+    /// ⚠️⚠️ **光写目标位置（42）不够**：那样 `44` 还是 0，
+    ///    HD1910 的固件**不"武装"这次运动** → 舵机不使劲 → **不动**。
+    ///    （参考实现原话：*leave goal-torque at 0 and do not arm a move*。）
+    ///    → 必须写 **7 字节块 @ ACCEL(41)**：`acc(1) | pos(2) | cur(2) | spd(2)`。
+    ///    其中 `acc=0` 和 `speed=0` 都表示**最大**（不是"零速"）。
+    ///
+    /// ✅ **我们的块和参考实现逐字节一致**（`encode_write_pos_ex()`，
+    ///    那边还有一条测试钉着这个布局）—— 所以"块格式写错"这条基本可以排除。
+    ///
+    /// 🧪 **2026-12-01 实测（ID 10）：块确实写进去了，但一步没走。**
+    ///    `move … 10 +20`：位置 `1114` → 回读 `addr 42` = **`1134`**（= 1114 + 20），
+    ///    而实际位置停在 `1113`。⭐ 12 台里**只有这一台**的目标寄存器不是 `0`。
+    ///
+    /// ⚠️ **⚠️ 定论之前别把它当"已验证的武装方法"**：
+    ///    缺一个**对照组** —— 同一条命令打一台**已知能动**的舵机（ID 11）。
+    ///    它动 → 那台 ID 10 确实坏了；它不动 → **问题在我们这边**（尽管和参考实现一样）。
+    ///    📌 2026-12-01 决定先搁置（"关于舵机，先这样"）。
+    ///
+    /// ⚠️ 这是**会真的让它动**的操作。调用方负责：写之前确认力矩/机械状态、
+    ///    写完**卸力**（`release_all`）。
+    pub fn arm_move(&mut self, id: u8, pos: u16, torque: u16) -> Option<u8> {
+        let block = frame::write_pos_ex(pos, torque);
+        self.write_block(id, ACCEL, &block, 3)
     }
 
     /// 探活（PING）

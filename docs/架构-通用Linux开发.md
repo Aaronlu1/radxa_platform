@@ -1197,6 +1197,10 @@ maskrom 刷机是 ROM 代码，不受影响。**（但那是他们的实测，�
 ⚠️ **回退**：板上那份 `busd` **还装着**（只是 disabled）→
 `systemctl disable --now robotd && systemctl enable --now busd` 就切回去了。
 （仓库里的 `board/busd/` **已删** —— git 历史里有；`deploy-robotd.sh` 结尾会把这条命令打出来。）
+
+🧪 **重启实测过了**（第五条第 3 款：必须"重启后仍然成立"）——
+开机约 40 秒回来，`robotd` / `webd` 自己起来，`/run/robotd/` 的 `ts` 在走，
+⭐ `fuser -v /dev/ttyS2` **只有 `robotd` 一个**，面板 **12/12 在**。
 ⭐ 它以后还要在里面跑**控制循环**（50 Hz）—— 那时**监控降级成"每 N 拍抽一次数据继续写文件"**，
 跑在**同一个进程**里（控制层方案 §2）→ **网页照常能用，也不会多出一个抢线的进程**。
 

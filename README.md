@@ -53,7 +53,10 @@ make version      # 这个仓库是什么版本（VERSION + git 状态）
 make help         # 所有命令
 make check        # 工具链 + 全部测试 + 脚本语法 + 可移植性体检 + **分层体检**
 make build        # 交叉编译板上二进制
+make image        # 组一张"开机即用"的卡（⚠️ 要 sudo）→ cache/…-<版本>-<commit>.img
+make check-image  # ⭐ 核那张卡：sha256 + 挂起来看里面到底有什么
 make deploy       # 部署到板子（要 cache/provision.env，见下面的"起点"）
+make verify       # ⭐ 上板核验（**真的 ssh 到板上跑**）：这张卡 + 硬件事实
 ```
 
 **从零开始**（换台机器/换个人接手）：看 [docs/从0到1-构建文档.md](docs/从0到1-构建文档.md)。

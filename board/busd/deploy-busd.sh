@@ -24,13 +24,25 @@ echo "==> 送上去（busd.sh / busd.service / servoprobe）"
 ssh -o BatchMode=yes "$USER@$IP" "mkdir -p /tmp/busdbuild"
 scp -q -o BatchMode=yes "$HERE/busd.sh" "$HERE/busd.service" "$SP" "$USER@$IP:/tmp/busdbuild/"
 
+# ⭐ 这台机器装了哪几个舵机在 board/machine.conf 里（**唯一一份说法**）——
+#    取出来一起送上去，装成 systemd drop-in。
+SERVO_IDS="$(sed -n 's/^busd|.*|\([^|]*\)|[^|]*$/\1/p' "$HERE/../machine.conf" \
+             | sed -n 's/.*BUS_SERVO_IDS=\(.*\)/\1/p')"
+[ -n "$SERVO_IDS" ] || { echo "❌ 从 board/machine.conf 里读不到 BUS_SERVO_IDS" >&2; exit 2; }
+echo "    （机器清单说这台装了：$SERVO_IDS）"
+
 echo
 echo "==> 装 + 起"
-ssh -o BatchMode=yes "$USER@$IP" "bash -s" <<'REMOTE'
+ssh -o BatchMode=yes "$USER@$IP" "bash -s -- '$SERVO_IDS'" <<'REMOTE'
 set -e
+SERVO_IDS="$1"
 sudo install -m 755 /tmp/busdbuild/busd.sh /usr/local/bin/busd.sh
 sudo install -m 755 /tmp/busdbuild/servoprobe /usr/local/bin/servoprobe
 sudo install -m 644 /tmp/busdbuild/busd.service /etc/systemd/system/busd.service
+# ⭐ 机器特有的值走 drop-in（⚠️ 必须带引号：Environment= 按空格切分）
+sudo install -d -m 755 /etc/systemd/system/busd.service.d
+printf '[Service]\nEnvironment="BUS_SERVO_IDS=%s"\n' "$SERVO_IDS" \
+    | sudo tee /etc/systemd/system/busd.service.d/machine.conf >/dev/null
 
 # 专用用户 + 进 dialout（/dev/ttyS2 是 root:dialout 0660）
 if ! id busd >/dev/null 2>&1; then

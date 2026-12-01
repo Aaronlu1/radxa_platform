@@ -35,19 +35,23 @@ OVL_SRC="$ROOT/board/overlays"
 PREBUILT="$ROOT/cache/prebuilt"
 MNT=""
 
-# ── 板级配置 ────────────────────────────────────────────────────
-# ⚠️ 这些清单是【这块板特有】的，换板子要重来。
-#    每一项都在文档里记了"为什么"（见 docs/架构-通用Linux开发.md 附录 F）。
+# ── 这台机器有什么 ──────────────────────────────────────────────
+# ⭐ **唯一一份说法**：服务 / overlay / 机器特有的环境变量都在 board/machine.conf。
+#    以前这些散在本脚本的三个地方（清单、装脚本、unit 的 case），
+#    漏一处就"烧出来的卡少东西、老卡上还看不出来"。
+MACHINE="$ROOT/board/machine.conf"
+[ -f "$MACHINE" ] || { echo "❌ 缺 $MACHINE" >&2; exit 2; }
+conf_get() { sed -n "s/^$1 *= *//p" "$MACHINE" | head -1; }
 
 # 内核自带的 overlay。⚠️ 写【完整文件名】不含 .dtbo ——
 #   Armbian 里没有 rk35xx- 前缀的文件，overlay_prefix 实际不命中，查找落到用原名那一支。
-KERNEL_OVERLAYS="rk3568-uart2-m0 rk3568-i2c4-m0 radxa-zero3-rpi-camera-v2"
+KERNEL_OVERLAYS="$(conf_get overlays.kernel)"
 #   uart2         → /dev/ttyS2（舵机总线：15 舵机 + 1 IMU，实测全在这条线上）
 #   i2c4          → /dev/i2c-4
 #   rpi-camera-v2 → i2c-2 上的 imx219 + /dev/video*
 
 # 我们自己写的 overlay（放 /boot/overlay-user/，源码在 board/overlays/）
-USER_OVERLAYS="rk3566-i2c5-m0 rk3566-npu-enable rk3566-pihat-i2c3"
+USER_OVERLAYS="$(conf_get overlays.user)"
 #   i2c5-m0     → /dev/i2c-5
 #   npu-enable  → 打开 NPU（Armbian 只发了 disable）
 #   pihat-i2c3  → ⭐ **HAT 的那条 i2c3 总线**：换到 M0 引脚 + 禁用 fusb302，
@@ -64,10 +68,10 @@ MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
 # ⭐ 要装的服务**不写在这里** —— 从 board/machine.conf 读（那是"这台机器有什么"的唯一说法）。
 # ⚠️ 以前这里手写一份、下面装脚本一份、case 里再一份：**同一件事写三遍**，
 #    而 2026-12-01 的教训正是"漏了一处 → 烧出来的卡少两个服务，老卡上看不出来"。
-MACHINE="$ROOT/board/machine.conf"
-[ -f "$MACHINE" ] || { echo "❌ 缺 $MACHINE" >&2; exit 2; }
-# machine.conf 的每行：服务名|unit|脚本(源:目标,逗号分隔)|用户:组|说明
-machine_lines() { grep -vE '^\s*(#|$)' "$MACHINE"; }
+# machine.conf 有两种行：**服务行**用 `|` 分隔，**事实行**是 `key = value`。
+# ⚠️ 只挑含 `|` 的（不然 `overlays.kernel = …` 会被当成一个服务行，
+#    症状是"某个服务的 unit 不存在" —— 而它根本不是服务）
+machine_lines() { grep '|' "$MACHINE" | grep -vE '^[[:space:]]*#'; }
 SERVICES="$(machine_lines | cut -d'|' -f1 | tr '\n' ' ')"
 
 [ -f "$BASE" ] || { echo "❌ 缺基镜像：$BASE" >&2; exit 2; }
@@ -188,7 +192,7 @@ for b in servoprobe vl53l5cx-demo webd; do
 done
 [ -f "$PREBUILT/tofd" ] && { install -m 755 "$PREBUILT/tofd" "$MNT/usr/local/sbin/tofd"; echo "    tofd                       → /usr/local/sbin/"; }
 # ⭐ 各模块的脚本也从 machine.conf 读（"源:目标"对，逗号分隔）
-machine_lines | while IFS='|' read -r _svc _unit scripts _ug _note; do
+machine_lines | while IFS='|' read -r _svc _unit scripts _ug _envs _note; do
     [ -z "$scripts" ] && continue
     echo "$scripts" | tr ',' '\n' | while IFS=: read -r src dst; do
         [ -n "$src" ] || continue
@@ -205,7 +209,7 @@ step "8/10  装 systemd 服务并 enable"
 install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
 # ⭐ unit 的路径也来自 machine.conf —— **不再有一个需要手工同步的 case 表**
 #    （那个表曾经把 webd 指到一个不存在的路径，靠一句兜底活着）
-machine_lines | while IFS='|' read -r s unit _scripts ug _note; do
+machine_lines | while IFS='|' read -r s unit _scripts ug envs _note; do
     src="$ROOT/$unit"
     [ -f "$src" ] || { echo "❌ machine.conf 里 $s 的 unit 不存在：$unit" >&2; exit 1; }
     # ⚠️ 顺带核一条**很容易对不上、又很难倒查**的：unit 里的 User=/Group=
@@ -219,10 +223,23 @@ machine_lines | while IFS='|' read -r s unit _scripts ug _note; do
             echo "❌ $s：sysusers.d/70-board.conf 里没声明用户 $u" >&2; exit 1; }
     fi
     install -m 644 "$src" "$MNT/etc/systemd/system/$s.service"
+    # ⭐ 机器特有的环境变量写成 **systemd drop-in** ——
+    #    于是模块自己的 unit 保持可移植，机器事实只在这份清单里有一处。
+    #    ⚠️ 值里带空格时必须加引号（Environment= 是按空格切分的，
+    #      不加引号会被当成多个赋值，**只有第一个生效而且不报错**）
+    if [ -n "$envs" ] && [ "$envs" != "-" ]; then
+        install -d -m 755 "$MNT/etc/systemd/system/$s.service.d"
+        { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
+          echo "[Service]"
+          echo "Environment=\"$envs\""
+        } > "$MNT/etc/systemd/system/$s.service.d/machine.conf"
+        printf '    %-18s enabled  (+ drop-in)\n' "$s"
+    else
+        printf '    %-18s enabled\n' "$s"
+    fi
     # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）
     ln -sf "/etc/systemd/system/$s.service" \
            "$MNT/etc/systemd/system/multi-user.target.wants/$s.service"
-    printf '    %-18s enabled\n' "$s"
 done
 
 step "9/10  建系统用户 + webd 凭据"

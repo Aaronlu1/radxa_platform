@@ -70,11 +70,40 @@ board/<工具>/             Cargo 项目（Rust） 或 单个 .c
 | 1 | **建目录**，按上面四类挑一个形状抄 |
 | 2 | 写源码 + unit + `deploy-<模块>.sh` |
 | 3 | `board/sysusers.d/70-board.conf` 加用户/组（**unit 里的 `User=`/`Group=` 要和它对上**） |
-| 4 | `tools/make-image.sh`：`SERVICES` 清单 + 装脚本那行 + unit 的 `case` |
+| 4 | ⭐ **`board/machine.conf` 加一行** —— 服务名 / unit / 脚本 / 用户:组 / 机器特有的环境变量 |
 | 5 | `webd`：`PROVIDERS` 注册表加一行（能自描述的话，**连代码都不用写**） |
 
-⚠️ **第 4 步那三处现在是手写的，重复**（"同一件事写三遍"）——这是待办，见
-架构文档"机器清单"那一节。**现在加模块，别忘了第 4 步。**
+⭐ **第 4 步只需要改那一份清单**：`make-image.sh`（组镜像）和各个 `deploy-*.sh` 都**从它读**。
+以前这一步要在 make-image.sh 里写三处（清单 / 装脚本 / unit 的 case）——
+而 2026-12-01 的教训正是"漏了一处 → 烧出来的卡少两个服务，老卡上完全看不出来"。
+
+⚠️ 而且构建时会**检查三处是否一致**：`machine.conf` 的 `用户:组`、unit 里的
+`User=`/`Group=`、`sysusers.d` 里的声明 —— 对不上就在**构建期**炸掉
+（这个错在运行期只表现为"服务起不来"，很难倒查）。
+
+---
+
+## 四、机器事实放哪：`board/machine.conf`
+
+**唯一一份"这台机器有什么"**。两类内容：
+
+```
+# 一、硬件开关（这块板要开哪些 overlay）
+overlays.kernel = rk3568-uart2-m0 rk3568-i2c4-m0 radxa-zero3-rpi-camera-v2
+overlays.user   = rk3566-i2c5-m0 rk3566-npu-enable rk3566-pihat-i2c3
+
+# 二、要装的服务（`|` 分隔）
+#   服务名 | unit | 脚本(源:目标) | 用户:组 | 环境变量 | 说明
+busd|board/busd/busd.service|board/busd/busd.sh:/usr/local/bin/busd.sh|busd:dialout|BUS_SERVO_IDS=20 21 …|串口总线
+```
+
+⭐ **哪些算"机器事实"**：`BUS_SERVO_IDS`（这条腿拆没拆）· overlay（板子上有什么）·
+"这台装了哪几个服务"。它们**不该写在模块自己的文件里** ——
+机器特有的值由构建/部署写成 **systemd drop-in**（`<svc>.service.d/machine.conf`），
+**模块的 unit 保持可移植**。
+
+⛔ **不算机器事实的**：编译参数、总线速率、AE 目标亮度、mixer 设置 ——
+那些换块板子照样成立，跟模块走。
 
 ---
 

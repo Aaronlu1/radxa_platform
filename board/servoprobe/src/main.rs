@@ -469,6 +469,67 @@ fn servo_panel_verdict(asked: usize, found: usize, volts: &[u8], max_temp: u8, b
     }
 }
 
+/// `bench`：量**一拍要多久** —— 控制循环的预算就是从这儿来的。
+///
+/// `servoprobe bench <设备> <波特率> <跑几拍> [ID…]`
+///
+/// ⭐⭐ 为什么要在**进程内**量：控制循环是**常驻**的，
+///    而"每次起一个 `servoprobe`"要 65–100 ms（进程启动 + `stty` + 开串口）——
+///    **那个数跟总线无关**，拿它设计循环会得出完全错的结论。
+///    🧪 2026-12-01 第一次就是这么量的，差点把结论带偏。
+///
+/// 输出的三个数对应架构文档附录 C 说的"上真机要量三个数"：
+/// **周期分布（不只平均值）· 最坏那一拍 · 有没有漏拍**。
+fn do_bench(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
+    let n: usize = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let ids: Vec<u8> = if rest.len() > 3 {
+        rest[3..].iter().filter_map(|s| s.parse().ok()).collect()
+    } else {
+        let mut v: Vec<u8> = (10..=14).collect();
+        v.extend(20..=24);
+        v.extend(30..=34);
+        v
+    };
+
+    println!("跑 {n} 拍，每拍读 {} 台（各 15 字节反馈）", ids.len());
+    let mut durs: Vec<u128> = Vec::with_capacity(n);
+    let mut missed_total = 0usize;
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        let mut got = 0;
+        for &id in &ids {
+            if let Some((_, d)) = transact(f, &read_packet(id, 0x38, 15), id, 1) {
+                if d.len() >= 15 {
+                    got += 1;
+                }
+            }
+        }
+        let us = t0.elapsed().as_micros();
+        durs.push(us);
+        missed_total += ids.len() - got;
+    }
+
+    let mut sorted = durs.clone();
+    sorted.sort_unstable();
+    let pct = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p) as usize];
+    let avg: u128 = durs.iter().sum::<u128>() / durs.len() as u128;
+    println!();
+    println!("  一拍(min)   {:>7} µs", sorted[0]);
+    println!("  一拍(中位)  {:>7} µs", pct(0.50));
+    println!("  一拍(P99)   {:>7} µs", pct(0.99));
+    println!("  一拍(max)   {:>7} µs   ← ⚠️ **最坏那一拍**才是能不能用的判据", sorted[sorted.len() - 1]);
+    println!("  平均        {:>7} µs", avg);
+    println!("  漏读        {missed_total} 次 / {} 次机会", n * ids.len());
+    println!();
+    let worst_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
+    println!("  → 按**最坏那一拍**算，能稳住 {} Hz（{:0.1} ms）", (1000.0 / worst_ms) as u64, worst_ms);
+    if worst_ms < 20.0 {
+        println!("  → 50 Hz（20 ms）有 {:.1} ms 余量给计算/抖动/写目标", 20.0 - worst_ms);
+    } else {
+        println!("  ⚠️ **单是读就超了 20 ms** —— 50 Hz 不成立，得先减读的量（sync read / 降频 / 少读）");
+    }
+}
+
 /// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。
 ///
 /// ⭐⭐ 这是"模块自描述"那一侧的样板：
@@ -658,7 +719,7 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" => (sub, &args[2..]),
+        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -697,6 +758,7 @@ fn main() {
         "scan" => do_scan(&mut f, &dev, &baud, rest),
         "nudge" => do_nudge(&mut f, &dev, &baud, rest),
         "panel" => do_panel(&mut f, &dev, &baud, rest),
+        "bench" => do_bench(&mut f, &dev, &baud, rest),
         _ => do_ping(&mut f, &dev, &baud, rest),
     }
 }

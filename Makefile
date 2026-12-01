@@ -57,8 +57,8 @@ check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性（CI 
 	@sh tools/check-portability.sh | tail -12
 
 test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
-	@cd board/servoprobe && cargo test --quiet 2>&1 | tail -3
-	@cd board/webd && cargo test --quiet 2>&1 | tail -3
+	@command -v cargo >/dev/null || { echo "  ❌ 找不到 cargo —— 先 source env.sh（见 CLAUDE.md「环境速用」）"; exit 1; }
+	@set -o pipefail; cargo test --workspace 2>&1 | grep -E '^(running|test result)' | paste - -
 
 build:  ## 交叉编译板上二进制（servoprobe / webd）
 	@echo "== 从 workspace 根编（产物在根 target/）=="

@@ -56,7 +56,7 @@ const AUDIO_WAV: &str = "/run/audiod/last.wav";
 /// 以后要做"3 秒 / 10 秒"只是改这里 + 多个按钮。
 const REC_SECS: u32 = 5;
 
-/// 摄像头：camd 抓的那一帧（原始 NV12）+ 一行状态。见 board/camd/camd.sh。
+/// 摄像头：camd 抓的那一帧（原始 NV12）+ 一行状态。见 board/camera/camd.sh。
 const CAM_FRAME: &str = "/run/camd/frame.nv12";
 const CAM_STATUS_FILE: &str = "/run/camd/status.txt";
 /// 和 webd 的请求文件同一个目录（webd 只写自己家）—— 见 AUDIO_REQ 的注释。

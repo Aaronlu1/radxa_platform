@@ -28,7 +28,7 @@
 #   → 这也解释了配置里为什么 _I2C 和 _SPI 是分开的开关。
 #
 # ── 用法 ────────────────────────────────────────────────────────
-#   sh board/tlv320aic3x/build.sh <板子IP> [用户名]
+#   sh board/audio/build-codec.sh <板子IP> [用户名]
 
 set -eu
 

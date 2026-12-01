@@ -1,7 +1,7 @@
 #!/bin/bash
 # 标定：**曝光/增益 与 画面平均亮度** 的真实关系（在【板上】跑）
 #
-#   ssh k@<板子> 'bash -s' < board/camd/calib-exposure.sh
+#   ssh k@<板子> 'bash -s' < board/camera/calib-exposure.sh
 #
 # ⭐ 为什么要有它：软件 AE 的步进律必须知道"拧一格，亮度变多少"。
 #   ⚠️ 而我们发现**增益不是线性的** —— 实测 增益 256→8000（31 倍），

@@ -11,14 +11,14 @@
 #      但它会把"要审的地方"一次列全，换平台时照着过一遍就行。
 #
 # ⚠️ 平台特有的东西**本来就该写死**，别把它们算进来：
-#   board/overlays/（设备树）· board/{tlv320aic3x,bmi088}/（内核模块）·
+#   board/overlays/（设备树）· board/{audio,imu}/（含内核模块构建）·
 #   board/machine.conf（这台机器有什么）· docs/ · 注释
 #   所以下面 TARGETS 只列"可移植那一半"。
 
 set -u
 cd "$(dirname "$0")/.."
 
-TARGETS="services/webd/src services/servoprobe/src services/robotd/src board/camd board/audio board/tof"
+TARGETS="services/webd/src services/servoprobe/src services/robotd/src board/camera board/audio board/tof"
 # 平台专有名词（换平台这些全都要重新量）
 TOKENS="rk3566 rk3568 rockchip aic3104 imx219 bmi088 bmg160 rk817 fusb302
         /dev/ttyS2 /dev/i2c-3 /dev/i2c-4 /dev/video0 /dev/dsp /dev/snd/pcmC1D0c
@@ -52,6 +52,6 @@ done
 
 echo
 echo "== 平台特有的地方（换平台必须重做，这里不列）=="
-echo "   board/overlays/ · board/tlv320aic3x/ · board/bmi088/ · board/machine.conf"
+echo "   board/overlays/ · board/audio/ · board/imu/ · board/machine.conf"
 echo
 echo "⭐ 换平台时的做法：把上面 ⚠️ 的每一处，改成从 machine.conf / 环境变量传进来。"

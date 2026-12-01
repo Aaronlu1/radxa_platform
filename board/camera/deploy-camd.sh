@@ -1,7 +1,7 @@
 #!/bin/sh
 # 装 camd（摄像头守护）并启用
 #
-# 用法：  sh board/camd/deploy-camd.sh <板子IP> [用户名]
+# 用法：  sh board/camera/deploy-camd.sh <板子IP> [用户名]
 
 set -eu
 IP="${1:-}"

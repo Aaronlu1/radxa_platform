@@ -1120,7 +1120,7 @@ systemd 解环的办法是**砍掉一个 job**，砍掉的正是 `audiod` ——
      那是**另一件事**："有没有结构"和"够不够亮"是两个独立的问题。
 
 3. ⭐⭐⭐ **增益不是线性的，而且指数随工作点变** —— 这是这次最值钱的实测数据。
-   🧪 `board/camd/calib-exposure.sh` 量出来的（固定 exposure=3000）：
+   🧪 `board/camera/calib-exposure.sh` 量出来的（固定 exposure=3000）：
 
    | gain | 亮度 | **局部 α** |
    |---|---|---|
@@ -1145,7 +1145,7 @@ systemd 解环的办法是**砍掉一个 job**，砍掉的正是 `audiod` ——
 
 ### 命令
 
-- ⭐ `sh board/camd/calib-exposure.sh`（用 `ssh 'bash -s' <` 送过去）——
+- ⭐ `sh board/camera/calib-exposure.sh`（用 `ssh 'bash -s' <` 送过去）——
   **量"拧一格亮多少"**，软件 AE 的步进律就靠它。⚠️ 它要独占摄像头
   （脚本里自己 `systemctl stop camd` + `trap` 拉回来）
 - `v4l2-ctl -d /dev/video0 --get-ctrl=exposure,gain` —— 看当前曝光/增益

@@ -18,7 +18,7 @@
 #      servoprobe / webd           → 宿主机交叉编译（本脚本不编，自己去编）
 #      snd-soc-tlv320aic3x.ko      → 只能在板上编（要板上的内核头文件）
 #      tofd / vl53l5cx-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
-#   对应的构建脚本：board/tlv320aic3x/build.sh · board/tof/deploy.sh ·
+#   对应的构建脚本：board/audio/build-codec.sh · board/tof/deploy.sh ·
 #                   ( cd services/webd && cargo zigbuild … ) · ( cd services/servoprobe && … )
 
 set -eu
@@ -63,7 +63,7 @@ USER_OVERLAYS="$(conf_get overlays.user)"
 MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
 #   snd-soc-tlv320aic3x  音频 codec —— Armbian 内核没编，自己编的外部模块
 #   bmi088_accel_i2c     BMI088 加速度计 —— ⚠️ 主线内核 v6.1 连 I2C 版都没有，
-#                        是从 v6.12 回移编出来的，见 board/bmi088/build.sh
+#                        是从 v6.12 回移编出来的，见 board/imu/build.sh
 
 # ⭐ 要装的服务**不写在这里** —— 从 board/machine.conf 读（那是"这台机器有什么"的唯一说法）。
 # ⚠️ 以前这里手写一份、下面装脚本一份、case 里再一份：**同一件事写三遍**，
@@ -84,7 +84,7 @@ for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe; do
     [ -f "$PREBUILT/$f" ] || {
         echo "⚠️  $PREBUILT 里缺 $f" >&2
         echo "    snd-soc-tlv320aic3x.ko / tofd / vl53l5cx-demo  只能在板上编：" >&2
-        echo "        sh board/tlv320aic3x/build.sh <板子IP>" >&2
+        echo "        sh board/audio/build-codec.sh <板子IP>" >&2
         echo "        sh board/tof/deploy.sh <板子IP>" >&2
         echo "    servoprobe / webd                                宿主机交叉编译：" >&2
         echo "        ( cd services/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2

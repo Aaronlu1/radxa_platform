@@ -96,7 +96,7 @@ deploy-servoprobe:  ## 只部署总线调试工具（servoprobe）—— ⚠️ 
 
 deploy-camd:  ## 只部署摄像头守护
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
-	 sh board/camd/deploy-camd.sh $$IP $$USER_NAME | tail -6
+	 sh board/camera/deploy-camd.sh $$IP $$USER_NAME | tail -6
 
 deploy-audio:  ## 只部署声卡（audiod + mixer）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \

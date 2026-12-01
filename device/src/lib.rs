@@ -7,6 +7,7 @@
 //!    `robot-core` **一个都不能有**。这条线是"可移植性"的落点。
 
 pub mod bus;
+pub mod fake;
 pub mod frame;
 pub mod imu;
 pub mod servo;

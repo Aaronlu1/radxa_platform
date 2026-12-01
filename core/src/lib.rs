@@ -16,6 +16,7 @@
 //! grep -rn "/dev/\|tty\|serial\|i2c\|stty" core/src/    # 应该什么都没有
 //! ```
 
+pub mod control;
 pub mod judge;
 pub mod panel;
 
@@ -175,8 +176,31 @@ pub trait RobotIo {
     /// 而不是被悄悄丢掉 —— "没读到"和"不存在"是两件事。
     fn read_joints(&mut self, ids: &[u8]) -> Vec<JointState>;
 
-    /// 写目标位置。⚠️ 调用方负责先确认**力矩状态**（那是会真的让它动的操作）
+    /// 写目标位置（**逐台**，有应答）。⚠️ 调用方负责先确认**力矩状态**（那是会真的让它动的操作）
     fn write_goal(&mut self, id: u8, pos: u16) -> bool;
+
+    /// 一批目标**一次写完**，返回**成功下发的台数**。
+    ///
+    /// ⭐ **为什么它必须在接口里**（不是实现细节）：🧪 `bench-write` 量过 ——
+    ///    逐台写 15 台 ≈ **5 ms**，而 50 Hz 的**整个预算才 20 ms**。
+    ///    写法和读法一样，**是时序问题**（读那边的对应物是同步读 `0x82`）。
+    ///
+    /// ⚠️⚠️ **返回值不是"舵机收到了"**：
+    ///    · 🧪 同步写（一条请求写多台）这些舵机**不回状态帧** —— 实测 **0 台应答**
+    ///    · → **写有没有生效，只能靠下一拍读回来的位置判断**
+    ///      （`control::HoldPosition` 正是这么设计的：下一拍读回位置，再写回去）
+    /// 想要"有没有应答"，用逐台的 [`RobotIo::write_goal`]（那个**有**状态帧）。
+    ///
+    /// 默认实现就是逐台写 —— 能"一条请求写全部"的实现在这里覆盖掉。
+    fn write_goals(&mut self, goals: &[(u8, u16)]) -> usize {
+        let mut n = 0;
+        for (id, pos) in goals {
+            if self.write_goal(*id, *pos) {
+                n += 1;
+            }
+        }
+        n
+    }
 
     /// 读 IMU
     fn read_imu(&mut self) -> Option<ImuReading>;

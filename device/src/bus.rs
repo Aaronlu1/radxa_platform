@@ -323,6 +323,16 @@ impl RobotIo for Bus {
         self.write_reg(id, GOAL_POSITION, pos, 2) == Some(0)
     }
 
+    /// ⭐ 覆盖默认实现：**一条请求写全部**。
+    ///
+    /// ⚠️ 返回的是**下发了几台**，不是"几台应答了" ——
+    ///    `write_goals_sync` 内部拿到的是应答帧数，而 🧪 **这些舵机根本不回同步写**
+    ///    （实测 0 台）。**写有没有生效，只能靠下一拍读回来的位置判断。**
+    fn write_goals(&mut self, goals: &[(u8, u16)]) -> usize {
+        let _acks = self.write_goals_sync(goals);
+        goals.len()
+    }
+
     fn read_imu(&mut self) -> Option<ImuReading> {
         self.read_bus_imu(2)
     }

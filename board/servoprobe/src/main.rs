@@ -413,6 +413,143 @@ fn do_nudge(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
     }
 }
 
+/// 面板状态 —— 契约里的取值（**和 webd 那边同名同义**：
+/// 这边按枚举产出，那边按字符串解析；两边共用的就这几个词）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[allow(dead_code)] // ⚠️ 这是"两边共用的词汇表"：`Serious` 现在没人用，但**要留着** ——
+                    //    缺一个词，以后想用它的人就会自己造一个近义词，词汇就散了。
+enum State {
+    Good,
+    Warning,
+    Serious,
+    Critical,
+    Muted,
+}
+
+impl State {
+    fn cls(self) -> &'static str {
+        match self {
+            State::Good => "good",
+            State::Warning => "warning",
+            State::Serious => "serious",
+            State::Critical => "critical",
+            State::Muted => "muted",
+        }
+    }
+}
+
+/// 舵机总线这块面板的**判据**：汇总 → (状态, 一句话)。
+///
+/// ⭐⭐ 抽成纯函数是为了**能在宿主机上测**（`cargo test`，不上板）。
+///    这也是"契约"那套设计的关键一条：**契约只解决"怎么描述"，
+///    "怎么判"必须留在懂它、而且能单测的地方** —— 不搬进配置文件。
+fn servo_panel_verdict(asked: usize, found: usize, volts: &[u8], max_temp: u8, bad: usize) -> (State, String) {
+    if asked == 0 {
+        return (State::Muted, "没问任何设备".into());
+    }
+    let vmin = volts.iter().min().copied().unwrap_or(0);
+    let vmax = volts.iter().max().copied().unwrap_or(0);
+    let missing = asked - found;
+    if missing > 0 {
+        (State::Critical, format!("{found}/{asked} 在 —— 缺 {missing} 台"))
+    } else if bad > 0 {
+        (State::Warning, format!("{found}/{asked} 在 · {bad} 台报状态位"))
+    } else if vmin > 0 && vmin < 60 {
+        // ⚠️ 4.0–8.4 V 是这颗 HD1910 的固件窗口（EEPROM 里读出来的）；低于 6.0 V 该警觉
+        (State::Warning, format!("{found}/{asked} 在 · 电压偏低 {:.1} V", vmin as f64 / 10.0))
+    } else {
+        (
+            State::Good,
+            format!(
+                "{found}/{asked} 在 · {:.1}–{:.1} V · 最高 {max_temp} °C",
+                vmin as f64 / 10.0,
+                vmax as f64 / 10.0
+            ),
+        )
+    }
+}
+
+/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。
+///
+/// ⭐⭐ 这是"模块自描述"那一侧的样板：
+///   判据在**这里**（Rust，有测试），webd 那边**一行硬件知识都没有** ——
+///   它只会把 `group/title/state/summary/row/note` 渲染出来。
+///   于是"加一个模块"在 webd 那儿只需要**加一行注册**。
+fn do_panel(f: &mut std::fs::File, _dev: &str, _baud: &str, rest: &[String]) {
+    let ids: Vec<u8> = if rest.len() > 2 {
+        rest[2..].iter().filter_map(|s| s.parse().ok()).collect()
+    } else {
+        let mut v: Vec<u8> = (10..=14).collect();
+        v.extend(20..=24);
+        v.extend(30..=34);
+        v
+    };
+
+    let mut found = 0usize;
+    let mut volts: Vec<u8> = Vec::new();
+    let mut max_temp = 0u8;
+    let mut bad = 0usize;
+    let mut rows: Vec<String> = Vec::new();
+
+    for &id in &ids {
+        let pkt = read_packet(id, 0x38, 15);
+        match transact(f, &pkt, id, 2) {
+            Some((err, data)) => match servo_feedback(&data) {
+                Some(fb) => {
+                    found += 1;
+                    volts.push(fb.volt);
+                    max_temp = max_temp.max(fb.temp);
+                    if err != 0 {
+                        bad += 1;
+                    }
+                    let st = if err == 0 { "good" } else { "warning" };
+                    rows.push(format!(
+                        "row=ID {id}|pos {} · {:.1} V · {} °C|{st}",
+                        fb.pos,
+                        fb.volt as f64 / 10.0,
+                        fb.temp
+                    ));
+                }
+                None => {
+                    bad += 1;
+                    rows.push(format!("row=ID {id}|应答太短|warning"));
+                }
+            },
+            None => rows.push(format!("row=ID {id}|没应答|critical")),
+        }
+    }
+
+    let (state, summary) = servo_panel_verdict(ids.len(), found, &volts, max_temp, bad);
+    let max_temp_st = if max_temp >= 60 { "warning" } else { "good" };
+    let vmin = volts.iter().min().copied().unwrap_or(0);
+    let vmax = volts.iter().max().copied().unwrap_or(0);
+
+    println!("group=bus");
+    println!("title=舵机总线");
+    println!("bus=ttyS2");
+    println!("state={}", state.cls());
+    println!("summary={summary}");
+    println!(
+        "row=在 / 问|{}/{}|{}",
+        found,
+        ids.len(),
+        if found == ids.len() { "good" } else { "critical" }
+    );
+    println!(
+        "row=电压|{}",
+        if volts.is_empty() {
+            "—".to_string()
+        } else {
+            format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
+        }
+    );
+    println!("row=最高温度|{max_temp} °C|{max_temp_st}");
+    for r in rows {
+        println!("{r}");
+    }
+    println!("note=读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线");
+}
+
 /// `scan`：把总线上的设备**逐个读一遍**，一台一行（给 `busd` 用）。
 ///
 /// ⭐⭐ **不用先 PING** —— **能读出反馈本身就是"它在"的证明**。
@@ -521,7 +658,7 @@ fn main() {
 
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
-        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" => (sub, &args[2..]),
+        "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -559,6 +696,7 @@ fn main() {
         "imu" => do_imu(&mut f, &dev, &baud, rest),
         "scan" => do_scan(&mut f, &dev, &baud, rest),
         "nudge" => do_nudge(&mut f, &dev, &baud, rest),
+        "panel" => do_panel(&mut f, &dev, &baud, rest),
         _ => do_ping(&mut f, &dev, &baud, rest),
     }
 }
@@ -991,7 +1129,7 @@ mod tests {
     /// 写测试只能落在 RAM 区：EEPROM 里有 ID（地址 5）和波特率（地址 6），
     /// 写错了那台舵机就从总线上消失 —— 而机器现在不在用户身边。
     #[test]
-    fn poke_拒绝_EEPROM_区() {
+    fn poke_拒绝_eeprom_区() {
         assert!(poke_guard(0x05).is_err(), "ID 寄存器（5）必须被拒");
         assert!(poke_guard(0x06).is_err(), "波特率寄存器（6）必须被拒");
         assert!(poke_guard(0x03).is_err(), "型号寄存器（3）必须被拒");
@@ -1094,6 +1232,46 @@ mod tests {
         let imu = BodyImu { gyro: [-28.0 * GYRO_RAD_PER_LSB, 0.0, 0.0], quat_xyz: [0.0; 3] };
         let dps = imu.gyro[0].abs() * 180.0 / std::f64::consts::PI;
         assert!(dps < 1.0, "静止读数应该远小于 1 °/s，实际 {dps}");
+    }
+
+    // ── 面板判据（契约那一侧的样板）────────────────────────────────
+    #[test]
+    fn 舵机面板判据_缺一台就是故障() {
+        // ⭐ 少报一台比多报一台危险得多 —— 缺一台必须落到 Critical
+        let (st, s) = servo_panel_verdict(15, 14, &[75, 75, 74], 28, 0);
+        assert_eq!(st, State::Critical);
+        assert!(s.contains("缺 1 台"), "{s}");
+        // 全在、没状态位、电压正常 → 好
+        let (st, s) = servo_panel_verdict(10, 10, &[75, 74, 76], 27, 0);
+        assert_eq!(st, State::Good);
+        assert!(s.contains("10/10 在"), "{s}");
+        // 有状态位 → 警告（不是故障）
+        let (st, _) = servo_panel_verdict(10, 10, &[75], 27, 1);
+        assert_eq!(st, State::Warning);
+        // 电压偏低 → 警告（4.0–8.4 V 是这颗的固件窗口，低于 6.0 V 要警觉）
+        let (st, s) = servo_panel_verdict(10, 10, &[58], 27, 0);
+        assert_eq!(st, State::Warning);
+        assert!(s.contains("电压偏低"), "{s}");
+        // 一台都没问 → 未接入（⚠️ 不能报"正常"）
+        let (st, _) = servo_panel_verdict(0, 0, &[], 0, 0);
+        assert_eq!(st, State::Muted);
+        // ⚠️ 温度高只影响那一行，不改整块的状态（现在没做 —— 但别让它悄悄变）
+        let (st, _) = servo_panel_verdict(10, 10, &[75], 65, 0);
+        assert_eq!(st, State::Good);
+    }
+
+    #[test]
+    fn 面板契约的取值和_webd_那边是同一套词() {
+        // ⭐ 两边共用的词汇表 —— 改这里就要改 webd 的 state_from_str
+        for (s, want) in [
+            (State::Good, "good"),
+            (State::Warning, "warning"),
+            (State::Serious, "serious"),
+            (State::Critical, "critical"),
+            (State::Muted, "muted"),
+        ] {
+            assert_eq!(s.cls(), want);
+        }
     }
 
     #[test]

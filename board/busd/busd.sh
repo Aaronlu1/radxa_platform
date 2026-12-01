@@ -35,7 +35,7 @@ OUT="${BUS_OUT:-/run/busd/imu.txt}"
 # ⭐ 舵机是**同一根总线上的邻居** —— 既然 busd 已经在读这条线，就顺手把它们也读上。
 #    ⚠️ 但**不能跟 IMU 一样 5 Hz**：15 台舵机读一轮是 15 次事务，
 #    半双工线上这就是在跟别人抢带宽。所以**每 N 个循环扫一次**（默认 0.5 Hz）。
-SERVOS="${BUS_SERVOS:-/run/busd/servos.txt}"
+PANEL="${BUS_PANEL:-/run/busd/servo-panel}"
 SCAN_EVERY="${BUS_SCAN_EVERY:-10}"
 # ⭐ **这台机器现在应该有哪些舵机** —— 是【配置事实】，不是代码事实。
 #   默认是这块 HAT 全套 15 个（10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）。
@@ -75,11 +75,13 @@ while :; do
     # ── 每 SCAN_EVERY 个循环扫一次舵机（默认 0.5 Hz）──
     n=$((n + 1))
     if [ $((n % SCAN_EVERY)) -eq 0 ]; then
-        # ⚠️ 扫不到就【保留上一次】—— 和 IMU 那边一个规矩：
-        #    一次读不到不代表设备不在（总线上会撞、会超时）。ts 会变旧，页面据此显示新鲜度。
-        out="$("$SP" scan "$DEV" "$BAUD" $IDS 2>/dev/null || true)"
+        # ⭐⭐ 现在拿的是**面板契约**（不是原始扫描结果）：
+        #    `servoprobe panel` 里既有判据（Rust，有测试）又负责排版成契约，
+        #    所以 **webd 那边一行舵机知识都没有** —— 它只会渲染。
+        #    ⚠️ 读不到就【保留上一次】—— 一次读不到不代表设备不在（总线上会撞、会超时）。
+        out="$("$SP" panel "$DEV" "$BAUD" $IDS 2>/dev/null || true)"
         if [ -n "$out" ]; then
-            printf '%s\n' "$out" > "$SERVOS.tmp" && mv "$SERVOS.tmp" "$SERVOS"
+            printf '%s\n' "$out" > "$PANEL.tmp" && mv "$PANEL.tmp" "$PANEL"
         fi
     fi
 

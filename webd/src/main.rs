@@ -68,9 +68,10 @@ const CAM_FLAT_VAR: f64 = 25.0;
 ///    **只读文件、不碰设备、不起子进程** —— 这条线没破。
 const BUS_IMU_FILE: &str = "/run/busd/imu.txt";
 
-/// 舵机扫描结果（busd 写的）。⭐ 舵机和机身 IMU **同一条总线** ——
-/// 既然 busd 已经在读这条线了，就顺手把 15 台舵机也读上（低频率，别抢带宽）。
-const SERVOS_FILE: &str = "/run/busd/servos.txt";
+/// ⭐ 舵机总线的**契约文件**（busd 写的，内容是 `servoprobe panel` 的输出）。
+/// 它和上面那些"原始数据文件"不是一回事：**它已经是一块描述好的面板了** ——
+/// 判据在 `servoprobe`（Rust，有测试），webd 这边**一行硬件知识都没有**。
+const SERVO_PANEL_FILE: &str = "/run/busd/servo-panel";
 /// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
@@ -1075,7 +1076,9 @@ impl Row {
 ///     `return false` 把浏览器导航拦住了，URL 的内容被 fetch 下来**直接丢掉**，
 ///     表现就是**点了没反应、文件也下不来**。**"动作"和"下载"不是一回事。**
 struct Action {
-    label: &'static str,
+    /// ⚠️ `String` 不是 `&'static str` —— 契约里的按钮标签是读出来的
+    ///    （我刚在这里写过 `Box::leak`，那正是前面警告过的"每刷新漏一批内存"。）
+    label: String,
     href: String,
     on: bool,
     nav: bool,
@@ -1125,10 +1128,12 @@ impl Group {
 struct Panel {
     /// ⭐ 它属于哪个子菜单 —— 见 `Group` 的注释
     group: Group,
-    title: &'static str,
+    /// ⚠️ 都是 `String` 不是 `&'static str`：**契约是从文件里读出来的**
+    ///    （和 `Row.label` 同一个教训 —— 算出来的字符串塞不进 &'static，
+    ///      早先为此用过 `Box::leak`，那是每刷新一次漏一批）。
+    title: String,
     /// 它挂在哪条总线上 —— ⭐ 分组按**总线**，因为调硬件就是总线视角
-    ///（"这条线上还有谁在说话"/"谁占着它"）
-    bus: &'static str,
+    bus: String,
     state: State,
     /// ⭐ 工作模式那一行显示的东西：**一个关键数**（不是全部）
     summary: String,
@@ -1137,7 +1142,175 @@ struct Panel {
     /// 特殊可视化（ToF 的 8×8 热图、电平条）—— 一般面板没有
     body: Option<String>,
     /// ⛔ 最多一行，只写"怎么判断对不对"
-    note: Option<&'static str>,
+    note: Option<String>,
+}
+
+// ══════════════════════════════════════════════════════════════
+// 模块契约：**模块自描述自己那一块**
+//
+// ⭐ 为什么要有它：以前每加一个模块，webd 里要加三处（解析器 + 面板函数 + 注册），
+//    构建侧还有四五处 —— **一共八处**。契约把这件电压成
+//    「**模块自己把面板描述出来**」，webd 只负责取文件 → 解析 → 渲染：
+//
+//        group=bus                       ← 归哪个子菜单
+//        title=舵机总线
+//        bus=ttyS2
+//        state=good                      ← 判据的结果（**谁懂谁判**）
+//        summary=10/10 在 · 7.3–7.5 V    ← 工作模式那一行
+//        row=在 / 问|10/10|good           ← 标签|值[|状态]
+//        row=ID 20|pos 2128 · 7.5 V|good
+//        note=读得到反馈 = 它在           ← 最多一行
+//        action=📷 抓一帧|cmd:snap        ← 标签|href[|off]
+//        body=image:/run/camd/frame.nv12  ← 特殊可视化（webd 负责变成图）
+//
+// ⚠️⚠️ **三条规矩，都是踩出来的**：
+//  ① **契约只解决"怎么描述"，不解决"怎么判"。**
+//     判据留在**懂它、而且能单测**的地方：`|g|≈9.8` 那种仍在 Rust 里（servoprobe / 下面的 panel_*），
+//     有测试护着。⛔ **不要**把判据搬进配置文件 —— 那会把可测的东西变成不可测的，
+//     是拿正确性换整洁。
+//  ② 分隔符是 `|`，**值里不许出现 `|` 或换行**（不做转义：这是内部契约，
+//     不是给人手写的；真撞上就在产出侧改掉那个值）。
+//  ③ 缺 `title` 或没有 `state` → **整块丢掉**。宁可这块不显示，
+//     也不要渲染一个半截的面板 —— 「看着有数、其实缺一半」是最坏的那种假象。
+// ══════════════════════════════════════════════════════════════
+
+fn contract_parse(text: &str) -> Option<Panel> {
+    let mut p = Panel {
+        group: Group::Soc,
+        title: String::new(),
+        bus: String::new(),
+        state: State::Muted, // 没有 state 就保持 Muted，下面会据此拒绝
+        summary: String::new(),
+        rows: Vec::new(),
+        actions: Vec::new(),
+        body: None,
+        note: None,
+    };
+    let mut has_state = false;
+    let mut has_title = false;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, v) = match line.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let v = v.trim();
+        match k {
+            "group" => p.group = Group::from_key(v),
+            "title" => {
+                p.title = v.to_string();
+                has_title = true;
+            }
+            "bus" => p.bus = v.to_string(),
+            "state" => {
+                p.state = state_from_str(v);
+                has_state = true;
+            }
+            "summary" => p.summary = v.to_string(),
+            "note" => p.note = Some(v.to_string()),
+            "row" => {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() >= 2 {
+                    let mut r = Row::new(f[0].to_string(), f[1].to_string());
+                    if let Some(s) = f.get(2) {
+                        r = r.st(State::Muted); // 占位，下面按字符串覆盖
+                        r.state = Some(state_from_str(s));
+                    }
+                    p.rows.push(r);
+                }
+            }
+            "action" => {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() >= 2 {
+                    // ⚠️ 默认 `nav: false`（动作类）—— 导航/下载类要显式写 `|nav`
+                    let on = f.get(2).map(|x| *x != "off").unwrap_or(true);
+                    let nav = f.get(3).map(|x| *x == "nav").unwrap_or(false);
+                    p.actions.push(Action {
+                        label: f[0].to_string(),
+                        href: f[1].to_string(),
+                        on,
+                        nav,
+                    });
+                }
+            }
+            "body" => {
+                // `body=image:<NV12 路径>|<宽>|<高>` —— ⚠️ **尺寸写在契约里**，
+                // 不让 webd 去猜（隐式耦合是以后最难看的那种 bug）
+                if let Some(rest) = v.strip_prefix("image:") {
+                    let f: Vec<&str> = rest.split('|').collect();
+                    if f.len() >= 3 {
+                        if let (Ok(w), Ok(h)) = (f[1].parse(), f[2].parse()) {
+                            p.body = nv12_to_data_uri(f[0], w, h);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_title || !has_state {
+        return None;
+    }
+    if p.bus.is_empty() {
+        p.bus = "—".into();
+    }
+    Some(p)
+}
+
+fn state_from_str(s: &str) -> State {
+    match s.trim() {
+        "good" => State::Good,
+        "warning" => State::Warning,
+        "serious" => State::Serious,
+        "critical" => State::Critical,
+        "busy" => State::Busy,
+        _ => State::Muted,
+    }
+}
+
+/// 契约文件读不到时给的那一块：**如实说"没数据"**，而不是让页面空一格。
+fn missing_panel(path: &str) -> Panel {
+    Panel {
+        group: Group::Bus,
+        title: format!("（{path}）"),
+        bus: "—".into(),
+        state: State::Muted,
+        summary: "无数据".into(),
+        rows: vec![Row::new("契约文件", "读不到".to_string()).st(State::Muted)],
+        actions: vec![],
+        body: None,
+        note: Some("写它的那个守护起了吗？".into()),
+    }
+}
+
+/// ⭐⭐ **注册表**：加一个模块 = 在这里加一行。
+///
+/// 两种来源，区别在**判据在谁手里**：
+///  · `Builtin`  —— webd 自己读平台数据 + 判（判据在 Rust 里，能单测）
+///  · `Contract` —— 模块自描述（判据在模块自己那边，webd **一行都不用懂**）
+///
+/// ⚠️ 刻意**没有**做成"配置驱动的规则语言"：判据必须待在一个能单测的地方。
+const PROVIDERS: &[Source] = &[
+    Source::Builtin(panel_soc),
+    Source::Builtin(panel_accel),
+    Source::Builtin(panel_audio),
+    Source::Builtin(panel_camera),
+    Source::Builtin(panel_head_imu),
+    Source::Builtin(panel_tof),
+    Source::Builtin(panel_body_imu),
+    // ⭐ 舵机总线已经是"自描述"的了：判据在 `servoprobe panel`（Rust，有测试），
+    //    busd 把它的输出写进这个文件 —— **webd 这边一行硬件知识都没有**。
+    Source::Contract(SERVO_PANEL_FILE),
+];
+
+enum Source {
+    Builtin(fn() -> Panel),
+    Contract(&'static str),
 }
 
 /// 加速度计合模长 → (状态, 说明)。⭐ 判据是"有已知答案"的：静止必须是 9.8。
@@ -1175,8 +1348,8 @@ fn panel_soc() -> Panel {
     };
     Panel {
         group: Group::Soc,
-        title: "SoC 本体",
-        bus: "SoC",
+        title: "SoC 本体".into(),
+        bus: "SoC".into(),
         state: temp_state.worst(mem_state),
         summary: format!("{temp_txt} · 内存 {mem_pct}%"),
         rows: vec![
@@ -1214,8 +1387,8 @@ fn panel_accel() -> Panel {
     }
     Panel {
         group: Group::Soc,
-        title: "加速器",
-        bus: "SoC",
+        title: "加速器".into(),
+        bus: "SoC".into(),
         state: if miss == 0 { State::Good } else { State::Serious },
         summary: if miss == 0 {
             "节点齐".into()
@@ -1225,7 +1398,7 @@ fn panel_accel() -> Panel {
         rows,
         actions: vec![],
         body: None,
-        note: Some("只看节点在不在 —— ⚠️ 节点在 ≠ 真能跑"),
+        note: Some("只看节点在不在 —— ⚠️ 节点在 ≠ 真能跑".into()),
     }
 }
 
@@ -1281,19 +1454,19 @@ fn panel_audio() -> Panel {
     });
     Panel {
         group: Group::Hat,
-        title: "音频（codec · mic · 喇叭）",
-        bus: "i2c-3",
+        title: "音频（codec · mic · 喇叭）".into(),
+        bus: "i2c-3".into(),
         state,
         summary,
         rows,
         actions: vec![
-            Action { label: "🎙 录音 5 秒", href: "/rec".into(), on: !busy, nav: false },
-            Action { label: "🔊 回放", href: "/play".into(), on: !busy && has_wav, nav: false },
+            Action { label: "🎙 录音 5 秒".into(), href: "/rec".into(), on: !busy, nav: false },
+            Action { label: "🔊 回放".into(), href: "/play".into(), on: !busy && has_wav, nav: false },
             // ⭐ nav: true —— 这是**下载**，必须让浏览器自己去取，不能 fetch 完丢掉
-            Action { label: "⬇ 下载录音", href: "/rec.wav".into(), on: has_wav, nav: true },
+            Action { label: "⬇ 下载录音".into(), href: "/rec.wav".into(), on: has_wav, nav: true },
         ],
         body: meter,
-        note: Some("👋 拍一下手 —— 这一行要跳；下载来的 WAV 能在你电脑上听"),
+        note: Some("👋 拍一下手 —— 这一行要跳；下载来的 WAV 能在你电脑上听".into()),
     }
 }
 
@@ -1349,14 +1522,14 @@ fn panel_head_imu() -> Panel {
     };
     Panel {
         group: Group::Hat,
-        title: "头部 IMU（BMI088）",
-        bus: "i2c-3",
+        title: "头部 IMU（BMI088）".into(),
+        bus: "i2c-3".into(),
         state,
         summary,
         rows,
         actions: vec![],
         body: None,
-        note: Some("判据：|g| 怎么翻都该 ≈9.8；|ω| 静止该 ≈0（动了才不为 0）"),
+        note: Some("判据：|g| 怎么翻都该 ≈9.8；|ω| 静止该 ≈0（动了才不为 0）".into()),
     }
 }
 
@@ -1364,25 +1537,25 @@ fn panel_tof() -> Panel {
     match tof_read() {
         TofState::Missing => Panel {
             group: Group::Hat,
-            title: "ToF（VL53L5CX）",
-            bus: "i2c-3",
+            title: "ToF（VL53L5CX）".into(),
+            bus: "i2c-3".into(),
             state: State::Muted,
             summary: "无数据".into(),
             rows: vec![],
             actions: vec![],
             body: None,
-            note: Some("tofd 起了吗？（systemctl status tofd）"),
+            note: Some("tofd 起了吗？（systemctl status tofd）".into()),
         },
         TofState::Err(e) => Panel {
             group: Group::Hat,
-            title: "ToF（VL53L5CX）",
-            bus: "i2c-3",
+            title: "ToF（VL53L5CX）".into(),
+            bus: "i2c-3".into(),
             state: State::Critical,
             summary: e.clone(),
             rows: vec![Row::new("错误", e).st(State::Critical)],
             actions: vec![],
             body: None,
-            note: Some("i2c3 的引脚复用换过来了吗？（架构 F.9）"),
+            note: Some("i2c3 的引脚复用换过来了吗？（架构 F.9）".into()),
         },
         TofState::Ok(f) => {
             let mut g = String::new();
@@ -1406,8 +1579,8 @@ fn panel_tof() -> Panel {
             let state = if f.valid == 0 { State::Warning } else { State::Good };
             Panel {
                 group: Group::Hat,
-                title: "ToF（VL53L5CX）",
-                bus: "i2c-3",
+                title: "ToF（VL53L5CX）".into(),
+                bus: "i2c-3".into(),
                 state,
                 summary: format!("最近 {} mm", f.min_mm),
                 rows: vec![
@@ -1417,7 +1590,7 @@ fn panel_tof() -> Panel {
                 ],
                 actions: vec![],
                 body: Some(g),
-                note: Some("手移近 → 格子变亮、数字变小（有方向性才算证明）"),
+                note: Some("手移近 → 格子变亮、数字变小（有方向性才算证明）".into()),
             }
         }
     }
@@ -1432,14 +1605,14 @@ fn panel_body_imu() -> Panel {
         None => {
             return Panel {
                 group: Group::Bus,
-                title: "机身 IMU（总线 ID 200）",
-                bus: "ttyS2",
+                title: "机身 IMU（总线 ID 200）".into(),
+                bus: "ttyS2".into(),
                 state: State::Muted,
                 summary: "无数据".into(),
                 rows: vec![],
                 actions: vec![],
                 body: None,
-                note: Some("busd 起了吗？（systemctl status busd）"),
+                note: Some("busd 起了吗？（systemctl status busd）".into()),
             }
         }
         Some(s) => s,
@@ -1447,8 +1620,8 @@ fn panel_body_imu() -> Panel {
     if !s.ok {
         return Panel {
             group: Group::Bus,
-            title: "机身 IMU（总线 ID 200）",
-            bus: "ttyS2",
+            title: "机身 IMU（总线 ID 200）".into(),
+            bus: "ttyS2".into(),
             state: State::Critical,
             summary: format!("没读到：{}", s.error),
             rows: vec![Row::new("错误", s.error.clone()).st(State::Critical)],
@@ -1476,8 +1649,8 @@ fn panel_body_imu() -> Panel {
 
     Panel {
         group: Group::Bus,
-        title: "机身 IMU（总线 ID 200）",
-        bus: "ttyS2",
+        title: "机身 IMU（总线 ID 200）".into(),
+        bus: "ttyS2".into(),
         state: gs.worst(ast),
         summary: format!("|ω| {mag:.1} °/s · |g| {gm:.3}"),
         rows: vec![
@@ -1493,7 +1666,7 @@ fn panel_body_imu() -> Panel {
         ],
         actions: vec![],
         body: None,
-        note: Some("⭐ 这块才是【躯干】姿态；头部那块测的是【头】（会跟脖子转）"),
+        note: Some("⭐ 这块才是【躯干】姿态；头部那块测的是【头】（会跟脖子转）".into()),
     }
 }
 
@@ -1687,28 +1860,40 @@ fn cam_status_parse(line: &str) -> Option<CamStatus> {
 ///    不缓存的话每次都白读 460 KB 再 base64 一遍。
 /// ⚠️ 用 `Mutex<Option<…>>` 而不是每帧重算：这是唯一一块**要跨请求记住**的状态，
 ///    而且它只是缓存，**锁的粒度小、丢了也不影响正确性**（大不了重算）。
-fn cam_data_uri(ts: i64, w: usize, h: usize) -> Option<String> {
-    static CACHE: std::sync::Mutex<Option<(i64, String)>> = std::sync::Mutex::new(None);
+fn nv12_to_data_uri(path: &str, w: usize, h: usize) -> Option<String> {
+    // ⭐ 缓存按 **(路径, mtime)** —— 帧没换就不用重新读盘 + 编码。
+    //    以前是按"帧时间戳"缓存；改成 mtime 之后**任何 NV12 文件都能用同一个函数**
+    //    （契约里 `body=image:…` 就是走这条路）。
+    let key = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    static CACHE: std::sync::Mutex<Option<(String, i64, String)>> = std::sync::Mutex::new(None);
     {
         let g = CACHE.lock().ok()?;
-        if let Some((cached_ts, uri)) = g.as_ref() {
-            if *cached_ts == ts {
+        if let Some((cached_path, cached_key, uri)) = g.as_ref() {
+            if cached_path == path && *cached_key == key {
                 return Some(uri.clone());
             }
         }
     }
-    let frame = fs::read(CAM_FRAME).ok()?;
+    let frame = fs::read(path).ok()?;
     if frame.len() < w * h {
         return None;
     }
     let (small, nw, nh) = half_scale(&frame[..w * h], w, h);
     let bmp = nv12_y_to_bmp(&small, nw, nh);
     let uri = format!(
-        "<img class=\"cam\" src=\"data:image/bmp;base64,{}\" alt=\"摄像头抓的一帧（灰度，已提亮）\">",
+        "<img class=\"cam\" src=\"data:image/bmp;base64,{}\" alt=\"抓的一帧（灰度，已提亮）\">",
         b64_encode(&bmp)
     );
     if let Ok(mut g) = CACHE.lock() {
-        *g = Some((ts, uri.clone()));
+        *g = Some((path.to_string(), key, uri.clone()));
     }
     Some(uri)
 }
@@ -1798,189 +1983,43 @@ fn panel_camera() -> Panel {
     //   代价是 HTML 变大：所以图**抽成一半**（640→320）≈ 77 KB → base64 约 103 KB。
     //   ⭐ 而且按帧的时间戳**缓存**：同一帧只编码一次，不是每次刷新都算。
     let body = match &st {
-        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => cam_data_uri(s.ts_ms, s.w, s.h),
+        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => nv12_to_data_uri(CAM_FRAME, s.w, s.h),
         _ => None,
     };
 
     Panel {
         group: Group::Hat,
-        title: "摄像头（imx219 + ISP）",
-        bus: "i2c-2",
+        title: "摄像头（imx219 + ISP）".into(),
+        bus: "i2c-2".into(),
         state,
         summary,
         rows,
         actions: vec![Action {
-            label: "📷 抓一帧",
+            label: "📷 抓一帧".into(),
             href: "/cam".into(),
             on: st.as_ref().map(|s| s.state != "capturing").unwrap_or(true),
             nav: false,
         }],
         body,
-        note: Some("软件 AE 目标亮度 90；出图另做对比度拉伸（暗场景兜底）"),
+        note: Some("软件 AE 目标亮度 90；出图另做对比度拉伸（暗场景兜底）".into()),
     }
 }
 
-/// 一台舵机的一行实测。
-struct ServoRow {
-    id: u8,
-    present: bool,
-    pos: u16,
-    /// 0.1 V
-    volt: u8,
-    temp: u8,
-    status: u8,
-}
-
-/// 解析 busd 写的舵机扫描结果。第一行是汇总，后面每台一行：
-///   ts=<毫秒> asked=<问了> found=<答了>
-///   d=<ID> pos=<计数> volt=<0.1V> temp=<°C> status=<0x..>
-///   d=<ID> present=0                       ← 没应答
-fn servos_parse(text: &str) -> (i64, u32, u32, Vec<ServoRow>) {
-    let mut ts = 0i64;
-    let mut asked = 0u32;
-    let mut found = 0u32;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut kv = std::collections::HashMap::new();
-        for tok in line.split_whitespace() {
-            if let Some((k, v)) = tok.split_once('=') {
-                kv.insert(k, v);
-            }
-        }
-        if let Some(d) = kv.get("d") {
-            let id: u8 = d.parse().unwrap_or(0);
-            let present = kv.get("present").map(|v| *v != "0").unwrap_or(true);
-            out.push(ServoRow {
-                id,
-                present,
-                pos: kv.get("pos").and_then(|v| v.parse().ok()).unwrap_or(0),
-                volt: kv.get("volt").and_then(|v| v.parse().ok()).unwrap_or(0),
-                temp: kv.get("temp").and_then(|v| v.parse().ok()).unwrap_or(0),
-                status: kv
-                    .get("status")
-                    .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-                    .unwrap_or(0),
-            });
-        } else {
-            ts = kv.get("ts").and_then(|v| v.parse().ok()).unwrap_or(ts);
-            asked = kv.get("asked").and_then(|v| v.parse().ok()).unwrap_or(asked);
-            found = kv.get("found").and_then(|v| v.parse().ok()).unwrap_or(found);
-        }
-    }
-    (ts, asked, found, out)
-}
-
-fn panel_servo_bus() -> Panel {
-    let text = fs::read_to_string(SERVOS_FILE).ok();
-    let parsed = text.as_deref().map(servos_parse);
-    let (ts, asked, found, rows_raw) = match parsed {
-        Some(v) => v,
-        None => {
-            return Panel {
-                group: Group::Bus,
-                title: "舵机总线",
-                bus: "ttyS2",
-                state: State::Muted,
-                summary: "无数据".into(),
-                rows: vec![],
-                actions: vec![],
-                body: None,
-                note: Some("busd 起了吗？（systemctl status busd）"),
-            }
-        }
-    };
-
-    let present: Vec<&ServoRow> = rows_raw.iter().filter(|r| r.present).collect();
-    let volts: Vec<u8> = present.iter().map(|r| r.volt).collect();
-    let max_temp = present.iter().map(|r| r.temp).max().unwrap_or(0);
-    let vmin = volts.iter().min().copied().unwrap_or(0);
-    let vmax = volts.iter().max().copied().unwrap_or(0);
-    let bad: Vec<&ServoRow> = present.iter().copied().filter(|r| r.status != 0).collect();
-
-    let missing = asked.saturating_sub(found);
-    let (state, summary) = if asked == 0 {
-        (State::Muted, "无数据".into())
-    } else if missing > 0 {
-        (
-            State::Critical,
-            format!("{found}/{asked} 在 —— 缺 {missing} 台"),
-        )
-    } else if !bad.is_empty() {
-        (
-            State::Warning,
-            format!("{found}/{asked} 在 · {} 台报状态位", bad.len()),
-        )
-    } else if vmin > 0 && vmin < 60 {
-        // ⚠️ 4.0–8.4 V 是这颗 HD1910 的固件窗口（EEPROM 里读出来的）—— 低于 6.0 V 就该警觉
-        (State::Warning, format!("{found}/{asked} 在 · 电压偏低 {:.1} V", vmin as f64 / 10.0))
-    } else {
-        (
-            State::Good,
-            format!(
-                "{found}/{asked} 在 · {:.1}–{:.1} V · 最高 {max_temp} °C",
-                vmin as f64 / 10.0,
-                vmax as f64 / 10.0
-            ),
-        )
-    };
-
-    // 调试模式：**每台一行** —— 调试平台就该能一台一台看
-    let mut rows = vec![
-        Row::new("在 / 问", format!("{found}/{asked}"))
-            .st(if missing == 0 { State::Good } else { State::Critical }),
-        Row::new(
-            "电压",
-            if present.is_empty() {
-                "—".into()
-            } else {
-                format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
-            },
-        ),
-        Row::new("最高温度", format!("{max_temp} °C"))
-            .st(if max_temp >= 60 { State::Warning } else { State::Good }),
-        Row::new("数据新鲜度", ago_text(ts, now_ms())),
-    ];
-    for r in &rows_raw {
-        let label = format!("ID {}", r.id);
-        if !r.present {
-            rows.push(Row::new(label, "没应答".into()).st(State::Critical));
-            continue;
-        }
-        rows.push(
-            Row::new(
-                label,
-                format!("pos {} · {:.1} V · {} °C", r.pos, r.volt as f64 / 10.0, r.temp),
-            )
-            .st(if r.status == 0 { State::Good } else { State::Warning }),
-        );
-    }
-
-    Panel {
-        // ⚠️ 标题里**不写台数** —— 台数是会变的（拆了一条腿就少 5 台），
-        //    写死就会撒谎。台数在 summary 里（"10/10 在"），那个是**实测**的。
-        group: Group::Bus,
-        title: "舵机总线",
-        bus: "ttyS2",
-        state,
-        summary,
-        rows,
-        actions: vec![],
-        body: None,
-        note: Some("读得到反馈 = 它在（不用先 ping）；15 台和机身 IMU 同一条线"),
-    }
-}
-
+/// ⭐ **加一个模块 = 在 PROVIDERS 里加一行**（见那里的注释）。
+/// 这里只是"把那张表跑一遍"，不再有模块名字。
 fn build_panels() -> Vec<Panel> {
-    vec![
-        panel_soc(),
-        panel_accel(),
-        panel_audio(),
-        panel_camera(),
-        panel_head_imu(),
-        panel_tof(),
-        panel_body_imu(),
-        panel_servo_bus(),
-    ]
+    PROVIDERS
+        .iter()
+        .filter_map(|src| match src {
+            Source::Builtin(f) => Some(f()),
+            Source::Contract(path) => Some(
+                fs::read_to_string(path)
+                    .ok()
+                    .and_then(|t| contract_parse(&t))
+                    .unwrap_or_else(|| missing_panel(path)),
+            ),
+        })
+        .collect()
 }
 
 // ── 渲染器 ──────────────────────────────────────────────────────
@@ -2209,7 +2248,7 @@ fn render_work_rows() -> String {
              </div>",
             cls = p.state.cls(),
             ic = p.state.icon(),
-            title = html_escape(p.title),
+            title = html_escape(&p.title),
             bus = p.bus,
             stext = p.state.text(),
             val = html_escape(&p.summary),
@@ -2322,7 +2361,7 @@ fn render_debug_cards(g: Group) -> String {
             format!("<div class=\"acts\">{acts}</div>")
         };
         let body = p.body.clone().unwrap_or_default();
-        let note = match p.note {
+        let note = match &p.note {
             Some(n) => format!("<p class=\"cnote\">{}</p>", html_escape(n)),
             None => String::new(),
         };
@@ -2337,7 +2376,7 @@ fn render_debug_cards(g: Group) -> String {
              </section>\n",
             cls = p.state.cls(),
             ic = p.state.icon(),
-            title = html_escape(p.title),
+            title = html_escape(&p.title),
             bus = p.bus,
             stext = p.state.text(),
         ));
@@ -2681,43 +2720,13 @@ mod tests {
             assert!(!p.summary.is_empty(), "{} 没有工作模式的关键数", p.title);
         }
         // ⭐ 这几块必须都在（"全面"）—— 少一块就是覆盖有洞
-        let titles: Vec<&str> = panels.iter().map(|p| p.title).collect();
+        let titles: Vec<&str> = panels.iter().map(|p| p.title.as_str()).collect();
         for want in ["SoC", "加速器", "音频", "头部 IMU", "ToF", "机身 IMU", "舵机"] {
             assert!(
                 titles.iter().any(|t| t.contains(want)),
                 "面板里少了「{want}」：{titles:?}"
             );
         }
-    }
-
-    #[test]
-    fn 解析舵机扫描结果() {
-        let t = "ts=1796055000000 asked=3 found=2\n\
-                 d=10 pos=1474 volt=75 temp=30 status=0x08\n\
-                 d=11 pos=2000 volt=74 temp=29 status=0x00\n\
-                 d=12 present=0";
-        let (ts, asked, found, rows) = servos_parse(t);
-        assert_eq!(ts, 1796055000000);
-        assert_eq!((asked, found), (3, 2));
-        assert_eq!(rows.len(), 3);
-        assert!(rows[0].present);
-        assert_eq!(rows[0].pos, 1474);
-        assert_eq!(rows[0].volt, 75);
-        assert_eq!(rows[0].status, 0x08); // ⚠️ 状态位是十六进制
-        assert!(!rows[2].present, "present=0 要认成不在");
-        // ⚠️ 缺一台必须看得出来 —— 少报一台比多报一台危险得多
-        assert_eq!(asked - found, 1);
-    }
-
-    #[test]
-    fn 舵机扫描_空的和残缺的() {
-        let (ts, asked, found, rows) = servos_parse("");
-        assert_eq!((ts, asked, found), (0, 0, 0));
-        assert!(rows.is_empty());
-        // 只有汇总行、没有设备行：不能崩，也不能编出设备
-        let (_, asked, _, rows) = servos_parse("ts=1 asked=15 found=0");
-        assert_eq!(asked, 15);
-        assert!(rows.is_empty());
     }
 
     #[test]
@@ -2872,8 +2881,8 @@ mod tests {
     fn 假面板(g: Group, s: State) -> Panel {
         Panel {
             group: g,
-            title: "假面板",
-            bus: "x",
+            title: "假面板".into(),
+            bus: "x".into(),
             state: s,
             summary: "x".into(),
             rows: vec![],
@@ -2927,7 +2936,7 @@ mod tests {
         // ⛔ 硬规矩：note 最多一行、而且都不长 —— 上一版就是被写成了说明书。
         //    解释、原理、坑 —— 一律进 docs/。
         for p in &build_panels() {
-            if let Some(n) = p.note {
+            if let Some(n) = &p.note {
                 assert!(n.chars().count() <= 48, "{} 的说明太长了（{} 字）：{n}", p.title, n.chars().count());
                 assert!(!n.contains('\n'), "{} 的说明不能换行", p.title);
             }

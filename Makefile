@@ -1,0 +1,126 @@
+# radxa_platform —— **一个入口**
+#
+# ⭐ 为什么要有它：以前"编译 / 测 / 组镜像 / 部署"散在一堆 `deploy-*.sh` 和各自的 `cargo` 里，
+#    没有一个"总开关"。**这里只做编排** —— 每个目标就是一条命令，逻辑仍在各脚本里
+#    （所以改脚本不用改这里）。
+#
+# ⚠️ **凭据**：从 `cache/provision.env` 读（不进版本库）。
+#    Makefile 默认会**回显每一行命令** —— 所以带凭据的行前面都加了 `@`（不回显）。
+#    密码只在内存里传，不打印。
+#
+# 用法：`make` 或 `make help` 看全部。
+
+SHELL := /bin/bash
+ENVFILE := cache/provision.env
+# 板子地址：临时换板子用 `make deploy BOARD=192.168.1.50`
+BOARD ?=
+# ⚠️ 两件事分开：**编译时**要带 glibc 地板（.2.31），**产物目录**不带那个后缀
+#    （cargo-zigbuild 把 .2.31 当链接参数，不放进路径）—— 混了就会"编得出来但找不到文件"
+TARGET := aarch64-unknown-linux-gnu.2.31
+OUTDIR := aarch64-unknown-linux-gnu
+
+.DEFAULT_GOAL := help
+
+# 读凭据（**不回显**）；BOARD 没给就用 provision.env 里的 STATIC_IP
+define board_ip
+	@IP="$(BOARD)"; if [ -z "$$IP" ] && [ -f $(ENVFILE) ]; then \
+	   IP=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $$STATIC_IP); fi; \
+	 if [ -z "$$IP" ]; then echo "❌ 不知道板子地址：给 BOARD= 或用 $(ENVFILE)" >&2; exit 2; fi; \
+	 echo $$IP
+endef
+
+.PHONY: help check test build image deploy deploy-webd deploy-busd deploy-camd deploy-audio deploy-tof \
+        verify sim portability dissect profile clean
+
+help:  ## 显示所有命令
+	@echo "radxa_platform —— 命令一览"
+	@echo
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+	  | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+	@echo
+	@echo "  板子地址：默认从 $(ENVFILE) 取，临时换用 BOARD=<ip>"
+	@echo "  起点：docs/从0到1-构建文档.md"
+
+check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性（CI 跑的就是这个）
+	@echo "== 1/4 工具链自检 =="
+	@sh tools/selfcheck.sh
+	@echo
+	@echo "== 2/4 Rust 测试（宿主机，不上板）=="
+	@$(MAKE) --no-print-directory test
+	@echo
+	@echo "== 3/4 shell 脚本语法 =="
+	@bad=0; for f in $$(git ls-files '*.sh' '*.c' 2>/dev/null | grep -v '\.c$$'); do \
+	   if head -1 "$$f" | grep -q '^#!.*bash'; then bash -n "$$f" || bad=1; else sh -n "$$f" || bad=1; fi; \
+	 done; [ $$bad = 0 ] && echo "  全部语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
+	@echo
+	@echo "== 4/4 可移植性体检 =="
+	@sh tools/check-portability.sh | tail -12
+
+test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
+	@cd board/servoprobe && cargo test --quiet 2>&1 | tail -3
+	@cd board/webd && cargo test --quiet 2>&1 | tail -3
+
+build:  ## 交叉编译板上二进制（servoprobe / webd）
+	@echo "== servoprobe =="
+	@cd board/servoprobe && cargo zigbuild --release --target $(TARGET) 2>&1 | tail -1
+	@echo "== webd =="
+	@cd board/webd && cargo zigbuild --release --target $(TARGET) 2>&1 | tail -1
+	@ls -l board/servoprobe/target/$(OUTDIR)/release/servoprobe board/webd/target/$(OUTDIR)/release/webd
+
+image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
+	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"
+	@$(MAKE) --no-print-directory prebuilt
+	@sudo sh tools/make-image.sh
+
+prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
+	@install -m 755 board/webd/target/$(OUTDIR)/release/webd cache/prebuilt/webd
+	@install -m 755 board/servoprobe/target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
+	@echo "  已刷新：webd / servoprobe"
+
+deploy: deploy-webd deploy-busd deploy-camd deploy-audio verify  ## 部署全部并核验
+	@echo "✅ 全部部署完（tofd 只能在板上编，见 board/tof/deploy.sh）"
+
+deploy-webd:  ## 只部署网页控制台
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 cd board/webd && \
+	 scp -q target/$(OUTDIR)/release/webd $$USER_NAME@$$IP:/tmp/webd && \
+	 scp -q webd.service $$USER_NAME@$$IP:/tmp/webd.service && \
+	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD" < deploy.sh | tail -6
+
+deploy-busd:  ## 只部署总线守护（连 servoprobe 一起）
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 sh board/busd/deploy-busd.sh $$IP $$USER_NAME | tail -8
+
+deploy-camd:  ## 只部署摄像头守护
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 sh board/camd/deploy-camd.sh $$IP $$USER_NAME | tail -6
+
+deploy-audio:  ## 只部署声卡（audiod + mixer）
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 sh board/audio/deploy-audiod.sh $$IP $$USER_NAME | tail -8
+
+deploy-tof:  ## 部署 ToF 守护（⚠️ 二进制只能在板上编）
+	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 sh board/tof/deploy.sh $$IP
+
+verify:  ## 上板逐项核验（附录 B.2 那八项）
+	@IP="$(BOARD)"; if [ -z "$$IP" ] && [ -f $(ENVFILE) ]; then \
+	   IP=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $$STATIC_IP); fi; \
+	 sh tools/verify-board.sh $$IP
+
+sim:  ## 跑控制环仿真（倒立摆，见附录 C）
+	@cd sim && uv run python balance.py
+
+portability:  ## 可移植性体检：扫"可移植那一半"里写死的平台事实
+	@sh tools/check-portability.sh
+
+dissect:  ## 把一个 .img 逐块拆开看（用法：make dissect IMG=xxx.img）
+	@sh tools/dissect-image.sh $(IMG)
+
+profile:  ## 把 rootfs 提炼成可 diff 的画像（用法：make profile IMG=xxx.img）
+	@sh tools/profile-rootfs.sh $(IMG)
+
+clean:  ## 清掉编译产物（不碰 cache/ 里的大件）
+	@cd board/servoprobe && cargo clean
+	@cd board/webd && cargo clean
+	@echo "  已清"

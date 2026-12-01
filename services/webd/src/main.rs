@@ -83,17 +83,31 @@ const SERVO_PANEL_FILE: &str = "/run/robotd/servo-panel";
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;
 
-/// IMU（BMI088 加速度计）在 IIO 里的设备名。
+/// 读一条**机器特有的配置**。
 ///
-/// ⭐ 这个【不需要守护进程】—— IIO 把读数就放在 sysfs 里当普通文本文件，
+/// ⭐ 值来自 `board/machine.conf` 的环境变量列 —— 构建/部署时写成 systemd drop-in
+///    （`webd.service.d/machine.conf` 的 `Environment=`）。
+///
+/// ⚠️⚠️ **应用层不许写死硬件事实**（芯片型号、设备名、挂在哪条总线上）——
+///    那些是**这台机器**的事，归**配置层**。🧪 `tools/check-layers.sh` 会抓。
+///    要读就**在这儿读**；⚠️ 没配就**如实说"没配"**（`None`），
+///    **别编一个默认值** —— 编默认值等于把那条事实又写回代码里了。
+fn cfg(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// ⚠️ 这里原来有两个常量 `IMU_DEVICE_NAME = "bmi088-accel"` / `GYRO_DEVICE_NAME = "bmg160"`
+///    —— **2026-12-01 删了**，因为它们是**芯片型号**，不该住在应用层
+///    （🧪 `tools/check-layers.sh` 抓出来的越层：换个 IMU 就得改网页）。
+///
+/// ⭐ 现在改成**按 IIO 通道找**：`in_accel_*` 就是加速度计、`in_anglvel_*` 就是陀螺仪 ——
+///    那是 **IIO 标准**，跟芯片型号无关，而且设备**自己就在声明它是什么**。
+///    → 见 [`iio_find_in`]。芯片名不再由我们写死，而是**读它自报的 `name` 显示出来**。
+///
+/// ⭐ 另外：这个【不需要守护进程】—— IIO 把读数就放在 sysfs 里当普通文本文件，
 ///    直接读就行，不用像 ToF 那样单开一个进程去独占总线。
 ///    （原因：ToF 要灌固件、要先跑一段命令序列；加速度计只是几个寄存器，
 ///      内核驱动已经把它们映射成文件了。）
-const IMU_DEVICE_NAME: &str = "bmi088-accel";
-/// 陀螺仪那一半。⚠️ **名字不是 bmi088-gyro** —— BMI088 是【一颗封装里两颗芯】，
-/// 而它的陀螺仪和 Bosch 上一代 **BMG160 寄存器兼容**（chip id 都是 `0x0F`），
-/// 所以板上是**复用现成的 `bmg160` 驱动**认它，IIO 里的名字就叫 `bmg160`。
-const GYRO_DEVICE_NAME: &str = "bmg160";
 /// 重力加速度的公认值。⭐ 这是页面上的自检判据 —— 见 render_imu()。
 const G_STANDARD: f64 = 9.80665;
 /// ⭐ 陀螺仪的自检判据：**静止时角速度必须是 0**。
@@ -741,52 +755,64 @@ fn serve_wav(s: &mut TcpStream) -> std::io::Result<()> {
 ///    ⭐ 而且 readdir 顺序不保证 —— 这类 bug 会**时好时坏**。
 ///
 ///    → **"找一个东西"的模式：坏条目要 `continue`，不是 `?`。**
-fn iio_find_in(base: &str, want: &str, scale_file: &str) -> Option<(String, f64)> {
+/// 在 IIO 目录族里找**具备某个通道**的那个设备。
+///
+/// ⭐⭐ **按【通道】找，不按【设备名】找。**
+///    IIO 是**标准接口**：加速度计一定有 `in_accel_*`，陀螺仪一定有 `in_anglvel_*` ——
+///    **这等于设备自己声明了它是什么**，跟它是哪颗芯片无关。
+///    ⚠️ 而按名字找（`name == "bmi088-accel"`）就是**把芯片型号写进应用层** ——
+///      换个 IMU 就得改网页。🧪 这正是 `tools/check-layers.sh` 抓出来的越层。
+///
+/// 返回 `(设备目录, 量程, 它自报的名字)`。
+/// ⭐ 名字是**返回去给人看的**，不是拿来当判据的 ——
+///    页面于是显示「它到底是谁」，而不是「我们以为它是谁」。
+fn iio_find_in(base: &str, scale_file: &str) -> Option<(String, f64, String)> {
     for entry in fs::read_dir(base).ok()? {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue, // 坏条目跳过，不放弃
         };
         let p = entry.path();
-        // ⚠️ 读不到 name 的（比如 iio_sysfs_trigger）就跳过 —— 这才是这里该做的
-        let name = match fs::read_to_string(p.join("name")) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if name.trim() != want {
+        // ⭐ 这一个判据就够了：**具备这个通道 = 它就是这类设备**
+        //    （顺带把 `iio_sysfs_trigger` 那种没有通道的条目自然排除了）
+        if !p.join(scale_file).exists() {
             continue;
         }
+        let name = fs::read_to_string(p.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let scale = fs::read_to_string(p.join(scale_file))
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .unwrap_or(1.0);
-        return Some((p.to_string_lossy().into_owned(), scale));
+        return Some((p.to_string_lossy().into_owned(), scale, name));
     }
     None
 }
 
-fn imu_find_in(base: &str) -> Option<(String, f64)> {
+fn imu_find_in(base: &str) -> Option<(String, f64, String)> {
     // 加速度计的量程文件是 in_accel_scale
-    iio_find_in(base, IMU_DEVICE_NAME, "in_accel_scale")
+    iio_find_in(base, "in_accel_scale")
 }
 
-fn gyro_find_in(base: &str) -> Option<(String, f64)> {
+fn gyro_find_in(base: &str) -> Option<(String, f64, String)> {
     // ⚠️ 陀螺仪的量程文件是 **in_anglvel_scale** —— 不是 in_accel_scale。
     //    两个设备在同一个目录族里，**传错文件名会静默退化成 scale=1.0**（见 iio_find_in 的兜底），
     //    页面上就会显示一个"看起来有数、其实差 4000 倍"的读数。
-    iio_find_in(base, GYRO_DEVICE_NAME, "in_anglvel_scale")
+    iio_find_in(base, "in_anglvel_scale")
 }
 
-fn imu_find() -> Option<(String, f64)> {
+fn imu_find() -> Option<(String, f64, String)> {
     imu_find_in("/sys/bus/iio/devices")
 }
 
-fn gyro_find() -> Option<(String, f64)> {
+fn gyro_find() -> Option<(String, f64, String)> {
     gyro_find_in("/sys/bus/iio/devices")
 }
 
 fn imu_read() -> Option<ImuReading> {
-    let (dir, scale) = imu_find()?;
+    let (dir, scale, _who) = imu_find()?;
     let get = |f: &str| -> Option<f64> {
         fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<f64>().ok()
     };
@@ -824,7 +850,7 @@ impl GyroReading {
 
 
 fn gyro_read() -> Option<GyroReading> {
-    let (dir, scale) = gyro_find()?;
+    let (dir, scale, _who) = gyro_find()?;
     let get = |f: &str| -> Option<f64> {
         fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<f64>().ok()
     };
@@ -1146,6 +1172,21 @@ fn panel_head_imu() -> Panel {
     let mut rows = Vec::new();
     let mut state = State::Good;
 
+    // ⭐ **设备是哪一颗：由它自己说**（读 IIO 的 `name`），不是我们写死的型号。
+    //    ⚠️ 这比"标题里写 BMI088"强：换颗芯片，这句话**自己就对了**，
+    //       而且它还能暴露"驱动认成了别的东西"这种我们想不到的情况。
+    //    （原来这里走的是 `name == "bmi088-accel"` 的**匹配**，那个型号常量已删。）
+    let who = match (imu_find(), gyro_find()) {
+        (Some((_, _, a)), Some((_, _, g))) => Some(format!("{a} + {g}")),
+        (Some((_, _, a)), None) => Some(a),
+        (None, Some((_, _, g))) => Some(g),
+        (None, None) => None,
+    };
+    match who {
+        Some(w) => rows.push(Row::new("设备（自报）", w)),
+        None => rows.push(Row::new("设备（自报）", "没找到".to_string()).st(State::Critical)),
+    }
+
     match &acc {
         Some(a) => {
             let g = a.accel_magnitude();
@@ -1192,7 +1233,7 @@ fn panel_head_imu() -> Panel {
     };
     Panel {
         group: Group::Hat,
-        title: "头部 IMU（BMI088）".into(),
+        title: "头部 IMU".into(),
         bus: "i2c-3".into(),
         state,
         summary,
@@ -1207,7 +1248,7 @@ fn panel_tof() -> Panel {
     match tof_read() {
         TofState::Missing => Panel {
             group: Group::Hat,
-            title: "ToF（VL53L5CX）".into(),
+            title: "ToF".into(),
             bus: "i2c-3".into(),
             state: State::Muted,
             summary: "无数据".into(),
@@ -1218,7 +1259,7 @@ fn panel_tof() -> Panel {
         },
         TofState::Err(e) => Panel {
             group: Group::Hat,
-            title: "ToF（VL53L5CX）".into(),
+            title: "ToF".into(),
             bus: "i2c-3".into(),
             state: State::Critical,
             summary: e.clone(),
@@ -1234,7 +1275,7 @@ fn panel_tof() -> Panel {
             let state = if f.valid == 0 { State::Warning } else { State::Good };
             Panel {
                 group: Group::Hat,
-                title: "ToF（VL53L5CX）".into(),
+                title: "ToF".into(),
                 bus: "i2c-3".into(),
                 state,
                 summary: format!("最近 {} mm", f.min_mm),
@@ -1622,16 +1663,27 @@ fn cam_verdict(st: Option<&CamStatus>) -> (State, String) {
 fn panel_camera() -> Panel {
     // 传感器认没认：看 sysfs 里有没有那个 v4l 节点（这是"最外面一层"，够了吗？不够，
     // 所以下面还有【抓帧 + 方差】那条真判据）。
-    let sensor = fs::read_dir("/sys/class/video4linux")
+    //
+    // ⚠️⚠️ **要认哪颗传感器是【这台机器】的事** —— 从配置读（`WEBD_CAM_SENSOR`），不写死。
+    //    原来这里是 `n.contains("imx219")`：换个摄像头就得改网页，
+    //    🧪 `tools/check-layers.sh` 抓的就是这个（芯片型号住在应用层）。
+    //    ⭐ 而且这里**把匹配到的那个节点自报的全名显示出来** ——
+    //      人一眼能看出"认成了什么"，比我们写死一个型号可信。
+    //    ⚠️ 注意 `/sys/class/video4linux/` 里**不只有 `video*`** ——
+    //      传感器是 `v4l-subdevN`（🧪 板上是 `v4l-subdev3` = `m00_b_imx219 2-0010`）。
+    //      只扫 `video*` 会**永远找不到传感器**（我第一次就写窄了）。
+    let want = cfg("WEBD_CAM_SENSOR");
+    let names: Vec<String> = fs::read_dir("/sys/class/video4linux")
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .any(|e| {
-                    fs::read_to_string(e.path().join("name"))
-                        .map(|n| n.contains("imx219"))
-                        .unwrap_or(false)
-                })
+                .filter_map(|e| fs::read_to_string(e.path().join("name")).ok())
+                .map(|n| n.trim().to_string())
+                .collect()
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let matched: Option<&String> = want
+        .as_ref()
+        .and_then(|w| names.iter().find(|n| n.contains(w.as_str())));
 
     let st = fs::read_to_string(CAM_STATUS_FILE)
         .ok()
@@ -1641,9 +1693,25 @@ fn panel_camera() -> Panel {
 
     let age = st.as_ref().map(|s| ago_text(s.ts_ms, now_ms())).unwrap_or_default();
     let rows = vec![
-        Row::new("传感器", if sensor { "imx219 认了".to_string() } else { "没认出来".to_string() })
-            .st(if sensor { State::Good } else { State::Critical })
-            .hint("i2c-2 @0x10"),
+        Row::new(
+            "传感器",
+            match (&want, matched) {
+                (None, _) => "没配（WEBD_CAM_SENSOR）".to_string(),
+                (Some(w), Some(_)) => format!("{w} 认了"),
+                (Some(w), None) => format!("{w} 没认出来"),
+            },
+        )
+        .st(match (&want, matched) {
+            (None, _) => State::Muted, // ⚠️ 没配 ≠ 坏了
+            (Some(_), Some(_)) => State::Good,
+            (Some(_), None) => State::Critical,
+        })
+        // ⭐ hint 显示**它自报的全名**（数据，不是我们写死的型号）
+        .hint(match matched {
+            Some(n) => n.clone(),
+            None if names.is_empty() => "一个 v4l 节点都没有".into(),
+            None => format!("有 {} 个 v4l 节点，但没有匹配的", names.len()),
+        }),
         Row::new(
             "上次抓帧",
             match &st {
@@ -1701,7 +1769,7 @@ fn panel_camera() -> Panel {
 
     Panel {
         group: Group::Hat,
-        title: "摄像头（imx219 + ISP）".into(),
+        title: "摄像头".into(),
         bus: "i2c-2".into(),
         state,
         summary,
@@ -1972,11 +2040,29 @@ fn render_work_rows() -> String {
 
 
 /// 子菜单标签栏（每组带一个状态点 + 文字）。
+///
+/// ⭐ **总线号是在这儿【拼】出来的，不是写在 `core` 里的常量。**
+///    🧪 原来 `core::panel::Group::title()` 返回 `HAT（i2c-2 / i2c-3）` ——
+///    那是**板级事实住在 core 里**，被 `tools/check-layers.sh` 抓了。
+///    ⭐ 现在 core 只给抽象名（`HAT` / `总线`），具体是哪条总线**从面板数据里取**
+///    （每块面板本来就带 `bus=`）—— 「事实由数据带，不由常量带」。
 fn render_subtabs(panels: &[Panel], cur: Group) -> String {
     let mut s = String::from("<nav class=\"subtabs\">");
     for g in Group::ALL {
         let st = group_state(panels, g);
         let on = if g == cur { " class=\"on\"" } else { "" };
+        // 这一组下面出现过哪些总线（去重、保持出现顺序）
+        let mut buses: Vec<&str> = Vec::new();
+        for p in panels.iter().filter(|p| p.group == g) {
+            if !p.bus.is_empty() && !buses.contains(&p.bus.as_str()) {
+                buses.push(p.bus.as_str());
+            }
+        }
+        let title = if buses.is_empty() {
+            g.title().to_string()
+        } else {
+            format!("{}（{}）", g.title(), buses.join(" / "))
+        };
         s.push_str(&format!(
             "<a{on} href=\"/debug?g={key}\" data-api=\"/api/debug?g={key}\" onclick=\"return tab(this)\">\
              <span class=\"dot {cls}\">{ic}</span>{title}\
@@ -1984,7 +2070,7 @@ fn render_subtabs(panels: &[Panel], cur: Group) -> String {
             key = g.key(),
             cls = st.cls(),
             ic = st.icon(),
-            title = g.title(),
+            title = title,
             stext = st.text(),
         ));
     }
@@ -2258,9 +2344,11 @@ mod tests {
         let got = imu_find_in(base.to_str().unwrap());
         let _ = fs::remove_dir_all(&base);
 
-        let (path, scale) = got.expect("应该找到 —— 坏条目不该让整个搜索放弃");
+        let (path, scale, who) = got.expect("应该找到 —— 坏条目不该让整个搜索放弃");
         assert!(path.ends_with("good_device"), "找错了：{path}");
         assert!((scale - 0.001794).abs() < 1e-9);
+        // ⭐ 顺带钉住：它是**按通道**找到的，而且把设备**自报的名字**带回来了
+        assert_eq!(who, "bmi088-accel", "自报的名字要原样带回来给人看");
     }
 
     #[test]
@@ -2296,7 +2384,8 @@ mod tests {
         let got = gyro_find_in(base.to_str().unwrap());
         let _ = fs::remove_dir_all(&base);
 
-        let (path, scale) = got.expect("应该找到陀螺仪");
+        let (path, scale, who) = got.expect("应该找到陀螺仪");
+        assert_eq!(who, "bmg160");
         assert!(path.ends_with("gyro_dev"), "找错了：{path}");
         assert!((scale - 0.000266).abs() < 1e-12, "取错了量程：{scale}");
     }

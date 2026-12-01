@@ -4,7 +4,9 @@
 #     . cache/provision.env                       # 里面有明文凭据，gitignore 了
 #     scp -q target/aarch64-unknown-linux-gnu/release/webd k@$STATIC_IP:/tmp/webd
 #     scp -q webd.service                                 k@$STATIC_IP:/tmp/webd.service
-#     ssh k@$STATIC_IP "bash -s -- $USER_NAME:$USER_PASSWORD" < services/webd/deploy.sh
+#     ssh k@$STATIC_IP "bash -s -- $USER_NAME:$USER_PASSWORD '$ENVV'" < services/webd/deploy.sh
+#       ⚠️ 第二个参数是**【这台机器特有】的环境变量**（从 board/machine.conf 读，
+#          make deploy-webd 会自动带上）。格式：K=V K2=V2（同 systemd Environment=）
 #
 # ⚠️ 两条纪律：
 #   1. **凭据只作为参数传进来，本脚本里没有任何默认值** ——
@@ -20,6 +22,8 @@ if [ -z "$CRED" ]; then
     echo "   凭据请从 cache/provision.env 取（那里 gitignore 了）" >&2
     exit 2
 fi
+
+ENVV="${2:-}"        # 机器特有的环境变量（见 board/machine.conf 的 webd 那行）
 
 BIN=/tmp/webd
 UNIT=/tmp/webd.service
@@ -40,14 +44,29 @@ printf '%s' "$CRED" | sudo tee /etc/webd.auth >/dev/null
 sudo chown root:adm /etc/webd.auth
 sudo chmod 640 /etc/webd.auth
 
-echo "==> 4/5  装 unit + 起服务"
+echo "==> 4/6  机器特有的值 → systemd drop-in"
+# ⭐ 机制和 robotd 那边一模一样：**机器事实走 drop-in，unit 保持可移植**。
+#    ⚠️ 值必须带引号：systemd 的 Environment= 按空格切分，
+#      不引起来 'A=1 B=2' 会被当成两个赋值里只有第一个生效，**而且不报错**。
+if [ -n "$ENVV" ] && [ "$ENVV" != "-" ]; then
+    sudo install -d -m 755 /etc/systemd/system/webd.service.d
+    printf '[Service]
+Environment="%s"
+' "$ENVV" \
+        | sudo tee /etc/systemd/system/webd.service.d/machine.conf >/dev/null
+    echo "    $ENVV"
+else
+    echo "    （列是 '-'，这台机器没有特有变量）"
+fi
+
+echo "==> 5/6  装 unit + 起服务"
 sudo install -m 644 "$UNIT" /etc/systemd/system/webd.service
 sudo systemctl daemon-reload
 sudo systemctl enable webd >/dev/null 2>&1
 sudo systemctl restart webd
 sleep 1
 
-echo "==> 5/5  核验"
+echo "==> 6/6  核验"
 printf '  enabled : %s\n' "$(systemctl is-enabled webd 2>&1)"
 printf '  active  : %s\n' "$(systemctl is-active webd 2>&1)"
 echo

@@ -30,7 +30,7 @@
 ```bash
 source env.sh     # PATH（cargo / zig / uv）—— ⚠️ 非登录 shell 里必须 source
 make help         # 所有命令
-make check        # 工具链自检 + 全部测试 + 脚本语法 + 可移植性体检
+make check        # 工具链 + 全部测试 + 脚本语法 + 可移植性体检 + **分层体检**
 make build        # 交叉编译板上二进制
 make deploy       # 部署到板子（要 cache/provision.env，见下面的"起点"）
 ```

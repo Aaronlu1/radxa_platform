@@ -51,11 +51,19 @@ impl Group {
             Group::Bus => "bus",
         }
     }
+    /// 这一组的**抽象名**。
+    ///
+    /// ⚠️⚠️ **不许在这里写总线号。** 原来这里写的是 `HAT（i2c-2 / i2c-3）` 和
+    ///    `舵机总线（ttyS2）` —— 那是**板级事实**，而 `core` 要**跨板子**。
+    ///    🧪 2026-12-01 被 `tools/check-layers.sh` 抓出来（它现在是机械检查，不再靠自觉）。
+    ///
+    /// ⭐ 具体总线号由**每块面板自己的 `bus` 字段**带（那是**数据**，不是常量）；
+    ///    子菜单要显示的话**在渲染那一侧拼** —— 那边手上就有那些面板。
     pub fn title(self) -> &'static str {
         match self {
             Group::Soc => "SoC 本体",
-            Group::Hat => "HAT（i2c-2 / i2c-3）",
-            Group::Bus => "舵机总线（ttyS2）",
+            Group::Hat => "HAT",
+            Group::Bus => "总线",
         }
     }
     pub fn from_key(k: &str) -> Group {

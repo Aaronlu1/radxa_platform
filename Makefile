@@ -41,20 +41,23 @@ help:  ## 显示所有命令
 	@echo "  板子地址：默认从 $(ENVFILE) 取，临时换用 BOARD=<ip>"
 	@echo "  起点：docs/从0到1-构建文档.md"
 
-check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性（CI 跑的就是这个）
-	@echo "== 1/4 工具链自检 =="
+check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性 + 分层（CI 跑的就是这个）
+	@echo "== 1/5 工具链自检 =="
 	@sh tools/selfcheck.sh
 	@echo
-	@echo "== 2/4 Rust 测试（宿主机，不上板）=="
+	@echo "== 2/5 Rust 测试（宿主机，不上板）=="
 	@$(MAKE) --no-print-directory test
 	@echo
-	@echo "== 3/4 shell 脚本语法 =="
+	@echo "== 3/5 shell 脚本语法 =="
 	@bad=0; for f in $$(git ls-files '*.sh' '*.c' 2>/dev/null | grep -v '\.c$$'); do \
 	   if head -1 "$$f" | grep -q '^#!.*bash'; then bash -n "$$f" || bad=1; else sh -n "$$f" || bad=1; fi; \
 	 done; [ $$bad = 0 ] && echo "  全部语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
 	@echo
-	@echo "== 4/4 可移植性体检 =="
-	@sh tools/check-portability.sh | tail -12
+	@echo "== 4/5 可移植性体检（事实【可不可覆盖】）=="
+	@out=$$(sh tools/check-portability.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
+	@echo
+	@echo "== 5/5 分层体检（事实【该不该在这一层】）=="
+	@out=$$(sh tools/check-layers.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -22; exit $$rc
 
 test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
 	@command -v cargo >/dev/null || { echo "  ❌ 找不到 cargo —— 先 source env.sh（见 CLAUDE.md「环境速用」）"; exit 1; }
@@ -81,10 +84,11 @@ deploy: deploy-robotd deploy-webd deploy-camd deploy-audio verify  ## 部署全�
 
 deploy-webd:  ## 只部署网页控制台
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
+	 ENVV=$$(grep '^webd|' board/machine.conf | awk -F'|' '{print $$5}'); \
 	 scp -q target/$(OUTDIR)/release/webd $$USER_NAME@$$IP:/tmp/webd && \
 	 cd services/webd && \
 	 scp -q webd.service $$USER_NAME@$$IP:/tmp/webd.service && \
-	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD" < deploy.sh | tail -6
+	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD '$$ENVV'" < deploy.sh | tail -10
 
 deploy-robotd:  ## 部署总线守护（⭐ 带一次交班：busd → robotd）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \

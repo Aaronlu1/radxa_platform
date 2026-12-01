@@ -80,7 +80,7 @@ SERVICES="$(machine_lines | cut -d'|' -f1 | tr '\n' ' ')"
 command -v dtc >/dev/null 2>&1 || { echo "❌ 缺 dtc（sudo apt install device-tree-compiler）" >&2; exit 2; }
 
 # 缺产物就明确说"去哪编"，而不是默默做出一张残卡
-for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe; do
+for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe robotd; do
     [ -f "$PREBUILT/$f" ] || {
         echo "⚠️  $PREBUILT 里缺 $f" >&2
         echo "    snd-soc-tlv320aic3x.ko / tofd / vl53l5cx-demo  只能在板上编：" >&2
@@ -185,7 +185,7 @@ for m in $MODULES_LOAD; do echo "$m" >> "$MNT/etc/modules-load.d/board.conf"; do
 printf '    modules-load.d: %s\n' "$MODULES_LOAD"
 
 install -d -m 755 "$MNT/usr/local/bin" "$MNT/usr/local/sbin"
-for b in servoprobe vl53l5cx-demo webd; do
+for b in servoprobe vl53l5cx-demo webd robotd; do
     [ -f "$PREBUILT/$b" ] || continue
     install -m 755 "$PREBUILT/$b" "$MNT/usr/local/bin/$b"
     printf '    %-26s → /usr/local/bin/\n' "$b"
@@ -240,6 +240,33 @@ machine_lines | while IFS='|' read -r s unit _scripts ug envs _note; do
     ln -sf "/etc/systemd/system/$s.service" \
            "$MNT/etc/systemd/system/multi-user.target.wants/$s.service"
 done
+
+# ⭐⭐ **挡住一整类"静默残卡"**：每个 unit 的 `ExecStart` 指的那个文件，真的在镜像里吗？
+#
+#    🧪 2026-12-01 抓到的实例：上面那个安装清单里**漏了 robotd** ——
+#       编译是好的、`make image` 也**不报错**，但烧出来的卡里没有 `/usr/local/bin/robotd`
+#       → robotd 起不来 → **总线没有主人 → 舵机面板 + 机身 IMU 全空**。
+#       ⚠️ 而原来的安装循环是 `[ -f "$PREBUILT/$b" ] || continue` —— **漏装是静默的**。
+#
+#    → 判据**不写"该装哪些"**（那个清单本身就会漂，正是这次的病根），
+#      而是**从 unit 反推**：你声明要起这个服务，它指的那个文件就得在。
+#      换任何服务/任何模块，这条都成立。
+for u in "$MNT"/etc/systemd/system/*.service; do
+    [ -f "$u" ] || continue
+    # 取 ExecStart 的第一个词（去掉参数）
+    exe=$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$u" | head -1)
+    case "$exe" in
+        /*) ;;            # 绝对路径 → 检查
+        *)  continue ;;   # 空的 / 相对的（systemd 自己会去找）→ 跳过
+    esac
+    if [ ! -x "$MNT$exe" ]; then
+        echo "❌ $(basename "$u") 的 ExecStart 指向 $exe，但**镜像里没有这个文件**" >&2
+        echo "   ⚠️ 这就是"编译是好的、卡是残的"那种坏法：症状是服务起不来，" >&2
+        echo "      而构建期**完全看不出来**（要烧出来开机才发现）。" >&2
+        exit 1
+    fi
+done
+echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 
 step "9/10  建系统用户 + webd 凭据"
 install -d -m 755 "$MNT/etc/sysusers.d"

@@ -5,6 +5,40 @@
 
 use robot_core::ImuReading;
 
+/// 机身 IMU 写出去的那**一行**（key=value，和 `tofd` / `audiod` 一个形状）。
+///
+/// ⭐ **格式和生产它的地方住在一起** —— 因为现在有**两个**消费者：
+///    · `servoprobe imu`（人看）
+///    · `robotd`（写 `/run/busd/imu.txt` 给网页看）
+/// 而**解析它的那半边在 webd 里**。格式写在两边 = 迟早漂开。
+///
+/// ⚠️ `quat_zero=1` 是**如实说"没有姿态"** —— 绝不回落成一个 identity
+///    （那会让下游收到「明明姿势未知却报直立」这种**最坏的谎**）。
+pub fn imu_line(ts_ms: u128, id: u8, r: Option<&ImuReading>) -> String {
+    let Some(r) = r else {
+        return format!("ts={ts_ms} ok=0 id={id} error=no-answer");
+    };
+    let g = r.gyro;
+    let mut line = format!(
+        "ts={ts_ms} ok=1 id={id} gx={:.6} gy={:.6} gz={:.6}",
+        g[0], g[1], g[2]
+    );
+    if r.quat_missing {
+        line.push_str(" quat_zero=1");
+    } else {
+        let q = r.quat;
+        line.push_str(&format!(
+            " quat_zero=0 qx={:.5} qy={:.5} qz={:.5} qw={:.5}",
+            q[0], q[1], q[2], q[3]
+        ));
+    }
+    line.push_str(&format!(
+        " gxb={:.4} gyb={:.4} gzb={:.4}",
+        r.gravity[0], r.gravity[1], r.gravity[2]
+    ));
+    line
+}
+
 /// 陀螺仪一个 LSB 是多少 rad/s。
 ///
 /// 参考实现写的是 **17.5 mdps/LSB**（LSM6DSV16X 在 ±500 dps 量程下的灵敏度）：
@@ -92,5 +126,28 @@ mod tests {
         assert_eq!(r.gravity, [0.0, 0.0, 0.0], "没数据时不该编一个重力方向出来");
         // 但陀螺仪那部分仍然是有效的
         assert!(r.gyro[0] < 0.0);
+    }
+
+    /// ⭐ 写出去的那一行 —— **webd 的那半边靠它解析**，所以字段名和形状都是契约。
+    #[test]
+    fn 那一行的格式() {
+        // 没读到 → 如实说没读到（不是编一行 0）
+        let l = imu_line(1796115981368, 200, None);
+        assert_eq!(l, "ts=1796115981368 ok=0 id=200 error=no-answer");
+
+        // 正常 → 该有的字段一个不少
+        let d: [u8; 12] = [226, 255, 16, 0, 255, 255, 154, 29, 106, 24, 47, 174];
+        let r = parse_imu(&d).unwrap();
+        let l = imu_line(1, 200, Some(&r));
+        for k in ["ts=1", "ok=1", "id=200", "gx=", "gy=", "gz=", "quat_zero=0", "qx=", "qy=", "qz=", "qw=", "gxb=", "gyb=", "gzb="] {
+            assert!(l.contains(k), "少了 {k}：{l}");
+        }
+
+        // ⚠️ SFLP 没写表 → **必须**带 quat_zero=1（下游据此"保留上次好值"，而不是当成直立）
+        let z = [0xE4, 0xFF, 0x0F, 0x00, 0xFC, 0xFF, 0, 0, 0, 0, 0, 0];
+        let rz = parse_imu(&z).unwrap();
+        let lz = imu_line(2, 200, Some(&rz));
+        assert!(lz.contains("quat_zero=1"), "{lz}");
+        assert!(!lz.contains("qw="), "没姿态的时候不该编一个 qw 出来：{lz}");
     }
 }

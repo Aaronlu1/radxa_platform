@@ -22,9 +22,8 @@
 // ── 波特率 ──────────────────────────────────────────────────────
 //     飞特 STS/SCS/HD 系列常见是 **1000000**（1 Mbps），默认按这个来。
 
-use robot_core::panel::{Group, Panel, Row};
-use robot_core::{RobotIo, State};
-use robot_device::{frame, servo, Bus, ACCEL, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE, TORQUE_LIMIT};
+use robot_core::RobotIo;
+use robot_device::{frame, imu, servo, Bus, ACCEL, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE, TORQUE_LIMIT};
 
 /// 默认的舵机 ID 表（这块 HAT：10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）
 fn default_ids() -> Vec<u8> {
@@ -206,39 +205,19 @@ fn do_dump(bus: &mut Bus, dev: &str, baud: u32, rest: &[String]) {
     }
 }
 
+/// `imu`：读机身 IMU。
+///
+/// ⚠️ **那一行的格式不在这里** —— `robot_device::imu::imu_line()` 里。
+/// 因为 `robotd` 写的是**同一行**（`/run/busd/imu.txt`），两边各写一份迟早漂开。
 fn do_imu(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     let id: u8 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(BUS_IMU_ID);
-    let ts = now_ms();
     if id != BUS_IMU_ID {
-        // 只支持总线上那颗 —— 换 ID 的话下面那 12 字节的布局就不成立了
+        // 只支持总线上那颗 —— 换 ID 的话那 12 字节的布局就不成立了
         eprintln!("⚠️ 只支持总线上的 IMU（ID {BUS_IMU_ID}）");
         std::process::exit(2);
     }
-    match bus.read_bus_imu(3) {
-        Some(r) => {
-            let g = r.gyro;
-            let mut line = format!(
-                "ts={ts} ok=1 id={id} gx={:.6} gy={:.6} gz={:.6}",
-                g[0], g[1], g[2]
-            );
-            if r.quat_missing {
-                // ⚠️ 如实说"没有"，**不编一个 identity 出来**
-                line.push_str(" quat_zero=1");
-            } else {
-                let q = r.quat;
-                line.push_str(&format!(
-                    " quat_zero=0 qx={:.5} qy={:.5} qz={:.5} qw={:.5}",
-                    q[0], q[1], q[2], q[3]
-                ));
-            }
-            line.push_str(&format!(
-                " gxb={:.4} gyb={:.4} gzb={:.4}",
-                r.gravity[0], r.gravity[1], r.gravity[2]
-            ));
-            println!("{line}");
-        }
-        None => println!("ts={ts} ok=0 id={id} error=no-answer"),
-    }
+    let reading = bus.read_bus_imu(3);
+    println!("{}", imu::imu_line(now_ms(), id, reading.as_ref()));
 }
 
 fn do_scan(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
@@ -597,60 +576,20 @@ fn report(title: &str, durs: &[u128]) {
 ///    和解析它的那半边（`parse()`）住在一起。所以不可能出现
 ///    "产出侧和解析侧悄悄漂开"这种事故（round-trip 测试钉着）。
 ///    ⚠️ 以前这里是**手写的一串 println!** —— 那就是第二份实现。
-fn do_panel(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
+/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` / `robotd` 用）。
+///
+/// ⚠️ **内容不在这里** —— 读 + 判据 + 排版都在 `robot_device::servo::servo_panel()`。
+///    这一层只做"打印"这一件事。⭐ **薄壳**。
+fn do_panel(bus: &mut Bus, dev: &str, _baud: u32, rest: &[String]) {
     let ids = ids_from(rest, 2);
-    let states = bus.read_joints(&ids);
-
-    let found = states.iter().filter(|s| s.present).count();
-    let volts: Vec<u8> = states.iter().filter(|s| s.present).map(|s| s.volt).collect();
-    let max_temp = states.iter().filter(|s| s.present).map(|s| s.temp).max().unwrap_or(0);
-    let bad = states.iter().filter(|s| s.present && s.status != 0).count();
-    let vmin = volts.iter().min().copied().unwrap_or(0);
-    let vmax = volts.iter().max().copied().unwrap_or(0);
-
-    // 判据也来自 device 层（`bus_verdict` 是纯函数，那边有测试）
-    let (state, summary) = servo::bus_verdict(ids.len(), found, &volts, max_temp, bad);
-    let max_temp_st = if max_temp >= 60 { State::Warning } else { State::Good };
-
-    let mut rows = vec![
-        Row::new("在 / 问", format!("{found}/{}", ids.len()))
-            .st(if found == ids.len() { State::Good } else { State::Critical }),
-        Row::new(
-            "电压",
-            if volts.is_empty() {
-                "—".to_string()
-            } else {
-                format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
-            },
-        ),
-        Row::new("最高温度", format!("{max_temp} °C")).st(max_temp_st),
-    ];
-    for js in &states {
-        if !js.present {
-            rows.push(Row::new(format!("ID {}", js.id), "没应答").st(State::Critical));
-            continue;
-        }
-        rows.push(
-            Row::new(
-                format!("ID {}", js.id),
-                format!("pos {} · {:.1} V · {} °C", js.pos, js.volt as f64 / 10.0, js.temp),
-            )
-            .st(if js.status == 0 { State::Good } else { State::Warning }),
-        );
-    }
-
-    let panel = Panel {
-        group: Group::Bus,
-        title: "舵机总线".into(),
-        bus: "ttyS2".into(),
-        state,
-        summary,
-        rows,
-        actions: Vec::new(),
-        body: None,
-        note: Some("读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线".into()),
-    };
+    let panel = servo::servo_panel(bus, &ids, bus_label(dev));
     print!("{}", robot_core::panel::to_text(&panel));
+}
+
+/// 页面上的短名：`/dev/ttyS2` → `ttyS2`。
+/// ⚠️ 它是**板级事实**，所以由这一层（命令行）提供，不写进 `device`。
+fn bus_label(dev: &str) -> &str {
+    dev.rsplit('/').next().unwrap_or(dev)
 }
 
 fn do_bench(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {

@@ -3,7 +3,8 @@
 //! ⚠️ 判据**留在这里**（Rust，能 `cargo test`），**不要搬进配置文件** ——
 //!    那会把可测的东西变成不可测的（见 docs/软件分层-方案.md）。
 
-use robot_core::{JointState, State};
+use robot_core::panel::{Group, Panel, Row};
+use robot_core::{JointState, RobotIo, State};
 
 /// ⚠️⚠️ **写操作的护栏：0x28（40）以下不是普通寄存器，是 EEPROM。**
 /// 舵机的 **ID（地址 5）和波特率（地址 6）** 就在那里面 ——
@@ -101,6 +102,80 @@ pub fn bus_verdict(asked: usize, found: usize, volts: &[u8], max_temp: u8, bad: 
     }
 }
 
+/// ⭐ **舵机总线那一块面板** —— 读 + 判据 + 契约排版，**只此一份**。
+///
+/// ⚠️ 为什么它住在 `device`、而不是某一端的 `main.rs`：
+///    现在有**两个消费者** —— `servoprobe panel`（人看）和 `robotd`（写文件给网页看）。
+///    排版那半边以前是在 `servoprobe` 里**手写 println!** 的 —— 那就是第二份实现；
+///    再往 `robotd` 抄一遍就是第三份。→ 搬到这里，两边**只调它**。
+///
+/// ⚠️ `bus_label` 是**给页面看的短名**（`ttyS2` 这种）—— 它是**板级事实**，
+///    所以由调用方传进来，**不写在这一层**（换平台这条要跟着换）。
+///
+/// ⭐ 参数是 `impl RobotIo`（不是具体的 `Bus`）—— 所以**假躯体也能出这块面板**，
+///    判据因此能在宿主机上测（见本模块的测试）。
+pub fn servo_panel(io: &mut impl RobotIo, ids: &[u8], bus_label: &str) -> Panel {
+    let states = io.read_joints(ids);
+
+    let found = states.iter().filter(|s| s.present).count();
+    let volts: Vec<u8> = states.iter().filter(|s| s.present).map(|s| s.volt).collect();
+    let max_temp = states
+        .iter()
+        .filter(|s| s.present)
+        .map(|s| s.temp)
+        .max()
+        .unwrap_or(0);
+    let bad = states.iter().filter(|s| s.present && s.status != 0).count();
+    let vmin = volts.iter().min().copied().unwrap_or(0);
+    let vmax = volts.iter().max().copied().unwrap_or(0);
+
+    let (state, summary) = bus_verdict(ids.len(), found, &volts, max_temp, bad);
+    let max_temp_st = if max_temp >= 60 {
+        State::Warning
+    } else {
+        State::Good
+    };
+
+    let mut rows = vec![
+        Row::new("在 / 问", format!("{found}/{}", ids.len()))
+            .st(if found == ids.len() { State::Good } else { State::Critical }),
+        Row::new(
+            "电压",
+            if volts.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
+            },
+        ),
+        Row::new("最高温度", format!("{max_temp} °C")).st(max_temp_st),
+    ];
+    for js in &states {
+        if !js.present {
+            rows.push(Row::new(format!("ID {}", js.id), "没应答").st(State::Critical));
+            continue;
+        }
+        rows.push(
+            Row::new(
+                format!("ID {}", js.id),
+                format!("pos {} · {:.1} V · {} °C", js.pos, js.volt as f64 / 10.0, js.temp),
+            )
+            .st(if js.status == 0 { State::Good } else { State::Warning }),
+        );
+    }
+
+    Panel {
+        group: Group::Bus,
+        title: "舵机总线".into(),
+        bus: bus_label.into(),
+        state,
+        summary,
+        rows,
+        actions: Vec::new(),
+        body: None,
+        note: Some("读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线".into()),
+    }
+}
+
 /// 状态位（**位图，不是编号**）→ 人话。
 ///
 /// ⚠️⚠️ **下面这套位名是「候选」，不是「已核实」** —— 所以每条都带上警告。
@@ -186,6 +261,34 @@ mod tests {
         assert!(s.contains("电压偏低"), "{s}");
         // ⚠️ 一台都没问 → 未接入（不能报"正常"）
         assert_eq!(bus_verdict(0, 0, &[], 0, 0).0, State::Muted);
+    }
+
+    /// ⭐ 面板的**排版**也是契约（webd 靠解析它）——
+    ///    所以这里用**假躯体**把它整条走通，不用上板。
+    #[test]
+    fn 面板用假躯体也出得来() {
+        use crate::fake::FakeBody;
+        let ids: Vec<u8> = vec![20, 21, 22];
+        let mut body = FakeBody::new(&ids);
+        let p = servo_panel(&mut body, &ids, "ttyS2");
+        assert_eq!(p.title, "舵机总线");
+        assert_eq!(p.bus, "ttyS2");
+        assert_eq!(p.state, State::Good, "{}", p.summary);
+        assert!(p.summary.contains("3/3 在"), "{}", p.summary);
+        assert_eq!(p.rows.len(), 3 + 3, "3 行汇总 + 每台一行");
+        assert!(p.note.as_deref().unwrap().contains("不用先 ping"));
+
+        // ⚠️ 少一台 → 故障，而且那一行**要看得见**（不是被悄悄跳过）
+        let p = servo_panel(&mut body, &[20, 21, 99], "ttyS2");
+        assert_eq!(p.state, State::Critical);
+        assert!(p.summary.contains("缺 1 台"), "{}", p.summary);
+        assert!(p.rows.iter().any(|r| r.label == "ID 99" && r.value == "没应答"));
+
+        // ⭐ 而且它**往返得回来** —— 产出侧和解析侧是同一份契约
+        let text = robot_core::panel::to_text(&p);
+        let back = robot_core::panel::parse(&text).expect("契约要能解析回来");
+        assert_eq!(back.title, p.title);
+        assert_eq!(back.rows.len(), p.rows.len());
     }
 
     #[test]

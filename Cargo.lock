@@ -24,3 +24,6 @@ dependencies = [
 [[package]]
 name = "webd"
 version = "0.1.0"
+dependencies = [
+ "robot-core",
+]

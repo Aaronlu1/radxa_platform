@@ -21,7 +21,8 @@
 // ── 波特率 ──────────────────────────────────────────────────────
 //     飞特 STS/SCS/HD 系列常见是 **1000000**（1 Mbps），默认按这个来。
 
-use robot_core::RobotIo;
+use robot_core::panel::{Group, Panel, Row};
+use robot_core::{RobotIo, State};
 use robot_device::{frame, servo, Bus, BUS_IMU_ID, GOAL_POSITION, TORQUE_ENABLE};
 
 /// 默认的舵机 ID 表（这块 HAT：10-14 左腿 / 20-24 颈头嘴 / 30-34 右腿）
@@ -250,66 +251,66 @@ fn do_scan(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     }
 }
 
+/// `panel`：把这条总线读一遍，**按契约格式打出一块面板**（给 `busd` 用）。
+///
+/// ⭐⭐ **契约的格式不在这里维护** —— `to_text()` 在 `robot-core` 里，
+///    和解析它的那半边（`parse()`）住在一起。所以不可能出现
+///    "产出侧和解析侧悄悄漂开"这种事故（round-trip 测试钉着）。
+///    ⚠️ 以前这里是**手写的一串 println!** —— 那就是第二份实现。
 fn do_panel(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     let ids = ids_from(rest, 2);
+    let states = bus.read_joints(&ids);
 
-    let mut found = 0usize;
-    let mut volts: Vec<u8> = Vec::new();
-    let mut max_temp = 0u8;
-    let mut bad = 0usize;
-    let mut rows: Vec<String> = Vec::new();
-
-    for js in bus.read_joints(&ids) {
-        if !js.present {
-            rows.push(format!("row=ID {}|没应答|critical", js.id));
-            continue;
-        }
-        found += 1;
-        volts.push(js.volt);
-        max_temp = max_temp.max(js.temp);
-        if js.status != 0 {
-            bad += 1;
-        }
-        let st = if js.status == 0 { "good" } else { "warning" };
-        rows.push(format!(
-            "row=ID {}|pos {} · {:.1} V · {} °C|{st}",
-            js.id,
-            js.pos,
-            js.volt as f64 / 10.0,
-            js.temp
-        ));
-    }
-
-    let (state, summary) = servo::bus_verdict(ids.len(), found, &volts, max_temp, bad);
-    let max_temp_st = if max_temp >= 60 { "warning" } else { "good" };
+    let found = states.iter().filter(|s| s.present).count();
+    let volts: Vec<u8> = states.iter().filter(|s| s.present).map(|s| s.volt).collect();
+    let max_temp = states.iter().filter(|s| s.present).map(|s| s.temp).max().unwrap_or(0);
+    let bad = states.iter().filter(|s| s.present && s.status != 0).count();
     let vmin = volts.iter().min().copied().unwrap_or(0);
     let vmax = volts.iter().max().copied().unwrap_or(0);
 
-    // ⭐ 契约格式 —— 解析它的在 webd（`contract_parse`）。改这里要改那边。
-    println!("group=bus");
-    println!("title=舵机总线");
-    println!("bus=ttyS2");
-    println!("state={}", state.cls());
-    println!("summary={summary}");
-    println!(
-        "row=在 / 问|{}/{}|{}",
-        found,
-        ids.len(),
-        if found == ids.len() { "good" } else { "critical" }
-    );
-    println!(
-        "row=电压|{}",
-        if volts.is_empty() {
-            "—".to_string()
-        } else {
-            format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
+    // 判据也来自 device 层（`bus_verdict` 是纯函数，那边有测试）
+    let (state, summary) = servo::bus_verdict(ids.len(), found, &volts, max_temp, bad);
+    let max_temp_st = if max_temp >= 60 { State::Warning } else { State::Good };
+
+    let mut rows = vec![
+        Row::new("在 / 问", format!("{found}/{}", ids.len()))
+            .st(if found == ids.len() { State::Good } else { State::Critical }),
+        Row::new(
+            "电压",
+            if volts.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{:.1}–{:.1} V", vmin as f64 / 10.0, vmax as f64 / 10.0)
+            },
+        ),
+        Row::new("最高温度", format!("{max_temp} °C")).st(max_temp_st),
+    ];
+    for js in &states {
+        if !js.present {
+            rows.push(Row::new(format!("ID {}", js.id), "没应答").st(State::Critical));
+            continue;
         }
-    );
-    println!("row=最高温度|{max_temp} °C|{max_temp_st}");
-    for r in rows {
-        println!("{r}");
+        rows.push(
+            Row::new(
+                format!("ID {}", js.id),
+                format!("pos {} · {:.1} V · {} °C", js.pos, js.volt as f64 / 10.0, js.temp),
+            )
+            .st(if js.status == 0 { State::Good } else { State::Warning }),
+        );
     }
-    println!("note=读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线");
+
+    let panel = Panel {
+        group: Group::Bus,
+        title: "舵机总线".into(),
+        bus: "ttyS2".into(),
+        state,
+        summary,
+        rows,
+        actions: Vec::new(),
+        body: None,
+        note: Some("读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线".into()),
+    };
+    print!("{}", robot_core::panel::to_text(&panel));
 }
 
 fn do_bench(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {

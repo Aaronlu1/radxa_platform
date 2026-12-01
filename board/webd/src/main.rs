@@ -9,6 +9,13 @@
 //     每个状态都带图标 + 文字（色盲/打印也读得出来）。
 
 use std::fs;
+
+// ⭐ **模型和判据都在 `robot-core` 里** —— 这一层只负责"取文件 + 渲染"。
+//    ⚠️ 契约的**产出**和**解析**现在住在一起（`robot_core::panel`），
+//       所以不可能再出现"产出侧和解析侧悄悄漂开"。
+use robot_core::judge::{accel_verdict, camera_verdict, gyro_verdict, tof_cell_valid, CAM_FLAT_VAR};
+use robot_core::panel::{group_state, parse as contract_parse, Action, Body, Group, Panel, Row};
+use robot_core::{ImuReading, State};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -58,7 +65,6 @@ const CAM_REQ: &str = "/run/webd/cam-req";
 /// ⭐ 判据阈值：Y 平面**空间方差**小于这个数，就认为"画面里没有结构"。
 /// 一片死黑/死白的方差 ≈ 0；真实场景通常几百以上。
 /// ⚠️ 它只能说明"没成一团死色"，**不能说明画面是对的** —— 所以图也要画出来给人看。
-const CAM_FLAT_VAR: f64 = 25.0;
 
 /// 机身 IMU —— 由 **busd**（舵机/IMU 总线守护）写。格式见 board/busd/busd.sh。
 ///
@@ -468,10 +474,7 @@ fn tof_parse(line: &str) -> TofState {
     TofState::Ok(f)
 }
 
-/// 单元格是否"有有效读数"
-fn tof_cell_valid(status: u8) -> bool {
-    status != 255 && status != 0
-}
+
 
 /// 距离 → 颜色。
 ///
@@ -723,30 +726,6 @@ fn serve_wav(s: &mut TcpStream) -> std::io::Result<()> {
 }
 
 // ── IMU（BMI088 加速度计）─────────────────────────────────────
-/// 一个加速度读数（已经换算成 m/s²）。
-struct ImuReading {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
-impl ImuReading {
-    /// 模长。静止时**必须**等于重力加速度 —— 这就是页面上的自检判据。
-    fn magnitude(&self) -> f64 {
-        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
-    }
-    /// 相对重力方向算倾角（度）。把加速度计当"水平仪"用。
-    /// 返回 (俯仰, 横滚)，绕 x / 绕 y。
-    fn tilt_deg(&self) -> (f64, f64) {
-        let m = self.magnitude();
-        if m < 1e-6 {
-            return (0.0, 0.0);
-        }
-        let pitch = (self.y / m).asin().to_degrees();
-        let roll = (-self.x / m).asin().to_degrees();
-        (pitch, roll)
-    }
-}
 
 /// 在某个目录里按**名字**找一个 IIO 设备，顺便把它那个量程文件读出来。
 /// ⭐ 不能写死 `iio:deviceN` —— 编号取决于内核枚举顺序，会变。
@@ -811,9 +790,12 @@ fn imu_read() -> Option<ImuReading> {
         fs::read_to_string(format!("{dir}/{f}")).ok()?.trim().parse::<f64>().ok()
     };
     Some(ImuReading {
-        x: get("in_accel_x_raw")? * scale,
-        y: get("in_accel_y_raw")? * scale,
-        z: get("in_accel_z_raw")? * scale,
+        accel: [
+            get("in_accel_x_raw")? * scale,
+            get("in_accel_y_raw")? * scale,
+            get("in_accel_z_raw")? * scale,
+        ],
+        ..Default::default()
     })
 }
 
@@ -838,17 +820,7 @@ impl GyroReading {
     }
 }
 
-/// 合角速度（度/秒）→ (状态, 说明)。
-/// ⭐ 抽成纯函数是为了**能在宿主机上测** —— 判据逻辑不该靠"上板看一眼"。
-fn gyro_verdict(dps: f64) -> (State, &'static str) {
-    if dps < GYRO_REST_DPS {
-        (State::Good, "静止 —— 就是 0，对上了")
-    } else if dps < 30.0 {
-        (State::Warning, "有轻微晃动 —— 拿稳再看")
-    } else {
-        (State::Warning, "正在转动 —— 松手静止后应回到 0")
-    }
-}
+
 
 fn gyro_read() -> Option<GyroReading> {
     let (dir, scale) = gyro_find()?;
@@ -973,308 +945,6 @@ fn tof_text_color(mm: i32) -> &'static str {
 //      不是说明书 —— **上一版就是被我自己写成了说明书。**）
 // ══════════════════════════════════════════════════════════════
 
-/// 一个模块（或一行）的健康状态。
-/// ⚠️ 它是**三重的**：颜色 + 图标 + 文字，绝不能只靠颜色表意（色盲/打印要读得出来）。
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum State {
-    Good,
-    Warning,
-    Serious,
-    Critical,
-    /// 没有数据源（不是"坏"，是"还没接"）—— ⚠️ 别和 Critical 混为一谈
-    Muted,
-    /// 正在做事（录音/回放）
-    Busy,
-}
-
-impl State {
-    fn cls(self) -> &'static str {
-        match self {
-            State::Good => "good",
-            State::Warning => "warning",
-            State::Serious => "serious",
-            State::Critical => "critical",
-            State::Muted => "muted",
-            State::Busy => "busy",
-        }
-    }
-    fn icon(self) -> &'static str {
-        match self {
-            State::Good => "●",
-            State::Warning => "▲",
-            State::Serious => "▲",
-            State::Critical => "■",
-            State::Muted => "○",
-            State::Busy => "◐",
-        }
-    }
-    fn text(self) -> &'static str {
-        match self {
-            State::Good => "正常",
-            State::Warning => "注意",
-            State::Serious => "异常",
-            State::Critical => "故障",
-            State::Muted => "未接入",
-            State::Busy => "进行中",
-        }
-    }
-    /// ⚠️ "未接入"（Muted）**排在正常之下** —— 它表示"这一格还没接数据源"，
-    ///    不该把整块面板判成故障。
-    fn rank(self) -> u8 {
-        match self {
-            State::Muted => 0,
-            State::Good => 1,
-            State::Busy => 2,
-            State::Warning => 3,
-            State::Serious => 4,
-            State::Critical => 5,
-        }
-    }
-    /// 取更严重的那个（工作模式每模块只有一个健康位）
-    fn worst(self, other: State) -> State {
-        if other.rank() > self.rank() {
-            other
-        } else {
-            self
-        }
-    }
-}
-
-/// 面板里的一行：标签 + 值（+ 可选的行内说明）。
-struct Row {
-    /// ⚠️ 用 `String` 不用 `&'static str` —— 有些标签是**算出来的**（比如 "ID 10"）。
-    ///    早先为了塞进 &'static 用过 `Box::leak`，那是**每次刷新漏一批内存**，
-    ///    在一个每几秒重画一次的页面上就是慢性泄漏。
-    label: String,
-    value: String,
-    state: Option<State>,
-    hint: Option<&'static str>,
-}
-
-impl Row {
-    fn new(label: impl Into<String>, value: String) -> Row {
-        Row { label: label.into(), value, state: None, hint: None }
-    }
-    fn st(mut self, s: State) -> Row {
-        self.state = Some(s);
-        self
-    }
-    fn hint(mut self, h: &'static str) -> Row {
-        self.hint = Some(h);
-        self
-    }
-}
-
-/// 一个按钮。
-///
-/// ⚠️ `on=false` 时渲染成**灰的、不隐藏** —— 隐藏会让人以为"按钮没了"。
-///
-/// ⚠️⚠️ `nav` 是**必须分开的**（踩过）：
-///   · `nav=false` → 动作类（录音/回放/抓帧）：`onclick=act()` 走 fetch、**不跳页**
-///   · `nav=true`  → **导航/下载类**（下载录音）：必须是**普通链接**！
-///   ⭐ 一开始给所有按钮都套了 `act()`，于是「下载录音」被劫持 ——
-///     `return false` 把浏览器导航拦住了，URL 的内容被 fetch 下来**直接丢掉**，
-///     表现就是**点了没反应、文件也下不来**。**"动作"和"下载"不是一回事。**
-struct Action {
-    /// ⚠️ `String` 不是 `&'static str` —— 契约里的按钮标签是读出来的
-    ///    （我刚在这里写过 `Box::leak`，那正是前面警告过的"每刷新漏一批内存"。）
-    label: String,
-    href: String,
-    on: bool,
-    nav: bool,
-}
-
-/// 调试模式的**子菜单**：按【物理单元】分，不按"我加的顺序"。
-///
-/// ⭐ 理由：调试的时候你手上摸的是**一块板/一条线**，不是"一个功能"。
-///    SoC 本体是芯片自己的事；HAT 上那几样（音频/头部 IMU/ToF/摄像头）
-///    是**同一块小板**上的东西；舵机总线是**一条线**上的东西。
-/// ⚠️ 而且分组带来一个额外好处：**没选中的组不刷新** ——
-///    摄像头那张内联图（~103 KB）只在选中 HAT 时才传，
-///    其余子菜单每拍只有 1~2 KB。
-#[derive(Clone, Copy, PartialEq)]
-enum Group {
-    Soc,
-    Hat,
-    Bus,
-}
-
-impl Group {
-    const ALL: [Group; 3] = [Group::Soc, Group::Hat, Group::Bus];
-
-    fn key(self) -> &'static str {
-        match self {
-            Group::Soc => "soc",
-            Group::Hat => "hat",
-            Group::Bus => "bus",
-        }
-    }
-    fn title(self) -> &'static str {
-        match self {
-            Group::Soc => "SoC 本体",
-            Group::Hat => "HAT（i2c-2 / i2c-3）",
-            Group::Bus => "舵机总线（ttyS2）",
-        }
-    }
-    fn from_key(k: &str) -> Group {
-        match k {
-            "hat" => Group::Hat,
-            "bus" => Group::Bus,
-            _ => Group::Soc,
-        }
-    }
-}
-
-struct Panel {
-    /// ⭐ 它属于哪个子菜单 —— 见 `Group` 的注释
-    group: Group,
-    /// ⚠️ 都是 `String` 不是 `&'static str`：**契约是从文件里读出来的**
-    ///    （和 `Row.label` 同一个教训 —— 算出来的字符串塞不进 &'static，
-    ///      早先为此用过 `Box::leak`，那是每刷新一次漏一批）。
-    title: String,
-    /// 它挂在哪条总线上 —— ⭐ 分组按**总线**，因为调硬件就是总线视角
-    bus: String,
-    state: State,
-    /// ⭐ 工作模式那一行显示的东西：**一个关键数**（不是全部）
-    summary: String,
-    rows: Vec<Row>,
-    actions: Vec<Action>,
-    /// 特殊可视化（ToF 的 8×8 热图、电平条）—— 一般面板没有
-    body: Option<String>,
-    /// ⛔ 最多一行，只写"怎么判断对不对"
-    note: Option<String>,
-}
-
-// ══════════════════════════════════════════════════════════════
-// 模块契约：**模块自描述自己那一块**
-//
-// ⭐ 为什么要有它：以前每加一个模块，webd 里要加三处（解析器 + 面板函数 + 注册），
-//    构建侧还有四五处 —— **一共八处**。契约把这件电压成
-//    「**模块自己把面板描述出来**」，webd 只负责取文件 → 解析 → 渲染：
-//
-//        group=bus                       ← 归哪个子菜单
-//        title=舵机总线
-//        bus=ttyS2
-//        state=good                      ← 判据的结果（**谁懂谁判**）
-//        summary=10/10 在 · 7.3–7.5 V    ← 工作模式那一行
-//        row=在 / 问|10/10|good           ← 标签|值[|状态]
-//        row=ID 20|pos 2128 · 7.5 V|good
-//        note=读得到反馈 = 它在           ← 最多一行
-//        action=📷 抓一帧|cmd:snap        ← 标签|href[|off]
-//        body=image:/run/camd/frame.nv12  ← 特殊可视化（webd 负责变成图）
-//
-// ⚠️⚠️ **三条规矩，都是踩出来的**：
-//  ① **契约只解决"怎么描述"，不解决"怎么判"。**
-//     判据留在**懂它、而且能单测**的地方：`|g|≈9.8` 那种仍在 Rust 里（servoprobe / 下面的 panel_*），
-//     有测试护着。⛔ **不要**把判据搬进配置文件 —— 那会把可测的东西变成不可测的，
-//     是拿正确性换整洁。
-//  ② 分隔符是 `|`，**值里不许出现 `|` 或换行**（不做转义：这是内部契约，
-//     不是给人手写的；真撞上就在产出侧改掉那个值）。
-//  ③ 缺 `title` 或没有 `state` → **整块丢掉**。宁可这块不显示，
-//     也不要渲染一个半截的面板 —— 「看着有数、其实缺一半」是最坏的那种假象。
-// ══════════════════════════════════════════════════════════════
-
-fn contract_parse(text: &str) -> Option<Panel> {
-    let mut p = Panel {
-        group: Group::Soc,
-        title: String::new(),
-        bus: String::new(),
-        state: State::Muted, // 没有 state 就保持 Muted，下面会据此拒绝
-        summary: String::new(),
-        rows: Vec::new(),
-        actions: Vec::new(),
-        body: None,
-        note: None,
-    };
-    let mut has_state = false;
-    let mut has_title = false;
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = match line.split_once('=') {
-            Some(kv) => kv,
-            None => continue,
-        };
-        let v = v.trim();
-        match k {
-            "group" => p.group = Group::from_key(v),
-            "title" => {
-                p.title = v.to_string();
-                has_title = true;
-            }
-            "bus" => p.bus = v.to_string(),
-            "state" => {
-                p.state = state_from_str(v);
-                has_state = true;
-            }
-            "summary" => p.summary = v.to_string(),
-            "note" => p.note = Some(v.to_string()),
-            "row" => {
-                let f: Vec<&str> = v.split('|').collect();
-                if f.len() >= 2 {
-                    let mut r = Row::new(f[0].to_string(), f[1].to_string());
-                    if let Some(s) = f.get(2) {
-                        r = r.st(State::Muted); // 占位，下面按字符串覆盖
-                        r.state = Some(state_from_str(s));
-                    }
-                    p.rows.push(r);
-                }
-            }
-            "action" => {
-                let f: Vec<&str> = v.split('|').collect();
-                if f.len() >= 2 {
-                    // ⚠️ 默认 `nav: false`（动作类）—— 导航/下载类要显式写 `|nav`
-                    let on = f.get(2).map(|x| *x != "off").unwrap_or(true);
-                    let nav = f.get(3).map(|x| *x == "nav").unwrap_or(false);
-                    p.actions.push(Action {
-                        label: f[0].to_string(),
-                        href: f[1].to_string(),
-                        on,
-                        nav,
-                    });
-                }
-            }
-            "body" => {
-                // `body=image:<NV12 路径>|<宽>|<高>` —— ⚠️ **尺寸写在契约里**，
-                // 不让 webd 去猜（隐式耦合是以后最难看的那种 bug）
-                if let Some(rest) = v.strip_prefix("image:") {
-                    let f: Vec<&str> = rest.split('|').collect();
-                    if f.len() >= 3 {
-                        if let (Ok(w), Ok(h)) = (f[1].parse(), f[2].parse()) {
-                            p.body = nv12_to_data_uri(f[0], w, h);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_title || !has_state {
-        return None;
-    }
-    if p.bus.is_empty() {
-        p.bus = "—".into();
-    }
-    Some(p)
-}
-
-fn state_from_str(s: &str) -> State {
-    match s.trim() {
-        "good" => State::Good,
-        "warning" => State::Warning,
-        "serious" => State::Serious,
-        "critical" => State::Critical,
-        "busy" => State::Busy,
-        _ => State::Muted,
-    }
-}
-
-/// 契约文件读不到时给的那一块：**位置和名字都还在，只是说"没数据"** ——
-/// 而不是让页面空一格，也不是换个名字。
 fn missing_panel(title: &str, group: Group, path: &str) -> Panel {
     Panel {
         group,
@@ -1326,18 +996,7 @@ enum Source {
     },
 }
 
-/// 加速度计合模长 → (状态, 说明)。⭐ 判据是"有已知答案"的：静止必须是 9.8。
-fn accel_verdict(g: f64) -> (State, &'static str) {
-    if (g - G_STANDARD).abs() < 0.3 {
-        (State::Good, "对得上重力")
-    } else if (g - G_STANDARD).abs() < 1.5 {
-        (State::Warning, "接近重力但偏了 —— 在动？")
-    } else if g < 1.0 {
-        (State::Critical, "几乎为零 —— 没在测")
-    } else {
-        (State::Warning, "和重力差得多 —— 标定不对？")
-    }
-}
+
 
 fn panel_soc() -> Panel {
     let (temp_txt, temp_state) = match temp_c() {
@@ -1394,7 +1053,7 @@ fn panel_accel() -> Panel {
             miss += 1;
         }
         rows.push(
-            Row::new(name, if ok { "有节点".into() } else { "没有".into() })
+            Row::new(name, if ok { "有节点".to_string() } else { "没有".to_string() })
                 .st(if ok { State::Good } else { State::Critical }),
         );
     }
@@ -1459,12 +1118,9 @@ fn panel_audio() -> Panel {
     if busy {
         state = State::Busy;
     }
-    let meter = lvl.as_ref().map(|a| {
-        format!(
-            "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>",
-            audio_bar_pct(a.dbfs)
-        )
-    });
+    // ⭐ 电平条：交给 core 的 `Body::Meter` —— **给的是 dBFS 这个物理量**，
+    //    画多宽是渲染层的事（和"图片"给路径一样，不越界）。
+    let meter = lvl.as_ref().map(|a| Body::Meter { dbfs: a.dbfs });
     Panel {
         group: Group::Hat,
         title: "音频（codec · mic · 喇叭）".into(),
@@ -1491,7 +1147,7 @@ fn panel_head_imu() -> Panel {
 
     match &acc {
         Some(a) => {
-            let g = a.magnitude();
+            let g = a.accel_magnitude();
             let (s, hint) = accel_verdict(g);
             state = state.worst(s);
             rows.push(Row::new("合加速度 |g|", format!("{g:.2} m/s²")).st(s).hint(hint));
@@ -1499,12 +1155,12 @@ fn panel_head_imu() -> Panel {
             rows.push(Row::new("倾角", format!("俯仰 {pitch:+.1}° · 横滚 {roll:+.1}°")));
             rows.push(Row::new(
                 "三轴",
-                format!("x {:+.2} · y {:+.2} · z {:+.2}", a.x, a.y, a.z),
+                format!("x {:+.2} · y {:+.2} · z {:+.2}", a.accel[0], a.accel[1], a.accel[2]),
             ));
         }
         None => {
             state = State::Critical;
-            rows.push(Row::new("合加速度 |g|", "没找到设备".into()).st(State::Critical));
+            rows.push(Row::new("合加速度 |g|", "没找到设备".to_string()).st(State::Critical));
         }
     }
     match &gyr {
@@ -1521,14 +1177,14 @@ fn panel_head_imu() -> Panel {
         }
         None => {
             state = state.worst(State::Critical);
-            rows.push(Row::new("合角速度 |ω|", "没找到设备".into()).st(State::Critical));
+            rows.push(Row::new("合角速度 |ω|", "没找到设备".to_string()).st(State::Critical));
         }
     }
 
     let summary = match (&acc, &gyr) {
         (Some(a), Some(w)) => format!(
             "|g| {:.1} · |ω| {:.1}",
-            a.magnitude(),
+            a.accel_magnitude(),
             w.magnitude() * 180.0 / std::f64::consts::PI
         ),
         _ => "缺设备".into(),
@@ -1571,24 +1227,9 @@ fn panel_tof() -> Panel {
             note: Some("i2c3 的引脚复用换过来了吗？（架构 F.9）".into()),
         },
         TofState::Ok(f) => {
-            let mut g = String::new();
-            g.push_str("<div class=\"tof-grid\">");
-            for i in 0..64 {
-                let st = f.status[i];
-                let mm = f.dist[i];
-                if tof_cell_valid(st) && mm > 0 {
-                    g.push_str(&format!(
-                        "<div class=\"cell\" style=\"background:{};color:{}\">{}</div>",
-                        tof_color(mm),
-                        tof_text_color(mm),
-                        mm
-                    ));
-                } else {
-                    // ⚠️ 无效格【不靠颜色】区分：没有色块 + 一个破折号
-                    g.push_str("<div class=\"cell none\">–</div>");
-                }
-            }
-            g.push_str("</div>");
+            // ⭐ 只把 **64 格的数据**交出去 —— 拼 HTML、配颜色都是渲染层的事
+            let cells: Vec<(i32, u8)> =
+                (0..64).map(|i| (f.dist[i], f.status[i])).collect();
             let state = if f.valid == 0 { State::Warning } else { State::Good };
             Panel {
                 group: Group::Hat,
@@ -1602,7 +1243,7 @@ fn panel_tof() -> Panel {
                     Row::new("平均", format!("{} mm", f.avg_mm)),
                 ],
                 actions: vec![],
-                body: Some(g),
+                body: Some(Body::Grid8x8 { cells }),
                 note: Some("手移近 → 格子变亮、数字变小（有方向性才算证明）".into()),
             }
         }
@@ -1647,9 +1288,10 @@ fn panel_body_imu() -> Panel {
     let r2d = 180.0 / std::f64::consts::PI;
     let mag = (s.gyro[0].powi(2) + s.gyro[1].powi(2) + s.gyro[2].powi(2)).sqrt() * r2d;
     let (gs, ghint) = gyro_verdict(mag);
-    let grav = ImuReading { x: s.grav[0], y: s.grav[1], z: s.grav[2] };
+    // ⭐ 拿重力方向当水平仪 —— 复用 core 里同一套倾角公式（和头部那块一个算法）
+    let grav = ImuReading { accel: s.grav, ..Default::default() };
     let (pitch, roll) = grav.tilt_deg();
-    let gm = grav.magnitude();
+    let gm = grav.accel_magnitude();
     let ast = if (gm - 1.0).abs() < 0.02 { State::Good } else { State::Warning };
     let age = ago_text(s.ts_ms, now_ms());
     let stale = (now_ms() - s.ts_ms) > 3000;
@@ -1873,6 +1515,40 @@ fn cam_status_parse(line: &str) -> Option<CamStatus> {
 ///    不缓存的话每次都白读 460 KB 再 base64 一遍。
 /// ⚠️ 用 `Mutex<Option<…>>` 而不是每帧重算：这是唯一一块**要跨请求记住**的状态，
 ///    而且它只是缓存，**锁的粒度小、丢了也不影响正确性**（大不了重算）。
+// ── 呈现：把 core 的 `Body` 画成 HTML ────────────────────────────
+// ⭐ 这三个函数是**这一层独有的** —— 换一种前端（手机 App / 终端）时，
+//    上面（core）一个字都不用改，换的就是这里。
+
+/// 把 8×8 距离矩阵画成热图。
+///
+/// ⚠️ 顺序型编码 = **单色由亮到暗**（近处亮、远处暗），**不用彩虹**。
+/// ⚠️ 无效格**不靠颜色**区分：没有色块 + 一个破折号。
+fn render_tof_grid(cells: &[(i32, u8)]) -> String {
+    let mut g = String::from("<div class=\"tof-grid\">");
+    for (mm, status) in cells {
+        if tof_cell_valid(*status) && *mm > 0 {
+            g.push_str(&format!(
+                "<div class=\"cell\" style=\"background:{};color:{}\">{}</div>",
+                tof_color(*mm),
+                tof_text_color(*mm),
+                mm
+            ));
+        } else {
+            g.push_str("<div class=\"cell none\">–</div>");
+        }
+    }
+    g.push_str("</div>");
+    g
+}
+
+/// 电平条。⚠️ 刻度用 **dBFS 不是线性** —— 线性的表在安静环境下几乎是死的。
+fn render_meter(dbfs: f64) -> String {
+    format!(
+        "<div class=\"meter\"><i style=\"width:{:.1}%\"></i></div>",
+        audio_bar_pct(dbfs)
+    )
+}
+
 fn nv12_to_data_uri(path: &str, w: usize, h: usize) -> Option<String> {
     // ⭐ 缓存按 **(路径, mtime)** —— 帧没换就不用重新读盘 + 编码。
     //    以前是按"帧时间戳"缓存；改成 mtime 之后**任何 NV12 文件都能用同一个函数**
@@ -1947,7 +1623,7 @@ fn panel_camera() -> Panel {
 
     let age = st.as_ref().map(|s| ago_text(s.ts_ms, now_ms())).unwrap_or_default();
     let rows = vec![
-        Row::new("传感器", if sensor { "imx219 认了".into() } else { "没认出来".into() })
+        Row::new("传感器", if sensor { "imx219 认了".to_string() } else { "没认出来".to_string() })
             .st(if sensor { State::Good } else { State::Critical })
             .hint("i2c-2 @0x10"),
         Row::new(
@@ -1995,8 +1671,13 @@ fn panel_camera() -> Panel {
     //   → 内联之后**没有第二次请求**，也就没有这个问题。
     //   代价是 HTML 变大：所以图**抽成一半**（640→320）≈ 77 KB → base64 约 103 KB。
     //   ⭐ 而且按帧的时间戳**缓存**：同一帧只编码一次，不是每次刷新都算。
+    // ⭐ 这里只描述"**有一张图**（在哪、多大）" —— **怎么显示是渲染层的事**
     let body = match &st {
-        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => nv12_to_data_uri(CAM_FRAME, s.w, s.h),
+        Some(s) if s.ok == Some(true) && s.w > 0 && s.h > 0 => Some(Body::Image {
+            path: CAM_FRAME.to_string(),
+            w: s.w,
+            h: s.h,
+        }),
         _ => None,
     };
 
@@ -2270,21 +1951,7 @@ fn render_work_rows() -> String {
     format!("<div class=\"work\">\n{rows}</div>")
 }
 
-/// 一个组里**最坏的状态** —— 子菜单标签上那个点用它。
-///
-/// ⭐ 这是"分组视图"的**必要配套**：当屏幕上只看得到选中的那一组时，
-///    **别的组出了问题必须还能在某处看见** ——
-///    否则"更清晰"就变成了"看不见"，那是拿可见性换整洁，不划算。
-fn group_state(panels: &[Panel], g: Group) -> State {
-    // ⚠️ 起点是 **Muted 不是 Good**（测试抓出来的）：
-    //    从 Good 起折叠的话，"这一组全是【未接入】"会报成 **正常** —— 那是骗人的。
-    //    Muted 在 worst() 里排在 Good 之下（行级合并需要那样），
-    //    所以这里从 Muted 起：全未接入 → Muted ✓；有一个正常 → Good ✓。
-    panels
-        .iter()
-        .filter(|p| p.group == g)
-        .fold(State::Muted, |acc, p| acc.worst(p.state))
-}
+
 
 /// 子菜单标签栏（每组带一个状态点 + 文字）。
 fn render_subtabs(panels: &[Panel], cur: Group) -> String {
@@ -2337,7 +2004,7 @@ fn render_debug_cards(g: Group) -> String {
                 ),
                 None => String::new(),
             };
-            let hint = match r.hint {
+            let hint = match &r.hint {
                 Some(x) => format!("<span class=\"hint\">{}</span>", html_escape(x)),
                 None => String::new(),
             };
@@ -2373,7 +2040,14 @@ fn render_debug_cards(g: Group) -> String {
         } else {
             format!("<div class=\"acts\">{acts}</div>")
         };
-        let body = p.body.clone().unwrap_or_default();
+        // ⭐ `core` 只描述"**有什么**"（一张图 / 一个矩阵 / 一个电平条），
+        //    **怎么画是这一层的事** —— 所以下面三个渲染函数都在这儿。
+        let body = match &p.body {
+            Some(Body::Image { path, w, h }) => nv12_to_data_uri(path, *w, *h).unwrap_or_default(),
+            Some(Body::Grid8x8 { cells }) => render_tof_grid(cells),
+            Some(Body::Meter { dbfs }) => render_meter(*dbfs),
+            None => String::new(),
+        };
         let note = match &p.note {
             Some(n) => format!("<p class=\"cnote\">{}</p>", html_escape(n)),
             None => String::new(),
@@ -2504,13 +2178,6 @@ mod tests {
         assert!(matches!(tof_parse("ts=1 valid=2 d=1,2,3"), TofState::Err(_)));
     }
 
-    #[test]
-    fn 有效格的判据() {
-        assert!(tof_cell_valid(5));    // 有效
-        assert!(tof_cell_valid(6));
-        assert!(!tof_cell_valid(255)); // 无数据
-        assert!(!tof_cell_valid(0));   // 无目标
-    }
 
     #[test]
     fn 配色是顺序型且不越界() {
@@ -2588,37 +2255,9 @@ mod tests {
         assert!(got.is_none());
     }
 
-    #[test]
-    fn 模长就用勾股定理() {
-        let a = ImuReading { x: 3.0, y: 4.0, z: 0.0 };
-        assert!((a.magnitude() - 5.0).abs() < 1e-9);
-        // 静止时应当等于重力 —— 这条是页面上的自检判据
-        let g = ImuReading { x: 0.0, y: 0.0, z: -G_STANDARD };
-        assert!((g.magnitude() - G_STANDARD).abs() < 1e-9);
-    }
 
-    #[test]
-    fn 倾角_重力朝下就是零度() {
-        let a = ImuReading { x: 0.0, y: 0.0, z: -G_STANDARD };
-        let (p, r) = a.tilt_deg();
-        assert!(p.abs() < 1e-6, "俯仰应为 0，实际 {p}");
-        assert!(r.abs() < 1e-6, "横滚应为 0，实际 {r}");
-    }
 
-    #[test]
-    fn 倾角_重力朝侧面就是九十度() {
-        let a = ImuReading { x: -G_STANDARD, y: 0.0, z: 0.0 };
-        let (_p, r) = a.tilt_deg();
-        assert!((r - 90.0).abs() < 1e-6, "横滚应为 +90，实际 {r}");
-    }
 
-    #[test]
-    fn 倾角_零向量不panic() {
-        // ⚠️ 除以零会出 NaN，页面上就变成 "NaN°" —— 挡掉
-        let a = ImuReading { x: 0.0, y: 0.0, z: 0.0 };
-        let (p, r) = a.tilt_deg();
-        assert_eq!((p, r), (0.0, 0.0));
-    }
 
     // ── IMU · 陀螺仪 ─────────────────────────────────────────────
     /// ⭐ 回归测试：陀螺仪的量程文件是 `in_anglvel_scale`，**不是** `in_accel_scale`。
@@ -2674,54 +2313,9 @@ mod tests {
         assert!((w.magnitude() - 5.0).abs() < 1e-9);
     }
 
-    #[test]
-    fn 陀螺仪静止判据() {
-        // ⭐ 判据本身就是"自然界有已知答案"：静止 = 0
-        assert_eq!(gyro_verdict(0.0).0, State::Good);
-        // 实测静止噪声约 0.3 °/s —— 必须落在 good 里，否则页面会一直报黄
-        assert_eq!(gyro_verdict(0.3).0, State::Good);
-        assert_eq!(gyro_verdict(GYRO_REST_DPS - 0.01).0, State::Good);
-        // 过门槛就不是"静止"了
-        assert_eq!(gyro_verdict(GYRO_REST_DPS + 0.01).0, State::Warning);
-        assert_eq!(gyro_verdict(300.0).0, State::Warning);
-        // ⚠️ 一个容易写错的地方：静止判据是 **<**，负角速度取绝对值后同样成立
-        //    （模长天然非负，所以这里只需要确认 0 那一侧）
-        assert_eq!(gyro_verdict(-0.0).0, State::Good);
-    }
 
     // ── 面板模型 ─────────────────────────────────────────────────
-    #[test]
-    fn 状态合并是取更严重的那个() {
-        // ⭐ 工作模式每模块只有一个健康位 —— 合并规则写错，页面就会"报喜不报忧"
-        assert_eq!(State::Good.worst(State::Warning), State::Warning);
-        assert_eq!(State::Warning.worst(State::Good), State::Warning);
-        assert_eq!(State::Good.worst(State::Critical), State::Critical);
-        assert_eq!(State::Critical.worst(State::Good), State::Critical);
-        assert_eq!(State::Warning.worst(State::Serious), State::Serious);
-        // ⚠️ "未接入"排在正常【之下】—— 它不该把整块面板判成故障
-        assert_eq!(State::Good.worst(State::Muted), State::Good);
-        assert_eq!(State::Muted.worst(State::Good), State::Good);
-    }
 
-    #[test]
-    fn 状态是三重编码_不是只有颜色() {
-        // ⚠️ 规范：状态不能只靠颜色表意（色盲/打印要读得出来）
-        for s in [
-            State::Good,
-            State::Warning,
-            State::Serious,
-            State::Critical,
-            State::Muted,
-            State::Busy,
-        ] {
-            assert!(!s.icon().is_empty(), "每种状态都要有图标");
-            assert!(!s.text().is_empty(), "每种状态都要有文字");
-            assert!(!s.cls().is_empty());
-        }
-        // 图标要和颜色对得上（别把"故障"画成绿点）
-        assert_eq!(State::Critical.icon(), "■");
-        assert_eq!(State::Good.icon(), "●");
-    }
 
     #[test]
     fn 工作模式一模块一行_且带那个关键数() {
@@ -2853,14 +2447,6 @@ mod tests {
         assert!(cam_status_parse("ts=1 ok=1").is_none());
     }
 
-    #[test]
-    fn 摄像头方差判据_死色和真画面要分开() {
-        // ⭐ 判据：Y 平面空间方差 —— "节点在"不算数，"有结构"才算
-        let flat = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 var=0.4").unwrap();
-        assert!(flat.var < CAM_FLAT_VAR, "一片纯色要落进「没成像」那一档");
-        let real = cam_status_parse("ts=1 state=idle ok=1 w=640 h=480 var=1204").unwrap();
-        assert!(real.var >= CAM_FLAT_VAR, "真实场景要落进「有结构」那一档");
-    }
 
     /// ⭐⭐ 这条是给一个**真踩过的坑**立的碑：
     /// 改名时把原来的 `page_shell(...)` 留在了片段函数里，于是：
@@ -2926,23 +2512,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn 标签上的点是那一组最坏的状态() {
-        let panels = vec![
-            假面板(Group::Soc, State::Good),
-            假面板(Group::Hat, State::Critical),
-            假面板(Group::Hat, State::Good),
-            假面板(Group::Bus, State::Muted),
-        ];
-        assert_eq!(group_state(&panels, Group::Soc), State::Good);
-        assert_eq!(group_state(&panels, Group::Hat), State::Critical); // 取最坏
-        assert_eq!(group_state(&panels, Group::Bus), State::Muted);
-        // ⚠️ 空组不能崩，也**不能报"正常"** —— 一个面板都没有，凭什么说正常？
-        assert_eq!(group_state(&[], Group::Soc), State::Muted);
-        // 全是"未接入"的组也只能报"未接入"，不能报"正常"
-        let only_muted = vec![假面板(Group::Bus, State::Muted)];
-        assert_eq!(group_state(&only_muted, Group::Bus), State::Muted);
-    }
 
     #[test]
     fn 页面文案不许写成说明书() {
@@ -2954,7 +2523,7 @@ mod tests {
                 assert!(!n.contains('\n'), "{} 的说明不能换行", p.title);
             }
             for r in &p.rows {
-                if let Some(h) = r.hint {
+                if let Some(h) = &r.hint {
                     assert!(h.chars().count() <= 30, "{} 的行内说明太长：{h}", r.label);
                 }
             }
@@ -2995,17 +2564,6 @@ mod tests {
         assert!(s.quat.is_none(), "全零要变成 None，不能是 [0,0,0,0]");
     }
 
-    #[test]
-    fn 体感姿态用的是和头部同一套公式() {
-        // 重力笔直朝下 → 俯仰横滚都是 0（和头部那颗的判据一致）
-        let g = ImuReading { x: 0.0, y: 0.0, z: -1.0 };
-        let (p, r) = g.tilt_deg();
-        assert!(p.abs() < 1e-9 && r.abs() < 1e-9, "应当水平：{p} {r}");
-        // 重力压向 -x → 横滚 90°，和头部那颗算出来的是同一个约定
-        let g = ImuReading { x: -1.0, y: 0.0, z: 0.0 };
-        let (_p, r) = g.tilt_deg();
-        assert!((r - 90.0).abs() < 1e-9, "实际 {r}");
-    }
 
     #[test]
     fn 新鲜度要能看出来() {

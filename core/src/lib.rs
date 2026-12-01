@@ -16,6 +16,9 @@
 //! grep -rn "/dev/\|tty\|serial\|i2c\|stty" core/src/    # 应该什么都没有
 //! ```
 
+pub mod judge;
+pub mod panel;
+
 /// 面板/模块的状态 —— **契约里的公共词汇**。
 ///
 /// ⚠️ 它是**三重的**：颜色 + 图标 + 文字，绝不能只靠颜色表意（色盲/打印要读得出来）。
@@ -112,8 +115,14 @@ pub struct JointState {
 }
 
 /// 一次 IMU 读数 —— 同样是设备无关的表示。
+///
+/// ⚠️ 两个来源填的字段不一样，但**形状是同一个**：
+///   · 头部那颗（I²C，BMI088）：只有 `accel`（所以用倾角当判据）
+///   · 机身那颗（总线，ID 200）：有 `gyro` + `quat` + `gravity`（所以用"模长=1"当判据）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImuReading {
+    /// 加速度 m/s²（传感器系）—— 头部那颗填这个
+    pub accel: [f64; 3],
     /// 传感器系角速度 rad/s
     pub gyro: [f64; 3],
     /// 四元数 (x, y, z, w)
@@ -126,6 +135,23 @@ pub struct ImuReading {
 }
 
 impl ImuReading {
+    /// 合加速度 —— ⭐ 静止时必须 ≈ 9.80665（重力）：这是"自然界有已知答案"的判据
+    pub fn accel_magnitude(&self) -> f64 {
+        (self.accel[0].powi(2) + self.accel[1].powi(2) + self.accel[2].powi(2)).sqrt()
+    }
+    /// 相对重力方向算倾角（度）。把加速度计当"水平仪"用 —— 返回 (俯仰, 横滚)。
+    ///
+    /// ⚠️ 它算的是**传感器自己那一系**的倾角。两个传感器**安装朝向不同**，
+    ///    所以**两块面板的倾角不能直接比** —— 能比的是"动的时候是不是一起动"。
+    pub fn tilt_deg(&self) -> (f64, f64) {
+        let m = self.accel_magnitude();
+        if m < 1e-6 {
+            return (0.0, 0.0);
+        }
+        let pitch = (self.accel[1] / m).asin().to_degrees();
+        let roll = (-self.accel[0] / m).asin().to_degrees();
+        (pitch, roll)
+    }
     /// 合角速度
     pub fn gyro_magnitude(&self) -> f64 {
         (self.gyro[0].powi(2) + self.gyro[1].powi(2) + self.gyro[2].powi(2)).sqrt()
@@ -162,6 +188,7 @@ pub trait RobotIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const G_T: f64 = 9.80665;
 
     #[test]
     fn 状态的字符串两边共用同一套词() {
@@ -193,6 +220,18 @@ mod tests {
         // 组级聚合的正确起点
         let all_muted = [State::Muted].iter().fold(State::Muted, |a, &b| a.worst(b));
         assert_eq!(all_muted, State::Muted, "全未接入不能报成正常");
+    }
+
+    #[test]
+    fn 倾角_重力朝下就是零度_朝侧面就是九十度() {
+        let flat = ImuReading { accel: [0.0, 0.0, -G_T], ..Default::default() };
+        let (p, r) = flat.tilt_deg();
+        assert!(p.abs() < 1e-9 && r.abs() < 1e-9, "水平时应当都是 0");
+        let side = ImuReading { accel: [-G_T, 0.0, 0.0], ..Default::default() };
+        let (_p, r) = side.tilt_deg();
+        assert!((r - 90.0).abs() < 1e-9, "侧躺时横滚应当是 90，实际 {r}");
+        // ⚠️ 零向量不能出 NaN（除以零 → 页面上就是 "NaN°"）
+        assert_eq!(ImuReading::default().tilt_deg(), (0.0, 0.0));
     }
 
     #[test]

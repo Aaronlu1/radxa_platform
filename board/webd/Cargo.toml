@@ -9,5 +9,7 @@ description = "板上的网页控制台：登录 + 看日志"
 #   能一路编到链接，把「交叉编译 → 部署」这条链先走通。
 #   等链通了再加依赖（加依赖会牵出 sysroot 的问题，那是下一课）。
 [dependencies]
+# model + judgments live in core; webd only reads files and renders
+robot-core = { path = "../../core" }
 
 # release 档调小一点（板子只有 2 GB 内存，SD 卡也小）

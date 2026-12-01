@@ -1607,7 +1607,7 @@ fn cam_status_parse(line: &str) -> Option<CamStatus> {
             "note" => s.note = v.to_string(),
             "gain" => s.gain = v.parse().unwrap_or(0),
             "exp" => s.exp = v.parse().unwrap_or(0),
-            "tries" => s.tries = v.parse().unwrap_or(0),
+            "steps" => s.tries = v.parse().unwrap_or(0), // camd 的软件 AE 收敛用了几步
             _ => {}
         }
     }
@@ -1716,11 +1716,11 @@ fn panel_camera() -> Panel {
             "增益 / 曝光",
             match &st {
                 // ⚠️ 这台没跑 3A（rkaiq），所以这两个数是 camd **爬阶梯**试出来的
-                Some(s) if s.gain > 0 => format!("{} / {} · 试了 {} 档", s.gain, s.exp, s.tries),
+                Some(s) if s.gain > 0 => format!("{} / {} · 收敛 {} 步", s.gain, s.exp, s.tries),
                 _ => "—".into(),
             },
         )
-        .hint("⚠️ 没有自动曝光"),
+        .hint("软件 AE（不是 rkaiq）"),
     ];
 
     // ⭐ 把图**画出来** —— 平台的意义就是"看得见"。
@@ -1751,7 +1751,7 @@ fn panel_camera() -> Panel {
             nav: false,
         }],
         body,
-        note: Some("图已按帧内亮度拉伸（原始亮度见上面「亮度均值」）；方差≈0 = 没成像"),
+        note: Some("软件 AE 目标亮度 90；出图另做对比度拉伸（暗场景兜底）"),
     }
 }
 

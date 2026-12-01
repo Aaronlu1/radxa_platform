@@ -14,6 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "robotd"
+version = "0.1.0"
+dependencies = [
+ "robot-core",
+ "robot-device",
+]
+
+[[package]]
 name = "servoprobe"
 version = "0.1.0"
 dependencies = [

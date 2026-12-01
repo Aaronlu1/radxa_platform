@@ -66,18 +66,19 @@ const CAM_REQ: &str = "/run/webd/cam-req";
 /// 一片死黑/死白的方差 ≈ 0；真实场景通常几百以上。
 /// ⚠️ 它只能说明"没成一团死色"，**不能说明画面是对的** —— 所以图也要画出来给人看。
 
-/// 机身 IMU —— 由 **busd**（舵机/IMU 总线守护）写。格式见 board/busd/busd.sh。
+/// 机身 IMU —— 由 **robotd**（总线守护）写。格式见 `robot_device::imu::imu_line`。
 ///
 /// ⭐ **为什么是"读文件"而不是 webd 自己去开 /dev/ttyS2**：
-///    读它要先 `stty` 设 1 Mbps，那是"配设备"；而且**那条总线上还挂着 15 个舵机**，
-///    以后发动作指令必须有人独占它。所以让 busd 当那个人，webd 保持
+///    读它要先 `stty` 设 1 Mbps，那是"配设备"；而且**那条总线上还挂着舵机**，
+///    要发动作指令就必须有人独占它。所以让 `robotd` 当那个人，webd 保持
 ///    **只读文件、不碰设备、不起子进程** —— 这条线没破。
-const BUS_IMU_FILE: &str = "/run/busd/imu.txt";
+///    🔁 2026-12-01 之前那个"那个人"是 `busd`（bash），换成 `robotd`（Rust）之后
+///    **这条分工一个字都没变**，只有**目录名**跟着走了（`/run/busd` → `/run/robotd`）。
+const BUS_IMU_FILE: &str = "/run/robotd/imu.txt";
 
-/// ⭐ 舵机总线的**契约文件**（busd 写的，内容是 `servoprobe panel` 的输出）。
-/// 它和上面那些"原始数据文件"不是一回事：**它已经是一块描述好的面板了** ——
-/// 判据在 `servoprobe`（Rust，有测试），webd 这边**一行硬件知识都没有**。
-const SERVO_PANEL_FILE: &str = "/run/busd/servo-panel";
+/// ⭐ 舵机总线的**契约文件**（`robotd` 写的，内容是一整块描述好的面板）。
+/// 判据和排版都在 `robot-device`（Rust，有测试），webd 这边**一行硬件知识都没有**。
+const SERVO_PANEL_FILE: &str = "/run/robotd/servo-panel";
 /// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 const AUDIO_FLOOR_DB: f64 = -60.0;

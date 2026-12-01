@@ -21,6 +21,7 @@ resolver = "2"
 members = [
     "core",             # robot-core：纯逻辑 + 接口
     "device",           # robot-device：设备协议 + 适配
+    "services/robotd",  # ⭐ 总线守护（唯一碰 /dev/ttyS2 的进程）
     "board/servoprobe", # 板上工具（CLI）
     "board/webd",       # 网页控制台
 ]

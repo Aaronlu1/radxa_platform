@@ -29,7 +29,7 @@ define board_ip
 	 echo $$IP
 endef
 
-.PHONY: help check test build image deploy deploy-webd deploy-busd deploy-camd deploy-audio deploy-tof \
+.PHONY: help check test build image deploy deploy-webd deploy-robotd deploy-camd deploy-audio deploy-tof \
         verify sim portability dissect profile clean
 
 help:  ## 显示所有命令
@@ -60,10 +60,10 @@ test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
 	@command -v cargo >/dev/null || { echo "  ❌ 找不到 cargo —— 先 source env.sh（见 CLAUDE.md「环境速用」）"; exit 1; }
 	@set -o pipefail; cargo test --workspace 2>&1 | grep -E '^(running|test result)' | paste - -
 
-build:  ## 交叉编译板上二进制（servoprobe / webd）
+build:  ## 交叉编译板上二进制（robotd / servoprobe / webd）
 	@echo "== 从 workspace 根编（产物在根 target/）=="
-	@cargo zigbuild --release --target $(TARGET) -p servoprobe -p webd 2>&1 | tail -2
-	@ls -l target/$(OUTDIR)/release/servoprobe target/$(OUTDIR)/release/webd
+	@cargo zigbuild --release --target $(TARGET) -p robotd -p servoprobe -p webd 2>&1 | tail -2
+	@ls -l target/$(OUTDIR)/release/robotd target/$(OUTDIR)/release/servoprobe target/$(OUTDIR)/release/webd
 
 image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"
@@ -73,9 +73,10 @@ image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
 	@install -m 755 target/$(OUTDIR)/release/webd cache/prebuilt/webd
 	@install -m 755 target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
-	@echo "  已刷新：webd / servoprobe"
+	@install -m 755 target/$(OUTDIR)/release/robotd cache/prebuilt/robotd
+	@echo "  已刷新：webd / servoprobe / robotd"
 
-deploy: deploy-webd deploy-busd deploy-camd deploy-audio verify  ## 部署全部并核验
+deploy: deploy-robotd deploy-webd deploy-camd deploy-audio verify  ## 部署全部并核验
 	@echo "✅ 全部部署完（tofd 只能在板上编，见 board/tof/deploy.sh）"
 
 deploy-webd:  ## 只部署网页控制台
@@ -85,9 +86,9 @@ deploy-webd:  ## 只部署网页控制台
 	 scp -q webd.service $$USER_NAME@$$IP:/tmp/webd.service && \
 	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD" < deploy.sh | tail -6
 
-deploy-busd:  ## 只部署总线守护（连 servoprobe 一起）
+deploy-robotd:  ## 部署总线守护（⭐ 带一次交班：busd → robotd）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
-	 sh board/busd/deploy-busd.sh $$IP $$USER_NAME | tail -8
+	 sh services/robotd/deploy-robotd.sh $$IP $$USER_NAME | tail -30
 
 deploy-camd:  ## 只部署摄像头守护
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \

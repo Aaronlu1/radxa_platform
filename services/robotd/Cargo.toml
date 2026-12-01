@@ -1,0 +1,10 @@
+[package]
+name = "robotd"
+version = "0.1.0"
+edition = "2021"
+
+# ⭐ 它**只**依赖 core + device —— 应用层就是"把这两层组装成一个能跑的东西"。
+#    ⛔ 别在这里写协议、别在这里写判据：那两个地方都有测试。
+[dependencies]
+robot-core = { path = "../../core" }
+robot-device = { path = "../../device" }

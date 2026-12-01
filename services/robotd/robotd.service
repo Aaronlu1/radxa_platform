@@ -1,0 +1,40 @@
+[Unit]
+Description=机器人总线守护 —— 唯一碰 /dev/ttyS2 的进程；读机身 IMU + 舵机面板写 /run/robotd/
+After=local-fs.target
+# ⚠️ 不靠 systemd 的顺序兜底：进程自己会重试（拿不到总线就退出，systemd 5 秒后再拉起）。
+#    所以"上位机 / HAT 晚一点才上电"这种情况，它自己就能好。
+
+[Service]
+Type=simple
+# ⭐ **这台机器现在装了哪几个舵机**（`ROBOTD_SERVO_IDS`）**不写在这里** ——
+#   那是"这台机器有什么"，在 `board/machine.conf` 里，构建/部署时写成 drop-in：
+#       /etc/systemd/system/robotd.service.d/machine.conf
+#   ⭐ 这样这个 unit 文件保持**可移植**（换台机器照用），机器事实只有一处。
+#   ⚠️ drop-in 里的值**必须带引号**：systemd 的 Environment= 按空格切分 ——
+#     不引起来 `ROBOTD_SERVO_IDS=20 21 22 …` 会被当成 7 个赋值，**只有 "20" 生效，
+#     而且不报任何错**（实测过：页面上只剩 1 台舵机）。
+ExecStart=/usr/local/bin/robotd
+
+# ⚠️ /dev/ttyS2 是 root:dialout 0660 —— 进 dialout 组才开得动。
+#    而 `stty`（`Bus::open` 内部调的）也要能打开它，所以这里必须是【设备属组】，
+#    不能只靠 RuntimeDirectory。
+User=robotd
+Group=dialout
+
+# ⭐ /run 是 root:root 755 —— 非 root 用户创不出文件。
+#    RuntimeDirectory 让 systemd 建 /run/robotd/ 并交给这个服务用户。
+#    （tofd / audiod / busd 都踩过这个坑：服务 active、日志正常、文件却不存在。）
+RuntimeDirectory=robotd
+RuntimeDirectoryMode=0755
+
+Restart=always
+RestartSec=5
+
+# 它只碰串口和运行目录
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

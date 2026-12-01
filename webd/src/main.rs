@@ -125,7 +125,18 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
     if reader.read_line(&mut line)? == 0 {
         return Ok(());
     }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    // ⭐ 请求行里是**整个 target**（含 `?g=hat` 这种查询串）—— 要拆开：
+    //   路径用来路由，查询串里带的是"调试模式选中的子菜单"。
+    let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let group = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("g="))
+        .map(Group::from_key)
+        .unwrap_or(Group::Soc);
 
     // ── 头 ──
     let mut auth_header = String::new();
@@ -171,7 +182,7 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         "/debug" => {
-            let body = render_debug();
+            let body = render_debug(group);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         // ── 局部刷新用的两个"片段"接口 ──
@@ -185,7 +196,7 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         "/api/debug" => {
-            let body = render_debug_cards();
+            let body = render_debug_cards(group);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         "/log" => {
@@ -1070,7 +1081,50 @@ struct Action {
     nav: bool,
 }
 
+/// 调试模式的**子菜单**：按【物理单元】分，不按"我加的顺序"。
+///
+/// ⭐ 理由：调试的时候你手上摸的是**一块板/一条线**，不是"一个功能"。
+///    SoC 本体是芯片自己的事；HAT 上那几样（音频/头部 IMU/ToF/摄像头）
+///    是**同一块小板**上的东西；舵机总线是**一条线**上的东西。
+/// ⚠️ 而且分组带来一个额外好处：**没选中的组不刷新** ——
+///    摄像头那张内联图（~103 KB）只在选中 HAT 时才传，
+///    其余子菜单每拍只有 1~2 KB。
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Soc,
+    Hat,
+    Bus,
+}
+
+impl Group {
+    const ALL: [Group; 3] = [Group::Soc, Group::Hat, Group::Bus];
+
+    fn key(self) -> &'static str {
+        match self {
+            Group::Soc => "soc",
+            Group::Hat => "hat",
+            Group::Bus => "bus",
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Group::Soc => "SoC 本体",
+            Group::Hat => "HAT（i2c-2 / i2c-3）",
+            Group::Bus => "舵机总线（ttyS2）",
+        }
+    }
+    fn from_key(k: &str) -> Group {
+        match k {
+            "hat" => Group::Hat,
+            "bus" => Group::Bus,
+            _ => Group::Soc,
+        }
+    }
+}
+
 struct Panel {
+    /// ⭐ 它属于哪个子菜单 —— 见 `Group` 的注释
+    group: Group,
     title: &'static str,
     /// 它挂在哪条总线上 —— ⭐ 分组按**总线**，因为调硬件就是总线视角
     ///（"这条线上还有谁在说话"/"谁占着它"）
@@ -1120,6 +1174,7 @@ fn panel_soc() -> Panel {
         State::Good
     };
     Panel {
+        group: Group::Soc,
         title: "SoC 本体",
         bus: "SoC",
         state: temp_state.worst(mem_state),
@@ -1158,6 +1213,7 @@ fn panel_accel() -> Panel {
         );
     }
     Panel {
+        group: Group::Soc,
         title: "加速器",
         bus: "SoC",
         state: if miss == 0 { State::Good } else { State::Serious },
@@ -1224,6 +1280,7 @@ fn panel_audio() -> Panel {
         )
     });
     Panel {
+        group: Group::Hat,
         title: "音频（codec · mic · 喇叭）",
         bus: "i2c-3",
         state,
@@ -1291,6 +1348,7 @@ fn panel_head_imu() -> Panel {
         _ => "缺设备".into(),
     };
     Panel {
+        group: Group::Hat,
         title: "头部 IMU（BMI088）",
         bus: "i2c-3",
         state,
@@ -1305,6 +1363,7 @@ fn panel_head_imu() -> Panel {
 fn panel_tof() -> Panel {
     match tof_read() {
         TofState::Missing => Panel {
+            group: Group::Hat,
             title: "ToF（VL53L5CX）",
             bus: "i2c-3",
             state: State::Muted,
@@ -1315,6 +1374,7 @@ fn panel_tof() -> Panel {
             note: Some("tofd 起了吗？（systemctl status tofd）"),
         },
         TofState::Err(e) => Panel {
+            group: Group::Hat,
             title: "ToF（VL53L5CX）",
             bus: "i2c-3",
             state: State::Critical,
@@ -1345,6 +1405,7 @@ fn panel_tof() -> Panel {
             g.push_str("</div>");
             let state = if f.valid == 0 { State::Warning } else { State::Good };
             Panel {
+                group: Group::Hat,
                 title: "ToF（VL53L5CX）",
                 bus: "i2c-3",
                 state,
@@ -1370,6 +1431,7 @@ fn panel_body_imu() -> Panel {
     let s = match parsed {
         None => {
             return Panel {
+                group: Group::Bus,
                 title: "机身 IMU（总线 ID 200）",
                 bus: "ttyS2",
                 state: State::Muted,
@@ -1384,6 +1446,7 @@ fn panel_body_imu() -> Panel {
     };
     if !s.ok {
         return Panel {
+            group: Group::Bus,
             title: "机身 IMU（总线 ID 200）",
             bus: "ttyS2",
             state: State::Critical,
@@ -1412,6 +1475,7 @@ fn panel_body_imu() -> Panel {
     };
 
     Panel {
+        group: Group::Bus,
         title: "机身 IMU（总线 ID 200）",
         bus: "ttyS2",
         state: gs.worst(ast),
@@ -1739,6 +1803,7 @@ fn panel_camera() -> Panel {
     };
 
     Panel {
+        group: Group::Hat,
         title: "摄像头（imx219 + ISP）",
         bus: "i2c-2",
         state,
@@ -1812,7 +1877,8 @@ fn panel_servo_bus() -> Panel {
         Some(v) => v,
         None => {
             return Panel {
-                title: "舵机总线（15 舵机）",
+                group: Group::Bus,
+                title: "舵机总线",
                 bus: "ttyS2",
                 state: State::Muted,
                 summary: "无数据".into(),
@@ -1892,6 +1958,7 @@ fn panel_servo_bus() -> Panel {
     Panel {
         // ⚠️ 标题里**不写台数** —— 台数是会变的（拆了一条腿就少 5 台），
         //    写死就会撒谎。台数在 summary 里（"10/10 在"），那个是**实测**的。
+        group: Group::Bus,
         title: "舵机总线",
         bus: "ttyS2",
         state,
@@ -1952,6 +2019,17 @@ h1{font-size:14px;margin:0;font-weight:600}
 .wbus{color:var(--ink2);font-size:10px}
 .wstate{font-size:11px}
 .wval{text-align:right;font-variant-numeric:tabular-nums}
+/* ── 调试模式的子菜单 ──
+   ⭐ 每组带一个状态点 + 文字：**只看得到选中那组时，别组的问题必须还能看见**，
+      否则"更清晰"就变成了"看不见"。 */
+.subtabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px}
+.subtabs a{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;
+ border:1px solid var(--border);border-radius:8px;background:var(--surface);
+ color:var(--ink2);text-decoration:none;font-size:11.5px}
+.subtabs a:hover{border-color:#519ced}
+.subtabs a.on{color:var(--ink);border-color:#519ced}
+.subtabs .sstate{font-size:10px;opacity:.85}
+.subtabs a.on .sstate{opacity:1}
 /* 调试模式：卡片 */
 /* ⚠️ align-items:start 是必须的：不然同一行的卡片会被拉到一样高，
    于是短卡（SoC）下面空一大块、长卡（ToF）把整行撑高 —— 白扔屏幕。 */
@@ -2026,6 +2104,9 @@ const JS: &str = r#"
   }
 
   function tick() {
+    // ⚠️ **每次都从 dataset 现读** —— 切了子菜单之后 api 会变，
+    //    在初始化时读一次（闭包捕获）就会一直刷老那一组。
+    var api = el.dataset.api;
     fetch(api, { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.text() : null; })
       .then(function (t) { if (t !== null) el.innerHTML = t; })
@@ -2046,6 +2127,21 @@ const JS: &str = r#"
   window.act = function (a) {
     fetch(a.getAttribute('href'), { cache: 'no-store' })
       .then(function () { setTimeout(tick, 400); });
+    return false;
+  };
+
+  // ⭐ 调试模式的子菜单：切过去就只刷那一组。
+  //    链接本身是 `href="/debug?g=…"` —— **没 JS 时它就是普通跳转**（照样能用）。
+  window.tab = function (a) {
+    var api = a.getAttribute('data-api');
+    fetch(api, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (t) {
+        if (t !== null) {
+          el.innerHTML = t;
+          el.dataset.api = api;      // ⭐ 之后每拍只刷这一组
+        }
+      });
     return false;
   };
 
@@ -2122,8 +2218,46 @@ fn render_work_rows() -> String {
     format!("<div class=\"work\">\n{rows}</div>")
 }
 
+/// 一个组里**最坏的状态** —— 子菜单标签上那个点用它。
+///
+/// ⭐ 这是"分组视图"的**必要配套**：当屏幕上只看得到选中的那一组时，
+///    **别的组出了问题必须还能在某处看见** ——
+///    否则"更清晰"就变成了"看不见"，那是拿可见性换整洁，不划算。
+fn group_state(panels: &[Panel], g: Group) -> State {
+    // ⚠️ 起点是 **Muted 不是 Good**（测试抓出来的）：
+    //    从 Good 起折叠的话，"这一组全是【未接入】"会报成 **正常** —— 那是骗人的。
+    //    Muted 在 worst() 里排在 Good 之下（行级合并需要那样），
+    //    所以这里从 Muted 起：全未接入 → Muted ✓；有一个正常 → Good ✓。
+    panels
+        .iter()
+        .filter(|p| p.group == g)
+        .fold(State::Muted, |acc, p| acc.worst(p.state))
+}
+
+/// 子菜单标签栏（每组带一个状态点 + 文字）。
+fn render_subtabs(panels: &[Panel], cur: Group) -> String {
+    let mut s = String::from("<nav class=\"subtabs\">");
+    for g in Group::ALL {
+        let st = group_state(panels, g);
+        let on = if g == cur { " class=\"on\"" } else { "" };
+        s.push_str(&format!(
+            "<a{on} href=\"/debug?g={key}\" data-api=\"/api/debug?g={key}\" onclick=\"return tab(this)\">\
+             <span class=\"dot {cls}\">{ic}</span>{title}\
+             <span class=\"sstate {cls}\">{stext}</span></a>",
+            key = g.key(),
+            cls = st.cls(),
+            ic = st.icon(),
+            title = g.title(),
+            stext = st.text(),
+        ));
+    }
+    s.push_str("</nav>");
+    s
+}
+
 /// **调试模式**：卡片 + 原始值 + 判据 + 动作 —— 独立测任何一个模块。
-fn render_debug() -> String {
+/// `g` 是当前选中的子菜单：**只渲染那一组**（也意味着别组的数据不刷新）。
+fn render_debug(g: Group) -> String {
     let log = format!(
         "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
          <pre>{}</pre></details>",
@@ -2131,14 +2265,15 @@ fn render_debug() -> String {
     );
     // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
     //    它只在打开页面时抓一次，要看新的就手动刷。
-    page_shell(Mode::Debug, &format!("{}\n{log}", render_debug_cards()))
+    page_shell(Mode::Debug, &format!("{}\n{log}", render_debug_cards(g)))
 }
 
-/// 调试模式那几张卡片的**片段**（不含日志）。
-fn render_debug_cards() -> String {
+/// 调试模式那一组卡片的**片段**（不含日志）。
+fn render_debug_cards(g: Group) -> String {
     let panels = build_panels();
+    let tabs = render_subtabs(&panels, g);
     let mut cards = String::new();
-    for p in &panels {
+    for p in panels.iter().filter(|p| p.group == g) {
         let mut rows = String::new();
         for r in &p.rows {
             let dot = match r.state {
@@ -2211,7 +2346,7 @@ fn render_debug_cards() -> String {
     //    （踩过：改名时把原来的 page_shell 调用留在里面了，于是
     //      `/api/debug` 每次返回**整页**，而 JS 把整页塞进 #live ——
     //      页面上就出现了两个页头。**"片段"和"整页"必须泾渭分明。**）
-    format!("<div class=\"grid\">\n{cards}</div>")
+    format!("{tabs}\n<div class=\"grid\">\n{cards}</div>")
 }
 
 fn render_log_fragment() -> String {
@@ -2713,13 +2848,16 @@ mod tests {
     ///    所以用测试钉住：片段里不许有 `<html>`/`<header>`。
     #[test]
     fn 片段接口只能给片段_不许带整页的壳() {
-        let cards = render_debug_cards();
-        assert!(cards.contains("<section class=\"card\""), "该有卡片");
-        for bad in ["<!doctype", "<html", "<header", "id=\"live\"", "<style"] {
-            assert!(
-                !cards.to_lowercase().contains(&bad.to_lowercase()),
-                "调试片段里不该出现 {bad}"
-            );
+        for g in Group::ALL {
+            let cards = render_debug_cards(g);
+            assert!(cards.contains("<section class=\"card\""), "该有卡片");
+            for bad in ["<!doctype", "<html", "<header", "id=\"live\"", "<style"] {
+                assert!(
+                    !cards.to_lowercase().contains(&bad.to_lowercase()),
+                    "调试片段（{}）里不该出现 {bad}",
+                    g.key()
+                );
+            }
         }
         let rows = render_work_rows();
         assert!(rows.contains("class=\"wrow\""), "该有行");
@@ -2729,6 +2867,59 @@ mod tests {
                 "工作片段里不该出现 {bad}"
             );
         }
+    }
+
+    fn 假面板(g: Group, s: State) -> Panel {
+        Panel {
+            group: g,
+            title: "假面板",
+            bus: "x",
+            state: s,
+            summary: "x".into(),
+            rows: vec![],
+            actions: vec![],
+            body: None,
+            note: None,
+        }
+    }
+
+    /// ⭐⭐ 两个一起测，因为它们是**同一件事的两半**：
+    ///  ① 只看得到选中的那一组（"更清晰"）；
+    ///  ② 但**别组的问题必须还能在子菜单标签上看见** ——
+    ///     否则"更清晰"就变成了"看不见"，那是拿可见性换整洁。
+    #[test]
+    fn 调试模式按组渲染_但别组的状态要在标签上看得见() {
+        let panels = build_panels();
+        for g in Group::ALL {
+            let html = render_debug_cards(g);
+            // ① 卡片数量 == 这一组的面板数（一个不多、一个不少）
+            let want = panels.iter().filter(|p| p.group == g).count();
+            let got = html.matches("<section class=\"card\"").count();
+            assert_eq!(got, want, "{} 组的卡片数不对", g.key());
+            assert!(want > 0, "{} 组一个面板都没有（那是分组写错了）", g.key());
+            // ② 三个标签都在（含没选中的那两个，带它们自己的状态点）
+            for t in Group::ALL {
+                assert!(html.contains(t.key()), "标签栏缺 {}", t.key());
+            }
+        }
+    }
+
+    #[test]
+    fn 标签上的点是那一组最坏的状态() {
+        let panels = vec![
+            假面板(Group::Soc, State::Good),
+            假面板(Group::Hat, State::Critical),
+            假面板(Group::Hat, State::Good),
+            假面板(Group::Bus, State::Muted),
+        ];
+        assert_eq!(group_state(&panels, Group::Soc), State::Good);
+        assert_eq!(group_state(&panels, Group::Hat), State::Critical); // 取最坏
+        assert_eq!(group_state(&panels, Group::Bus), State::Muted);
+        // ⚠️ 空组不能崩，也**不能报"正常"** —— 一个面板都没有，凭什么说正常？
+        assert_eq!(group_state(&[], Group::Soc), State::Muted);
+        // 全是"未接入"的组也只能报"未接入"，不能报"正常"
+        let only_muted = vec![假面板(Group::Bus, State::Muted)];
+        assert_eq!(group_state(&only_muted, Group::Bus), State::Muted);
     }
 
     #[test]

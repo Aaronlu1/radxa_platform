@@ -8,9 +8,6 @@ description = "飞特（Feetech）总线探测：谁在这条线上"
 #    波特率用 `stty` 设（std 里没有 termios，加 libc 会牵出别的），
 #    设完之后我们只管读写字节。
 [dependencies]
+robot-core = { path = "../../core" }
+robot-device = { path = "../../device" }
 
-[profile.release]
-opt-level = "z"
-lto = true
-strip = true
-panic = "abort"

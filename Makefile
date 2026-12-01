@@ -61,11 +61,9 @@ test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
 	@cd board/webd && cargo test --quiet 2>&1 | tail -3
 
 build:  ## 交叉编译板上二进制（servoprobe / webd）
-	@echo "== servoprobe =="
-	@cd board/servoprobe && cargo zigbuild --release --target $(TARGET) 2>&1 | tail -1
-	@echo "== webd =="
-	@cd board/webd && cargo zigbuild --release --target $(TARGET) 2>&1 | tail -1
-	@ls -l board/servoprobe/target/$(OUTDIR)/release/servoprobe board/webd/target/$(OUTDIR)/release/webd
+	@echo "== 从 workspace 根编（产物在根 target/）=="
+	@cargo zigbuild --release --target $(TARGET) -p servoprobe -p webd 2>&1 | tail -2
+	@ls -l target/$(OUTDIR)/release/servoprobe target/$(OUTDIR)/release/webd
 
 image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"
@@ -73,8 +71,8 @@ image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 	@sudo sh tools/make-image.sh
 
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
-	@install -m 755 board/webd/target/$(OUTDIR)/release/webd cache/prebuilt/webd
-	@install -m 755 board/servoprobe/target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
+	@install -m 755 target/$(OUTDIR)/release/webd cache/prebuilt/webd
+	@install -m 755 target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
 	@echo "  已刷新：webd / servoprobe"
 
 deploy: deploy-webd deploy-busd deploy-camd deploy-audio verify  ## 部署全部并核验
@@ -82,8 +80,8 @@ deploy: deploy-webd deploy-busd deploy-camd deploy-audio verify  ## 部署全部
 
 deploy-webd:  ## 只部署网页控制台
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
-	 cd board/webd && \
 	 scp -q target/$(OUTDIR)/release/webd $$USER_NAME@$$IP:/tmp/webd && \
+	 cd board/webd && \
 	 scp -q webd.service $$USER_NAME@$$IP:/tmp/webd.service && \
 	 ssh $$USER_NAME@$$IP "bash -s -- $$USER_NAME:$$USER_PASSWORD" < deploy.sh | tail -6
 
@@ -121,6 +119,5 @@ profile:  ## 把 rootfs 提炼成可 diff 的画像（用法：make profile IMG=
 	@sh tools/profile-rootfs.sh $(IMG)
 
 clean:  ## 清掉编译产物（不碰 cache/ 里的大件）
-	@cd board/servoprobe && cargo clean
-	@cd board/webd && cargo clean
-	@echo "  已清"
+	@cargo clean
+	@echo "  已清（workspace 根 target/）"

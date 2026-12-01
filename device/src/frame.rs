@@ -1,0 +1,241 @@
+//! 飞特（Feetech）**帧**：构造与解析。**全是纯函数** —— 不碰串口，所以能单测。
+//!
+//! ```text
+//! 主机发：  FF FF <ID> <LEN> <INSTR> <参数…> <校验>
+//! 设备回：  FF FF <ID> <LEN> <错误码> <参数…> <校验>
+//! 校验 = ~(ID + LEN + INSTR + 参数…) & 0xFF        ← 一补数，**不是 CRC**
+//! ```
+//!
+//! ⚠️ **LEN 数的是「LEN 之后的字节」** = 指令(1) + 参数(n) + 校验(1)。
+//!    所以 PING 的 LEN 是 2，READ 两个参数的 LEN 是 4。**算错整条帧就散了。**
+
+pub const PING: u8 = 0x01;
+pub const READ: u8 = 0x02;
+pub const WRITE: u8 = 0x03;
+
+/// 一补数校验和。⚠️ 飞特 **HD1910（FT-HLS）是这一种**，不是 Dynamixel 那种 16 位 CRC。
+///    （参考实现里日志的 "CRC error" 是 rustypot 对校验和失败的叫法 —— 别去查多项式。）
+pub fn checksum(body: &[u8]) -> u8 {
+    !body.iter().fold(0u8, |a, &b| a.wrapping_add(b))
+}
+
+/// 拼一个包。`params` 是指令后面的参数（READ 是 地址+字节数，WRITE 是 地址+数据）。
+pub fn packet(id: u8, instr: u8, params: &[u8]) -> Vec<u8> {
+    let mut body = vec![id, (params.len() + 2) as u8, instr];
+    body.extend_from_slice(params);
+    let chk = checksum(&body);
+    let mut p = vec![0xFF, 0xFF];
+    p.extend_from_slice(&body);
+    p.push(chk);
+    p
+}
+
+pub fn ping_packet(id: u8) -> Vec<u8> {
+    packet(id, PING, &[])
+}
+
+pub fn read_packet(id: u8, addr: u8, len: u8) -> Vec<u8> {
+    packet(id, READ, &[addr, len])
+}
+
+/// 写 2 字节（低字节在前）。
+pub fn write_packet(id: u8, addr: u8, val: u16) -> Vec<u8> {
+    packet(id, WRITE, &[addr, (val & 0xFF) as u8, (val >> 8) as u8])
+}
+
+/// 在收到的字节流里找设备的应答 `FF FF <id> <len> <err> <数据…> <chk>`，
+/// 返回 `(错误码, 数据)`。
+///
+/// ⚠️ **两个坑叠在一起**：
+///   1. 半双工 → 前面可能有【自己发出去的回声】，所以是"搜"不是"读第一个包"。
+///   2. ⭐ 更要命：**PING 的回声本身就是个合法帧** ——
+///      `FF FF C8 02 01 34` 和应答 `FF FF C8 02 00 35` 结构完全一样、校验和也都算得过。
+///      所以光"找到一个合法帧"会把**自己的回声**当成应答（错误码读成 0x01 —— 那是 PING 的指令码）。
+///      → 要把【原样等于我们发出去的包】的那一段跳过去。
+pub fn find_frame(buf: &[u8], id: u8, sent: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let mut i = 0;
+    while i + 4 < buf.len() {
+        if buf[i] == 0xFF && buf[i + 1] == 0xFF && buf[i + 2] == id {
+            let len = buf[i + 3] as usize;
+            if len >= 2 {
+                let end = i + 4 + len; // 帧尾（不含）
+                if end <= buf.len() {
+                    let body = &buf[i + 2..end - 1]; // ID, LEN, 错误码, 数据…
+                    let chk = buf[end - 1];
+                    if checksum(body) == chk {
+                        if &buf[i..end] == sent {
+                            i += 1; // 是我们自己的回声，继续往后找
+                            continue;
+                        }
+                        return Some((buf[i + 4], buf[i + 5..end - 1].to_vec()));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 2 字节小端。
+pub fn u16_le(b: &[u8]) -> u16 {
+    (b[0] as u16) | ((b[1] as u16) << 8)
+}
+
+/// 有符号 16 位（小端）。⚠️ **忘了符号位，静止时的 -28 会变成 65508**。
+pub fn i16_le(b: &[u8]) -> i16 {
+    u16_le(b) as i16
+}
+
+/// ⭐ **半精度浮点（binary16）→ f32**。
+/// 四元数的 x/y/z 三个分量是 **half**（各 2 字节），不是 i16 ——
+/// 位布局：符号 1 位 · 阶码 5 位（偏移 15）· 尾数 10 位。
+///
+/// ⚠️ 别和定点 Q 格式搞混：`0x360F` = **0.3787**（浮点），当 i16 读就是 13839 ——
+///    差 3 万倍，而且**看着仍然"有数"**。
+pub fn half_to_f32(h: u16) -> f32 {
+    let sign = (h >> 15) & 1;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let mant = (h & 0x3FF) as f32;
+    let val = match exp {
+        0 => mant * 2f32.powi(-24), // 次正规数
+        31 => {
+            if mant == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => (1.0 + mant / 1024.0) * 2f32.powi(exp - 15),
+    };
+    if sign == 1 {
+        -val
+    } else {
+        val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 校验和按飞特的算法() {
+        assert_eq!(checksum(&[0xC8, 0x02, 0x01]), 0x34); // ID=200
+        assert_eq!(checksum(&[0x01, 0x02, 0x01]), 0xFB);
+        assert_eq!(checksum(&[0xC8, 0x02, 0x00]), 0x35);
+    }
+
+    #[test]
+    fn ping_包长得对() {
+        assert_eq!(ping_packet(200), vec![0xFF, 0xFF, 0xC8, 0x02, 0x01, 0x34]);
+        assert_eq!(ping_packet(1), vec![0xFF, 0xFF, 0x01, 0x02, 0x01, 0xFB]);
+    }
+
+    #[test]
+    fn read_包长得对() {
+        // LEN = 指令(1) + 参数(2) + 校验(1) = 4；校验 = ~(C8+04+02+03+02) = 0x2C
+        assert_eq!(
+            read_packet(200, 0x03, 2),
+            vec![0xFF, 0xFF, 0xC8, 0x04, 0x02, 0x03, 0x02, 0x2C]
+        );
+    }
+
+    #[test]
+    fn write_包是低字节在前() {
+        let p = write_packet(10, 0x2A, 0x1234);
+        assert_eq!(&p[..3], &[0xFF, 0xFF, 0x0A]);
+        assert_eq!(p[3], 5);
+        assert_eq!(p[4], WRITE);
+        assert_eq!(&p[5..8], &[0x2A, 0x34, 0x12]);
+        assert_eq!(p[8], checksum(&p[2..8]));
+    }
+
+    #[test]
+    fn 能认出干净的应答() {
+        let buf = [0xFF, 0xFF, 0xC8, 0x02, 0x00, 0x35];
+        assert_eq!(find_frame(&buf, 200, &ping_packet(200)), Some((0, vec![])));
+    }
+
+    #[test]
+    fn 前面有自己的回声也能认出应答() {
+        let mut buf = ping_packet(200);
+        buf.extend_from_slice(&[0xFF, 0xFF, 0xC8, 0x02, 0x00, 0x35]);
+        assert_eq!(find_frame(&buf, 200, &ping_packet(200)), Some((0, vec![])));
+    }
+
+    /// ⭐ 给一个真 bug 立的碑：加这条之前，解析会把【自己 PING 的回声】当成应答
+    ///    （错误码被读成 0x01 —— 那其实是 PING 的指令码）。
+    #[test]
+    fn 只有回声时不能当成应答() {
+        let echo = ping_packet(200);
+        assert_eq!(find_frame(&echo, 200, &ping_packet(200)), None);
+    }
+
+    #[test]
+    fn 校验和不对就当没应答() {
+        let buf = [0xFF, 0xFF, 0xC8, 0x02, 0x00, 0x00];
+        assert_eq!(find_frame(&buf, 200, &ping_packet(200)), None);
+    }
+
+    #[test]
+    fn 别人的应答不算我的() {
+        let buf = [0xFF, 0xFF, 0x01, 0x02, 0x00, 0xFC];
+        assert_eq!(find_frame(&buf, 200, &ping_packet(200)), None);
+    }
+
+    #[test]
+    fn 空的和乱码都不会误判() {
+        let p = ping_packet(200);
+        assert_eq!(find_frame(&[], 200, &p), None);
+        assert_eq!(find_frame(&[0x00, 0x11, 0x22], 200, &p), None);
+        let floaty: Vec<u8> = (0u8..64).collect();
+        assert_eq!(find_frame(&floaty, 200, &p), None);
+    }
+
+    #[test]
+    fn 读到的数据要原样取出来() {
+        // LEN = 错误码(1) + 数据(2) + 校验(1) = 4；校验 = ~(C8+04+00+34+12) = 0xED
+        let buf = [0xFF, 0xFF, 0xC8, 0x04, 0x00, 0x34, 0x12, 0xED];
+        let sent = read_packet(200, 0x38, 2);
+        let (err, data) = find_frame(&buf, 200, &sent).expect("应该认出来");
+        assert_eq!(err, 0);
+        assert_eq!(data, vec![0x34, 0x12]);
+        assert_eq!(u16_le(&data), 0x1234);
+    }
+
+    #[test]
+    fn read_的回声不会被当成应答() {
+        let sent = read_packet(200, 0x38, 2);
+        let mut buf = sent.clone();
+        buf.extend_from_slice(&[0xFF, 0xFF, 0xC8, 0x04, 0x00, 0x34, 0x12, 0xED]);
+        let (err, data) = find_frame(&buf, 200, &sent).expect("回声之后应该有应答");
+        assert_eq!((err, data), (0, vec![0x34, 0x12]));
+    }
+
+    #[test]
+    fn 设备回错误码也要把数据段取对() {
+        let buf = [0xFF, 0xFF, 0x0A, 0x02, 0x08, 0xEB];
+        let (err, data) = find_frame(&buf, 10, &ping_packet(10)).expect("应该认出来");
+        assert_eq!(err, 0x08, "状态位");
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn 半精度解码_边界值() {
+        assert_eq!(half_to_f32(0x0000), 0.0);
+        assert_eq!(half_to_f32(0x3C00), 1.0);
+        assert_eq!(half_to_f32(0xBC00), -1.0);
+        assert_eq!(half_to_f32(0xB800), -0.5);
+        assert_eq!(half_to_f32(0x3555), 0.333251953125);
+        let v = half_to_f32(0x360F);
+        assert!((v - 0.378662109375).abs() < 1e-9, "实际 {v}");
+    }
+
+    #[test]
+    fn 陀螺仪是有符号的() {
+        assert_eq!(i16_le(&[0xE4, 0xFF]), -28);
+        assert_eq!(i16_le(&[0x0F, 0x00]), 15);
+        assert_eq!(i16_le(&[0xFC, 0xFF]), -4);
+    }
+}

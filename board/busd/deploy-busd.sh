@@ -5,18 +5,19 @@
 #
 # ⚠️ 它连 servoprobe 一起装 —— busd 靠它读总线。
 #    这样"重来一遍"是一条命令，而不是"我还记得要 scp 哪个二进制"。
-#    （servoprobe 得先交叉编译好：cd board/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31）
+#    （servoprobe 得先交叉编译好：在仓库根 make build）
 
 set -eu
 IP="${1:-}"
 USER="${2:-k}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SP="$HERE/../servoprobe/target/aarch64-unknown-linux-gnu/release/servoprobe"
+# ⚠️ workspace 之后产物在【仓库根】的 target/ 下（各成员不再有自己的 target/）
+SP="$HERE/../../target/aarch64-unknown-linux-gnu/release/servoprobe"
 
 [ -n "$IP" ] || { echo "用法：sh $0 <板子IP> [用户名]" >&2; exit 2; }
 [ -f "$SP" ] || {
     echo "❌ 缺 servoprobe 的 aarch64 产物：$SP" >&2
-    echo "   先：cd board/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31" >&2
+    echo "   先：在仓库根跑 make build" >&2
     exit 2
 }
 

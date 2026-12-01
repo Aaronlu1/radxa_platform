@@ -1,0 +1,9 @@
+[package]
+name = "robot-core"
+version = "0.1.0"
+edition = "2021"
+description = "纯逻辑：模型 / 判据 / 面板契约 / 接口定义（⛔ 不 import 任何设备、任何平台）"
+
+# ⚠️ 零依赖是【硬要求】，不是习惯：这一层要能在宿主机上 cargo test 跑完
+#    （不碰设备、不碰平台）—— 一旦引了依赖，就可能在交叉编译时牵出 sysroot 的问题。
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "robot-device"
+version = "0.1.0"
+edition = "2021"
+description = "设备层：飞特总线的帧/事务/寄存器 + 适配器（实现 core 的接口）"
+
+[dependencies]
+robot-core = { path = "../core" }
+
+# ⚠️ 零外部依赖（同 servoprobe）：波特率用 stty 设（std 里没有 termios）。

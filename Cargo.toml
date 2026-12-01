@@ -1,0 +1,37 @@
+# radxa_platform —— Cargo workspace
+#
+# ⭐ 为什么要 workspace：**逻辑要被多个二进制共用**。
+#    robotd（控制循环）要同时用到 servoprobe 的飞特协议和 webd 的面板契约 ——
+#    不抽成库，就只能复制粘贴，然后两份慢慢漂开。
+#
+# 分层（见 docs/软件分层-方案.md）：
+#    core/    ① 逻辑：**跨设备、跨平台都不变**（模型 · 判据 · 面板契约 · 接口定义）
+#    device/  ② 设备：协议 + 适配器（实现 core 的接口）
+#    services/（待建）应用：webd / robotd
+#    board/   ③ 平台特有：overlays · 内核模块 · machine.conf
+#
+# ⚠️ **依赖方向**：services → core ← device
+#    **接口住在 core**（高层定义它需要的），device 去实现它。反过来就白分层了。
+#
+# ⚠️ 注意：`core/` 这个**目录**里的包名是 `robot-core` ——
+#    Rust 有个内建 crate 就叫 `core`，**不能重名**（会遮蔽掉）。
+
+[workspace]
+resolver = "2"
+members = [
+    "core",             # robot-core：纯逻辑 + 接口
+    "device",           # robot-device：设备协议 + 适配
+    "board/servoprobe", # 板上工具（CLI）
+    "board/webd",       # 网页控制台
+]
+
+# ⚠️ 产物统一落在**根目录的 `target/`**（各成员不再有各自的 target/）——
+#    所以所有引用 `board/*/target/…` 的脚本/文档都要跟着改。
+#    这正是一处"漏了会静默坏掉"的地方（部署脚本找不到文件，但编译是好的）。
+
+[profile.release]
+# 板子只有 2 GB 内存、SD 卡也小 —— 二进制越小越好
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

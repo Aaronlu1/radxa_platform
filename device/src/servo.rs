@@ -1,0 +1,169 @@
+//! 飞特舵机（HD1910 / FT-HLS）：反馈的解析 + **判据** + 写操作的护栏。
+//!
+//! ⚠️ 判据**留在这里**（Rust，能 `cargo test`），**不要搬进配置文件** ——
+//!    那会把可测的东西变成不可测的（见 docs/软件分层-方案.md）。
+
+use robot_core::{JointState, State};
+
+/// ⚠️⚠️ **写操作的护栏：0x28（40）以下不是普通寄存器，是 EEPROM。**
+/// 舵机的 **ID（地址 5）和波特率（地址 6）** 就在那里面 ——
+/// 写错不是"动一下"，是那台舵机**从总线上消失**。
+pub const EEPROM_END: u8 = 40;
+
+/// 反馈区起点（`addr 0x38`）里**已经核实过**的那几个字段。
+///
+/// ⚠️ 只放核实过的：位置、电压、温度 ——
+///    位置对得上（写测试那次它跟着变）、电压落在 2S 窗口里、温度是室温量级，
+///    而且参考实现也写「电压 @62、温度 @63」（= 这里的偏移 6 / 7）。
+///    **其余字节还没核实，就不往里塞** —— 宁可少给，不要编。
+pub fn servo_feedback(id: u8, data: &[u8], status: u8) -> Option<JointState> {
+    if data.len() < 8 {
+        return None;
+    }
+    Some(JointState {
+        id,
+        pos: super::frame::u16_le(&data[0..2]),
+        volt: data[6],
+        temp: data[7],
+        status,
+        present: true,
+    })
+}
+
+/// 写保护的护栏（纯函数，好测）：只允许写 RAM 区（≥ `EEPROM_END`）。
+pub fn poke_guard(addr: u8) -> Result<(), String> {
+    if addr < EEPROM_END {
+        return Err(format!(
+            "拒绝：地址 {addr}（0x{addr:02X}）在 EEPROM 区（< {EEPROM_END} / 0x{EEPROM_END:02X}）。\n\
+             ⚠️ 舵机的 **ID（地址 5）和波特率（地址 6）** 就在 EEPROM 里 ——\n\
+             写错不会「动一下」，而是让这台舵机**从总线上消失**。\n\
+             poke 只在 RAM 区（≥ {EEPROM_END}）里做写测试。"
+        ));
+    }
+    Ok(())
+}
+
+/// 舵机总线那块面板的**判据**：汇总 → (状态, 一句话)。
+///
+/// ⭐ 抽成纯函数是为了**能在宿主机上测**。这也是"契约"那套设计的关键一条：
+///    **契约只解决"怎么描述"，"怎么判"必须留在懂它、而且能单测的地方。**
+pub fn bus_verdict(asked: usize, found: usize, volts: &[u8], max_temp: u8, bad: usize) -> (State, String) {
+    if asked == 0 {
+        return (State::Muted, "没问任何设备".into());
+    }
+    let vmin = volts.iter().min().copied().unwrap_or(0);
+    let vmax = volts.iter().max().copied().unwrap_or(0);
+    let missing = asked - found;
+    if missing > 0 {
+        (State::Critical, format!("{found}/{asked} 在 —— 缺 {missing} 台"))
+    } else if bad > 0 {
+        (State::Warning, format!("{found}/{asked} 在 · {bad} 台报状态位"))
+    } else if vmin > 0 && vmin < 60 {
+        // ⚠️ 4.0–8.4 V 是这颗 HD1910 的固件窗口（EEPROM 里读出来的）；低于 6.0 V 该警觉
+        (State::Warning, format!("{found}/{asked} 在 · 电压偏低 {:.1} V", vmin as f64 / 10.0))
+    } else {
+        (
+            State::Good,
+            format!(
+                "{found}/{asked} 在 · {:.1}–{:.1} V · 最高 {max_temp} °C",
+                vmin as f64 / 10.0,
+                vmax as f64 / 10.0
+            ),
+        )
+    }
+}
+
+/// 状态位（**位图，不是编号**）→ 人话。
+///
+/// ⚠️⚠️ **下面这套位名是「候选」，不是「已核实」** —— 所以每条都带上警告。
+///    来由：位名抄自飞特 SCServo SDK 的 `ERRBIT_*`（`ERRBIT_OVERHEAT = 0x04`
+///    在 SO-101 那篇报文分析里对得上），**但没在 HD1910 上核对过**。
+///    🧪 而且 2026-11-30 的实测**和它矛盾**：ID 10 报 `0x08`，按这套表该是「角度限位」，
+///    可它的限位是 0–4095、当时位置 1474 在范围内 —— 反而是它正**堵在机械限位上发热 53 °C**。
+///    → 所以 `0x08` 更可能是**过载/堵转**。**这张表在 HD1910 上还没定论。**
+pub fn err_meaning(err: u8) -> String {
+    const BITS: [(u8, &str); 7] = [
+        (0x01, "输入电压"),
+        (0x02, "角度传感器"),
+        (0x04, "过热"),
+        (0x08, "限位/过载（⚠️ 见函数注释：这台机器上更像过载）"),
+        (0x10, "校验和"),
+        (0x20, "指令"),
+        (0x40, "过载?"),
+    ];
+    if err == 0 {
+        return "正常".into();
+    }
+    let hits: Vec<&str> = BITS
+        .iter()
+        .filter(|(b, _)| err & b != 0)
+        .map(|(_, s)| *s)
+        .collect();
+    let rest = err & !BITS.iter().fold(0u8, |a, (b, _)| a | b);
+    let mut s = hits.join(" + ");
+    if rest != 0 {
+        s.push_str(&format!(" + 未知位 0x{rest:02X}"));
+    }
+    format!("状态位 0x{err:02X} = {s}（⚠️ 位名未在 HD1910 上核实）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 反馈只取核实过的那几个字节() {
+        // 板上实测的那一帧：[145,6, 0,0, 0,0, 75, 30, 0, 0, 0, 145,6, 8,0]
+        let d = [145u8, 6, 0, 0, 0, 0, 75, 30, 0, 0, 0, 145, 6, 8, 0];
+        let js = servo_feedback(10, &d, 0).expect("15 字节应该解析得出来");
+        assert_eq!(js.id, 10);
+        assert_eq!(js.pos, 0x0691);
+        assert_eq!(js.volt, 75);
+        assert_eq!(js.temp, 30);
+        assert!(js.present);
+        // ⚠️ 短帧必须拒绝 —— 宁可说"它不在"，也不要给半个数
+        assert!(servo_feedback(10, &d[..7], 0).is_none());
+        assert!(servo_feedback(10, &[], 0).is_none());
+    }
+
+    /// ⭐⭐ 这条测试是**安全规则**的碑，不是功能的碑。
+    /// 写测试只能落在 RAM 区：EEPROM 里有 ID（地址 5）和波特率（地址 6），
+    /// 写错了那台舵机就从总线上消失 —— 而机器不一定在你身边。
+    #[test]
+    fn poke_拒绝_eeprom_区() {
+        assert!(poke_guard(0x05).is_err(), "ID 寄存器（5）必须被拒");
+        assert!(poke_guard(0x06).is_err(), "波特率寄存器（6）必须被拒");
+        assert!(poke_guard(0).is_err());
+        assert!(poke_guard(EEPROM_END - 1).is_err());
+        assert!(poke_guard(EEPROM_END).is_ok());
+        assert!(poke_guard(0x2A).is_ok()); // 目标位置
+    }
+
+    #[test]
+    fn 面板判据_缺一台就是故障() {
+        let (st, s) = bus_verdict(15, 14, &[75, 75, 74], 28, 0);
+        assert_eq!(st, State::Critical);
+        assert!(s.contains("缺 1 台"), "{s}");
+        let (st, s) = bus_verdict(10, 10, &[75, 74, 76], 27, 0);
+        assert_eq!(st, State::Good);
+        assert!(s.contains("10/10 在"), "{s}");
+        let (st, _) = bus_verdict(10, 10, &[75], 27, 1);
+        assert_eq!(st, State::Warning);
+        let (st, s) = bus_verdict(10, 10, &[58], 27, 0);
+        assert_eq!(st, State::Warning);
+        assert!(s.contains("电压偏低"), "{s}");
+        // ⚠️ 一台都没问 → 未接入（不能报"正常"）
+        assert_eq!(bus_verdict(0, 0, &[], 0, 0).0, State::Muted);
+    }
+
+    #[test]
+    fn 错误码是位图不是编号() {
+        assert_eq!(err_meaning(0), "正常");
+        assert!(err_meaning(0x04).contains("过热"));
+        let s = err_meaning(0x0C);
+        assert!(s.contains("过热") && s.contains("限位/过载"), "{s}");
+        assert!(err_meaning(0x80).contains("未知位"), "{s}");
+        // ⚠️ 必须带上"没核实"的警告 —— 这张表是候选，不是定论
+        assert!(err_meaning(0x08).contains("未在 HD1910 上核实"), "{s}");
+    }
+}

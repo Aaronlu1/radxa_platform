@@ -1,0 +1,96 @@
+//! 挂在**舵机总线**上的那颗 IMU（飞特 ID 200）—— 不是 I²C 那颗（见架构文档 F.10）。
+//!
+//! 数据 **12 字节** = 3 × 陀螺仪（i16）+ 3 × **半个四元数**（half）。
+//! `w` 不在这 12 字节里，只能反解 —— 所以**姿态的符号是猜的**。
+
+use robot_core::ImuReading;
+
+/// 陀螺仪一个 LSB 是多少 rad/s。
+///
+/// 参考实现写的是 **17.5 mdps/LSB**（LSM6DSV16X 在 ±500 dps 量程下的灵敏度）：
+/// `0.0175 × π/180`。⚠️ 这是**抄来的常数**，我们还没有独立验证过它 ——
+/// 要验证得有"已知角速度"（转台 / 匀速转一圈），现在没有。
+pub const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
+
+/// 解析那 12 字节 → `ImuReading`（**设备无关的表示**）。
+///
+/// ⚠️ 三个 half **全 0 = SFLP 还没写表**，那不是"姿态是原点" ——
+///    这时候 `quat_missing = true`，调用方**绝不能回落成 identity**
+///    （参考实现原话：否则下游会收到「明明姿势未知却报直立」这种**最坏的谎**）。
+pub fn parse_imu(data: &[u8]) -> Option<ImuReading> {
+    if data.len() < 12 {
+        return None;
+    }
+    let g = |i: usize| super::frame::i16_le(&data[i..i + 2]) as f64 * GYRO_RAD_PER_LSB;
+    let h = |i: usize| super::frame::half_to_f32(super::frame::u16_le(&data[i..i + 2]));
+    let (qx, qy, qz) = (h(6), h(8), h(10));
+    let missing = qx == 0.0 && qy == 0.0 && qz == 0.0;
+
+    let mut r = ImuReading {
+        gyro: [g(0), g(2), g(4)],
+        quat: [qx as f64, qy as f64, qz as f64, 0.0],
+        quat_missing: missing,
+        ..Default::default()
+    };
+    if !missing {
+        // w 只能反解（转子只写了三个 half），取正 —— 所以**符号是猜的**
+        let s: f64 = (qx as f64).powi(2) + (qy as f64).powi(2) + (qz as f64).powi(2);
+        r.quat[3] = (1.0 - s).max(0.0).sqrt();
+        r.gravity = gravity_in_body(&r);
+    }
+    Some(r)
+}
+
+/// 把「世界系竖直向下」反旋回**传感器系** → 得到重力方向。
+///
+/// ⭐ 这样机身和头部就能用**同一个判据**比：静止时模长必须是 **1.000**（见 `ImuReading`）。
+fn gravity_in_body(r: &ImuReading) -> [f64; 3] {
+    let (w, x, y, z) = (r.quat[3], -r.quat[0], -r.quat[1], -r.quat[2]); // 取共轭（单位四元数=逆）
+    let v = [0.0, 0.0, -1.0]; // 世界系"竖直向下"
+    let t = [
+        2.0 * (y * v[2] - z * v[1]),
+        2.0 * (z * v[0] - x * v[2]),
+        2.0 * (x * v[1] - y * v[0]),
+    ];
+    [
+        v[0] + w * t[0] + (y * t[2] - z * t[1]),
+        v[1] + w * t[1] + (z * t[0] - x * t[2]),
+        v[2] + w * t[2] + (x * t[1] - y * t[0]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 解析静态的那_12_字节() {
+        // ⭐ **板上的真实字节**（2026-12-01 从 /dev/ttyS2 读的）——
+        //    ⚠️ 我第一版是手编的，编错了（反解出的重力模长 3.23），
+        //    测试挂了才发现：**样板要用真数据**，编的只能证明"我编得自洽"。
+        let d: [u8; 12] = [226, 255, 16, 0, 255, 255, 154, 29, 106, 24, 47, 174];
+        let r = parse_imu(&d).expect("12 字节应该解析得出来");
+        // 陀螺仪 raw -30 → rad/s（静止，量级就该是 0.00x）
+        assert!((r.gyro[0] - (-30.0 * GYRO_RAD_PER_LSB)).abs() < 1e-12);
+        assert!(r.gyro_magnitude() < 0.02, "静止读数该远小于 0.02 rad/s");
+        assert!(!r.quat_missing);
+        // 重力方向：模长必须 ≈ 1（有已知答案的判据）
+        let m = r.gravity_magnitude();
+        assert!((m - 1.0).abs() < 1e-3, "重力模长应≈1，实际 {m}");
+        // 这块板当时是平的 → 重力基本在 -z
+        assert!(r.gravity[2] < -0.99, "实际 {:?}", r.gravity);
+        // ⚠️ 短帧必须拒绝
+        assert!(parse_imu(&d[..11]).is_none());
+    }
+
+    #[test]
+    fn 四元数三个_half_全零要认出来是没数据() {
+        let d = [0xE4, 0xFF, 0x0F, 0x00, 0xFC, 0xFF, 0, 0, 0, 0, 0, 0];
+        let r = parse_imu(&d).expect("帧还是完整的");
+        assert!(r.quat_missing, "全 0 必须被认成「没数据」");
+        // ⭐ 而且**不能**顺手给一个 identity（那会让下游以为"它是直立的"）
+        assert_eq!(r.gravity, [0.0, 0.0, 0.0], "没数据时不该编一个重力方向出来");
+        // 但陀螺仪那部分仍然是有效的
+        assert!(r.gyro[0] < 0.0);
+    }
+}

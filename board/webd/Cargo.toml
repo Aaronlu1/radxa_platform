@@ -11,8 +11,3 @@ description = "板上的网页控制台：登录 + 看日志"
 [dependencies]
 
 # release 档调小一点（板子只有 2 GB 内存，SD 卡也小）
-[profile.release]
-opt-level = "z"
-lto = true
-strip = true
-panic = "abort"

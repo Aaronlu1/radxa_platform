@@ -44,16 +44,18 @@
 │   ├── verify-board.sh         ← 上板逐项核验（附录 B.2）
 │   ├── dissect-image.sh        ← 解剖一个 .img
 │   └── profile-rootfs.sh       ← 把 rootfs 提炼成可 diff 的画像
-├── board/                  ← ⭐ **板上跑的东西**：每个外设一套（含部署脚本）
-│   ├── overlays/               ← 设备树 overlay（i2c3 的 mux、uart2、npu…）
-│   ├── servoprobe/             ← 飞特总线工具（Rust）：探活 / 读写寄存器 / 读 IMU
+├── board/                  ← ⭐ **板上跑的一切**都在这里：一个模块一个目录
+│   │                          （`README.md` 里写了四类模块的形状 + "想加一个抄哪个"）
+│   ├── webd/                   ← ⭐ 网页控制台（Rust，交叉编译）—— 2026-12-01 从根目录搬进来
+│   ├── servoprobe/             ← 飞特总线工具（Rust）：探活 / 读写寄存器 / 读 IMU / 出面板
 │   ├── busd/                   ← ⭐ 总线守护：**唯一碰 /dev/ttyS2 的进程**
 │   ├── camd/                   ← ⭐ 摄像头守护：**唯一碰 /dev/video0 的进程**（按需抓帧）
 │   ├── tof/                    ← ToF（tofd + 用户态驱动）
 │   ├── audio/                  ← 音频（audiod + mixer）
-│   ├── tlv320aic3x/ · bmi088/  ← 内核模块编译
-│   └── npu/                    ← librknnrt 安装 + 真模型跑一次
-├── webd/                   ← ⭐ 板上服务：网页控制台（Rust，交叉编译）
+│   ├── overlays/               ← 设备树 overlay（i2c3 的 mux、uart2、npu…）
+│   ├── tlv320aic3x/ · bmi088/  ← 内核模块：**源码不在仓库里，脚本去钉 tag 拉**（见 README）
+│   ├── npu/                    ← librknnrt 安装 + 真模型跑一次
+│   └── sysusers.d/             ← 各守护要用的系统用户
 ├── cache/                  ← 资产：镜像 / sysroot 等大件（不进版本库）
 └── sim/                    ← 资产：控制环仿真（uv 项目，见附录 C）
 ```

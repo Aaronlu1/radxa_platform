@@ -19,7 +19,7 @@
 #      snd-soc-tlv320aic3x.ko      → 只能在板上编（要板上的内核头文件）
 #      tofd / vl53l5cx-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
 #   对应的构建脚本：board/tlv320aic3x/build.sh · board/tof/deploy.sh ·
-#                   ( cd webd && cargo zigbuild … ) · ( cd board/servoprobe && … )
+#                   ( cd board/webd && cargo zigbuild … ) · ( cd board/servoprobe && … )
 
 set -eu
 
@@ -84,7 +84,7 @@ for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe; do
         echo "        sh board/tof/deploy.sh <板子IP>" >&2
         echo "    servoprobe / webd                                宿主机交叉编译：" >&2
         echo "        ( cd board/servoprobe && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
-        echo "        ( cd webd && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
+        echo "        ( cd board/webd && cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.31 )" >&2
     }
 done
 
@@ -205,9 +205,8 @@ for s in $SERVICES; do
         tofd)          src="$ROOT/board/tof/tofd.service" ;;
         busd)          src="$ROOT/board/busd/busd.service" ;;
         camd)          src="$ROOT/board/camd/camd.service" ;;
-        webd)          src="$ROOT/board/webd.service" ;;
+        webd)          src="$ROOT/board/webd/webd.service" ;;
     esac
-    [ -f "$src" ] || src="$ROOT/webd/$s.service"
     [ -f "$src" ] || { echo "❌ 找不到 $s 的 unit" >&2; exit 1; }
     install -m 644 "$src" "$MNT/etc/systemd/system/$s.service"
     # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）

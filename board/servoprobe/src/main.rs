@@ -51,7 +51,7 @@ fn main() {
     // 子命令不动原有的用法：`servoprobe <设备> [波特率] [ID…]` 还是探活
     let (mode, rest): (&str, &[String]) = match sub {
         "read" | "poke" | "dump" | "imu" | "scan" | "nudge" | "panel" | "bench" | "sync"
-        | "bench-sync" | "bench-write" => (sub, &args[2..]),
+        | "bench-sync" | "bench-write" | "release" | "torque" => (sub, &args[2..]),
         _ => ("ping", &args[1..]),
     };
 
@@ -94,6 +94,8 @@ fn main() {
         "sync" => do_sync(&mut bus, &dev, baud, rest),
         "bench-sync" => do_bench_sync(&mut bus, &dev, baud, rest),
         "bench-write" => do_bench_write(&mut bus, &dev, baud, rest),
+        "release" => do_torque(&mut bus, 0, rest),
+        "torque" => do_torque(&mut bus, 1, rest),
         _ => do_ping(&mut bus, &dev, baud, rest),
     }
 }
@@ -332,6 +334,46 @@ fn do_bench_sync(bus: &mut Bus, _dev: &str, _baud: u32, rest: &[String]) {
     println!();
     let worst_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
     println!("  → 按最坏那一拍算：{} Hz（{:0.2} ms）", (1000.0 / worst_ms) as u64, worst_ms);
+}
+
+/// `release` / `torque`：**卸力** / 上力（写 `addr 40`）。
+///
+/// ⭐⭐ 为什么这条命令必须存在：它是**安全出口** ——
+///    急停、看门狗、出异常时都要走它（`RobotIo::release_all` 就是干这个的）。
+///    ⚠️ 而且**只有它能写绝对值**：`poke` 的语义是"写当前值 + 偏差"，
+///       **偏差给 0 写下去的还是原值** —— 🧪 我就这么白试了一轮，误判成"写不动"。
+///
+/// ⚠️ 写 `addr 40 = 0` 会让关节**变软**（重力下会松）——
+///    机器是散件时无所谓，**装好之后卸力意味着它会塌**。
+fn do_torque(bus: &mut Bus, on: u16, rest: &[String]) {
+    let ids = ids_from(rest, 2);
+    let what = if on == 1 { "上力（addr 40 = 1）" } else { "卸力（addr 40 = 0）" };
+    println!("{what}，{} 台", ids.len());
+    let mut ok = 0;
+    let mut before_on = 0;
+    for &id in &ids {
+        if bus.torque(id).unwrap_or(0) != 0 {
+            before_on += 1;
+        }
+        if bus.write_reg(id, TORQUE_ENABLE, on, 2) == Some(0) {
+            ok += 1;
+        }
+    }
+    println!("  写之前：{} 台的力矩是开着的", before_on);
+    println!("  写入成功 {ok}/{} 台", ids.len());
+    // ⭐ **回读核对** —— 写了不算，读回来才算（这也是"服务 active ≠ 能用"那条）
+    let mut now_on = 0;
+    for &id in &ids {
+        if bus.torque(id).unwrap_or(0) != 0 {
+            now_on += 1;
+        }
+    }
+    println!("  回读：现在 {} 台的力矩是开着的", now_on);
+    if (on == 0 && now_on == 0) || (on == 1 && now_on == ids.len()) {
+        println!("  ✅ 到位了");
+    } else {
+        println!("  ⚠️ 没到位 —— 这个寄存器可能不是力矩开关（或者写它需要别的前置）");
+    }
 }
 
 /// `bench-write`：量**写目标**要多久 —— 顺序写 vs 同步写。

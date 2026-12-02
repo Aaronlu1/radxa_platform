@@ -24,7 +24,14 @@ n_files=0
 rm -f /tmp/check-docs-bad          # ⚠️ 先清掉上次跑的残留（下面那个子 shell 往里累加）
 
 # 查哪些文件：所有被 git 跟踪的 .md（git ls-files 会跳过 cache/ 之类）
-for md in $(git ls-files '*.md' 2>/dev/null); do
+#
+# ⚠️⚠️ **`-c core.quotePath=false` 不能省。**
+#    git 默认会把**非 ASCII 路径转义**成 `"cmemory/11-\345\275\223..."`（加引号 + 八进制）——
+#    于是 `for md in $(...)` 拿到的是**那串转义文本**，`grep` 打不开它 → **静默跳过**。
+#    🧪 2026-12-02 实测：**所有中文文件名的文档一直被跳过**，而脚本照样报"✅ 都指得到实物"。
+#    ⚠️ 而且**负向验证也没抓到它** —— 我当时改坏的是 `README.md`（纯 ASCII 名）。
+#    ⭐ 又一次：**"✅ 干净"在证明它之前什么都不算** —— 而且**负向验证也要挑对样本**。
+for md in $(git -c core.quotePath=false ls-files '*.md' 2>/dev/null); do
     n_files=$((n_files + 1))
     dir=$(dirname "$md")
     # 抽出 markdown 链接的目标：](target)

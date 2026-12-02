@@ -12,8 +12,35 @@
 #   **不换内核、不动引导、没有起不来的风险**。
 #
 # ── 源码从哪来（用户已批准从 kernel.org 取）──────────────────────
-#   Linux 官方 stable，tag `v6.1.115` —— 和板上内核版本精确对应。
-#   和 tlv320aic3x 那次同一条规矩。
+#   Linux 官方 stable —— 和板上内核版本精确对应。和 tlv320aic3x 那次同一条规矩。
+#   只取**两样**：
+#     · bmi088-accel.h      @ v6.1.115  （声明核心导出的那几个符号，和板上内核同版）
+#     · bmi088-accel-i2c.c  @ v6.12     （i2c 绑定；v6.1 里【根本没有这个文件】）
+#   ⛔ **不取 bmi088-accel-core.c** —— 核心由**内核自带的** bmi088-accel-core.ko 给。
+#
+# ── ⛔ 为什么【绝不能】把 core 链进来（2026-12-02 实测踩过，别改回去）─────
+#   这一版以前是：  bmi088_accel_i2c-y := bmi088-accel-core.o bmi088-accel-i2c.o
+#   理由是「分开的话 i2c 那半要靠 EXPORT_SYMBOL 拿核心的符号，合起来就没这个问题」。
+#   ⚠️ 那个理由在**别的**子系统成立，在**这个**子系统不成立 ✗。
+#
+#   🧪 实况：板上内核**本来就编了** core + spi（只有 SPI 版，没有 I2C 版）：
+#       /lib/modules/$KVER/kernel/drivers/iio/accel/bmi088-accel-core.ko
+#         ↑ 它导出了我们需要的**全部四个**符号（EXPORT_SYMBOL_GPL，带 CRC）：
+#             bmi088_regmap_conf · bmi088_accel_core_probe
+#             bmi088_accel_core_remove · bmi088_accel_pm_ops
+#       /lib/modules/$KVER/kernel/drivers/iio/accel/bmi088-accel-spi.ko
+#
+#   于是把 core 链进来 = 我们的 .ko **也导出**同样的符号 → 内核拒绝：
+#       bmi088_accel_i2c: exports duplicate symbol bmi088_accel_core_probe
+#                          (owned by bmi088_accel_core)
+#   ⚠️⚠️ 而它报给用户的是 **`modprobe: ... Exec format error`** ——
+#        字面上完全看不出是「符号撞车」，会一路把人带去查 ELF/vermagic ✗（我们就被带偏过）。
+#   ⭐ 更坏的是 depmod 被带偏，生成出一条**假依赖**：
+#       modules.dep:  bmi088-accel-spi.ko: updates/bmi088_accel_i2c.ko
+#
+#   ✅ 正解就是**只编 i2c 那一半**，核心用内核自带的。判据是机械的（下面编译段自己查）：
+#       modinfo 的 `depends` 里必须有 **bmi088-accel-core**
+#     —— 有它 = 我们是【靠着】内核那个核心；没有 = 又把 core 链进来了 ✗
 #
 # ── 一个要先想清楚的事 ──────────────────────────────────────────
 #   主线内核的 BMI088 驱动【只有加速度计】，没有陀螺仪。
@@ -30,7 +57,7 @@ IP="${1:-}"
 USER="${2:-k}"
 KVER_EXPECT="6.1.115-vendor-rk35xx"
 # ⚠️ 两个 tag，不是笔误 —— 见下面的说明
-TAG_CORE="v6.1.115"     # 核心：必须和板上内核版本一致（它要对着 v6.1 的内核 API 编）
+TAG_CORE="v6.1.115"     # 头文件：必须和板上内核/内核自带那个 core 的 API 对得上
 TAG_I2C="v6.12"         # i2c 绑定：v6.1 里【根本不存在这个文件】
 BASEURL="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain/drivers/iio/accel"
 SRC="/tmp/bmi088-src"
@@ -43,13 +70,16 @@ cat <<'NOTE'
          v6.1.115 : core + spi          （【没有 i2c】）
          v6.6     : core + spi          （还是没有）
          v6.12    : core + I2C + spi    ← i2c 是在这之间才加进去的
-       所以核心拿 v6.1 的（要和板上内核 API 对得上），
-       i2c 绑定拿 v6.12 的（v6.1 里没这个文件）。
-       能这么拼是因为 i2c 那半很薄：只是 probe 时调核心的
-       bmi088_accel_core_probe()，而那个函数在 v6.1 的核心头里已经声明了。
+       所以**头**拿 v6.1 的（要和板上内核 + 内核自带那个 core 对得上），
+       **i2c 绑定**拿 v6.12 的（v6.1 里没这个文件）。
+       能这么拼是因为 i2c 那半很薄：probe 时只调核心的
+       bmi088_accel_core_probe()，而那四个符号在 v6.1 的核心头里已经声明了
+       —— 运行期由**内核自带的** bmi088-accel-core.ko 提供。
+    ⛔ 不再取 bmi088-accel-core.c（见文件头那段：链进来就会撞符号）。
 NOTE
 mkdir -p "$SRC"
-for f in bmi088-accel-core.c bmi088-accel.h; do
+rm -f "$SRC/bmi088-accel-core.c"   # ⛔ 清掉旧版留下的，免得「源码在、却没编」让人误会
+for f in bmi088-accel.h; do
     if [ ! -s "$SRC/$f" ]; then
         curl -fsSL --max-time 60 -o "$SRC/$f" "$BASEURL/$f?h=$TAG_CORE" \
           || { echo "❌ 拿不到 $f（@$TAG_CORE）" >&2; exit 1; }
@@ -87,16 +117,20 @@ grep -A 6 "of_device_id" "$SRC/bmi088-accel-i2c.c" 2>/dev/null | grep -E "compat
 grep -A 6 "i2c_device_id" "$SRC/bmi088-accel-i2c.c" 2>/dev/null | grep -E '\{ "' | sed 's/^/      /'
 
 cat > "$SRC/Makefile" <<'EOF'
-# 核心 + I2C 绑定合成一个模块（同 tlv320aic3x 的理由：
-# 分开的话 i2c 那半要靠 EXPORT_SYMBOL 拿核心的符号，合起来就没这个问题）
+# ⭐ 只编 I2C 绑定这一半 —— 核心（core）由【内核自带的】bmi088-accel-core.ko 提供。
+#    ⛔ 别把 bmi088-accel-core.o 链进来：内核里已经有一个，会撞符号
+#       （症状是骗人的 `Exec format error`，见本文件开头那段）。
 obj-m += bmi088_accel_i2c.o
-bmi088_accel_i2c-y := bmi088-accel-core.o bmi088-accel-i2c.o
+bmi088_accel_i2c-y := bmi088-accel-i2c.o
 EOF
 
 echo
 echo "==> 2/4  送到板上"
 ssh -o BatchMode=yes "$USER@$IP" "rm -rf /tmp/bmi088build && mkdir -p /tmp/bmi088build"
-scp -q -o BatchMode=yes "$SRC"/* "$USER@$IP:/tmp/bmi088build/"
+# ⚠️ 显式列清单，不用 `$SRC/*` —— 免得旧版留下的 core.c 被顺手带上去，
+#    变成「板上有个没人编的源文件」，下一个人就得猜它算不算数。
+scp -q -o BatchMode=yes "$SRC/Makefile" "$SRC/bmi088-accel.h" "$SRC/bmi088-accel-i2c.c" \
+    "$USER@$IP:/tmp/bmi088build/"
 
 echo
 echo "==> 3/4  在板上编译"
@@ -111,7 +145,23 @@ make -C "\$KDIR" M=\$PWD modules 2>&1 | tail -20
 echo
 echo "    --- 产物 ---"
 ls -la *.ko 2>/dev/null || { echo "    ❌ 没编出 .ko"; exit 1; }
-modinfo bmi088_accel_i2c.ko 2>/dev/null | grep -E "^(filename|description|license|vermagic)" | sed 's/^/    /'
+# ⚠️ 用绝对路径：非登录 ssh 的 PATH 里**没有 /sbin**（modinfo 在那儿）。
+#    这个坑骗过一次 —— 老写法 `modinfo … 2>/dev/null | grep …` 静默输出空，
+#    而**管道最后一段是 sed，退出码 0**，所以 set -e 也拦不住 ✗。
+MI=/sbin/modinfo; [ -x "\$MI" ] || MI=\$(command -v modinfo)
+"\$MI" bmi088_accel_i2c.ko 2>/dev/null | grep -E "^(filename|description|license|vermagic|depends)" | sed 's/^/    /'
+echo
+echo "    --- ⭐ 判据：它是不是【靠着】内核那个核心（而不是自带一个）---"
+DEP=\$("\$MI" -F depends bmi088_accel_i2c.ko 2>/dev/null)
+echo "    depends: [\$DEP]"
+case "\$DEP" in
+  *bmi088-accel-core*)
+    echo "    ✅ 依赖内核自带的 bmi088-accel-core ✓（没有重复符号这条路）" ;;
+  *)
+    echo "    ⛔ depends 里【没有】bmi088-accel-core —— 是不是又把 core 链进来了？"
+    echo "       查 Makefile 那两行：只许有 bmi088-accel-i2c.o，不许有 bmi088-accel-core.o"
+    exit 1 ;;
+esac
 REMOTE
 
 echo

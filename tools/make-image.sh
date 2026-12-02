@@ -237,6 +237,28 @@ for ko in "$MNT/lib/modules/$KVER/updates"/*.ko; do
 done
 echo "    ✅ depmod 过了：$n_ko 个模块都在 modules.dep 里"
 
+# ⭐⭐ **内核自带的模块，不许反过来依赖 `updates/` 里的东西** —— 2026-12-02 加（它抓过一个真 bug）。
+#
+#    病根：我们编的外部 .ko 把**内核里已经有的那一份**（core / 同名符号）又链了一遍进去
+#      → 两边都导出同一个符号 → 内核拒绝加载 ✗
+#      → ⚠️⚠️ 而它报给用户的是 **`modprobe: Exec format error`**，
+#         字面上完全看不出是「符号撞车」，会把人一路带去查 ELF / vermagic（真被带偏过）。
+#    ⭐ depmod 会把这件事**如实写进依赖**：它认为内核那个模块需要我们的符号，
+#      于是 modules.dep 里出现 `kernel/…/xxx.ko: updates/我们所做的.ko`。
+#    → 判据：**任何 `kernel/…` 开头的模块，依赖里不许出现 `updates/`**。
+#      ⚠️ 只看**依赖方向**，不看具体模块名 —— 名单会漂，方向不会。
+bad="$(grep -E '^kernel/[^:]*:.*updates/' "$MNT/lib/modules/$KVER/modules.dep" || true)"
+if [ -n "$bad" ]; then
+    echo "❌ 架构检查：内核自带的模块【反过来依赖】了我们塞进 updates/ 的模块：" >&2
+    printf '%s\n' "$bad" | sed 's/^/     /' >&2
+    echo "   → 多半是我们的 .ko 把内核已有的东西又链了一份进去（重复符号）。" >&2
+    echo "     开机时的症状是骗人的 `Exec format error`，不是文件坏了。" >&2
+    echo "     正解：**只编内核缺的那一半**，让内核自带的模块提供其余符号" >&2
+    echo "     （例：board/imu/build.sh 只编 i2c 绑定，core 用内核自带的）。" >&2
+    exit 1
+fi
+echo "    ✅ 依赖方向对：没有内核模块反过来依赖 updates/"
+
 install -d -m 755 "$MNT/etc/modules-load.d"
 for m in $MODULES_LOAD; do echo "$m" >> "$MNT/etc/modules-load.d/board.conf"; done
 printf '    modules-load.d: %s\n' "$MODULES_LOAD"

@@ -41,23 +41,26 @@ help:  ## 显示所有命令
 	@echo "  板子地址：默认从 $(ENVFILE) 取，临时换用 BOARD=<ip>"
 	@echo "  起点：docs/从0到1-构建文档.md"
 
-check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性 + 分层（CI 跑的就是这个）
-	@echo "== 1/5 工具链自检 =="
+check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性 + 分层 + 文档（CI 跑的就是这个）
+	@echo "== 1/6 工具链自检 =="
 	@sh tools/selfcheck.sh
 	@echo
-	@echo "== 2/5 Rust 测试（宿主机，不上板）=="
+	@echo "== 2/6 Rust 测试（宿主机，不上板）=="
 	@$(MAKE) --no-print-directory test
 	@echo
-	@echo "== 3/5 shell 脚本语法 =="
+	@echo "== 3/6 shell 脚本语法 =="
 	@bad=0; for f in $$(git ls-files '*.sh' '*.c' 2>/dev/null | grep -v '\.c$$'); do \
 	   if head -1 "$$f" | grep -q '^#!.*bash'; then bash -n "$$f" || bad=1; else sh -n "$$f" || bad=1; fi; \
 	 done; [ $$bad = 0 ] && echo "  全部语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
 	@echo
-	@echo "== 4/5 可移植性体检（事实【可不可覆盖】）=="
+	@echo "== 4/6 可移植性体检（事实【可不可覆盖】）=="
 	@out=$$(sh tools/check-portability.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
 	@echo
-	@echo "== 5/5 分层体检（事实【该不该在这一层】）=="
+	@echo "== 5/6 分层体检（事实【该不该在这一层】）=="
 	@out=$$(sh tools/check-layers.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -22; exit $$rc
+	@echo
+	@echo "== 6/6 文档体检（索引指向的文件真的存在吗）=="
+	@out=$$(sh tools/check-docs.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
 
 test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
 	@command -v cargo >/dev/null || { echo "  ❌ 找不到 cargo —— 先 source env.sh（见 CLAUDE.md「环境速用」）"; exit 1; }

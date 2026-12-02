@@ -29,7 +29,7 @@ define board_ip
 	 echo $$IP
 endef
 
-.PHONY: help version check test build image check-image deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
+.PHONY: help version check test build image check-image drift drift deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
         deploy-audio deploy-tof verify sim portability dissect profile clean
 
 help:  ## 显示所有命令
@@ -84,6 +84,9 @@ prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会�
 	@install -m 755 target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
 	@install -m 755 target/$(OUTDIR)/release/robotd cache/prebuilt/robotd
 	@echo "  已刷新：webd / servoprobe / robotd"
+
+drift:  ## ⭐ 漂移检查：**板上有什么是镜像里没有的**（⚠️ 刚烧完、没动过时跑最准）
+	@sh tools/drift.sh $(IMG)
 
 check-image:  ## 核一张组好的镜像（sha256 + 挂起来看里面有什么）
 	@sh tools/check-image.sh $(IMG)

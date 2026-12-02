@@ -131,8 +131,22 @@ while :; do
                 db = (rms > 0) ? 20 * log(rms / 32768) / log(10) : -99
                 printf "%d %.0f %.1f %d\n", peak, rms, db, n
             }')
-        [ -z "$line" ] && break          # arecord 断了 → 回外层重来
+        # ⚠️⚠️ **`[ -z "$line" ]` 永远不会成立** —— 上面那个 awk 在"一个样本都没读到"时
+        #    也会打印 `0 0 -99 0`（**不是空行**）→ **arecord 死了也 break 不出去** →
+        #    内层 `while :` **全速空转**（每轮 fork `dd` + `od` + `awk` 三个进程），
+        #    而外层那句"arecord 万一死了能自己重来"**形同虚设**（永远回不到外层）。
+        #
+        #    🧪 2026-12-02 在真卡上实测：声卡没起来时 audiod 吃 **23% CPU**、**31% 系统态**、
+        #       把 SoC 顶到 **71 °C** —— 而 `/run/audiod/level.txt` 是 `n=0`：**什么都没干**。
+        #       ⭐ 低功耗准则下这是硬伤：**花 1/5 个核的力气，产出为零。**
+        [ -z "$line" ] && break                 # 真·空输出时的兜底
         set -- $line
+        if [ "$4" = 0 ]; then
+            # 这一轮**一个样本都没读到** = arecord 没在出数据 → 退回外层（外层会 sleep 再重来）
+            echo "arecord 没出数据（声卡不在？）—— 退回外层重试"
+            sleep 1
+            break
+        fi
         write_level "$1" "$2" "$3" "$4"
     done
     sleep 1

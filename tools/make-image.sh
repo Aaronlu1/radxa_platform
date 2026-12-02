@@ -363,20 +363,49 @@ machine_lines | while IFS='|' read -r s unit _scripts ug envs _note; do
     install -m 644 "$src" "$MNT/etc/systemd/system/$s.service"
     # ⭐ 机器特有的环境变量写成 **systemd drop-in** ——
     #    于是模块自己的 unit 保持可移植，机器事实只在这份清单里有一处。
-    #    ⚠️ 值里带空格时必须加引号（Environment= 是按空格切分的，
-    #      不加引号会被当成多个赋值，**只有第一个生效而且不报错**）
     if [ -n "$envs" ] && [ "$envs" != "-" ]; then
         install -d -m 755 "$MNT/etc/systemd/system/$s.service.d"
+        DROPIN="$MNT/etc/systemd/system/$s.service.d/machine.conf"
         { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
           echo "[Service]"
-          # ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成
-          #     **一个**赋值（引号保护里面的空格）→ A 的值变成 `1 B=2` ✗。
-          #     🧪 2026-12-02 实测栽过（tofd 的 4 个变量被并成一个）。
-          # ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**（`IDS=10 11 12`）和多变量**都对**。
+          # ⚠️⚠️ **两种形状要同时成立，而它们对引号的要求正好相反**（🧪 两次都栽过）：
+          #   · **多变量**（`A=1 B=2`）→ 必须**【逐条】加引号**。
+          #     写成 `Environment="A=1 B=2"` 会被当成**一个**赋值（引号保护里面的空格）
+          #     → A 的值变成 `1 B=2` ✗（2026-12-02 在 tofd 上实测）
+          #   · **单变量但值里有空格**（`IDS=20 21 22`）→ 必须**整条**只加一对引号。
+          #     写成 `"IDS=20" "21" "22"` → systemd **只认第一个**，其余当垃圾丢掉 ✗
+          #     ⚠️⚠️ 而它**只在 journal 里抱怨一句**（`Invalid environment assignment`），
+          #        没人看 → 症状是"**页面上只剩 1 台舵机**"（2026-12-03 在**真卡**上抓到）
+          #
+          # ⭐ 一条规则同时满足两种：**含 `=` 的词开始一条新赋值；不含 `=` 的是上一条值的延续**。
+          #    → `IDS=20 21` 是一条，`A=1 B=2` 是两条。
+          # ⚠️ 别图省事写成 `printf ... "$(printf ... | sed '...')"` ——
+          #    **双引号里再嵌 `$( )`、`$( )` 里再带引号的 sed 脚本**，dash 解析不了
+          #    （🧪 实测报 `Unterminated quoted string`）。展开成 for/case 最稳。
           printf 'Environment='
-          for kv in $envs; do printf '"%s" ' "$kv"; done
+          _o=''
+          for _kv in $envs; do
+              case "$_kv" in
+                  *=*) [ -n "$_o" ] && printf '"%s" ' "$_o"; _o="$_kv" ;;
+                  *)   _o="$_o $_kv" ;;
+              esac
+          done
+          [ -n "$_o" ] && printf '"%s" ' "$_o"
           echo
-        } > "$MNT/etc/systemd/system/$s.service.d/machine.conf"
+        } > "$DROPIN"
+        # ⭐⭐ 写完**立刻拿【真的 systemd 解析器】核** ——
+        #    "什么算合法"是 systemd 说了算；我们自己照抄规则，等于照抄自己的误解
+        #    （今天这个 bug 就是这么来的：**提交信息写着"两种情况都对"，其实没测**）。
+        if command -v systemd-analyze >/dev/null 2>&1; then
+            bad="$(systemd-analyze verify "$DROPIN" 2>&1 \
+                   | grep -i 'Invalid environment assignment' || true)"
+            if [ -n "$bad" ]; then
+                echo "❌ 架构检查：$s 的 drop-in 里有 systemd【不认】的赋值：" >&2
+                printf '%s\n' "$bad" | sed 's/^/     /' >&2
+                echo "     → 那几条会被**静默丢掉**（症状：比如舵机面板只剩 1 台）" >&2
+                exit 1
+            fi
+        fi
         printf '    %-18s enabled  (+ drop-in)\n' "$s"
     else
         printf '    %-18s enabled\n' "$s"

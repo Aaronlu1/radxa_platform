@@ -45,12 +45,29 @@ ENVS="$1"
 sudo install -m 755 /tmp/robotdbuild/robotd /usr/local/bin/robotd
 sudo install -m 644 /tmp/robotdbuild/robotd.service /etc/systemd/system/robotd.service
 # ⭐ 机器特有的值走 drop-in。
-# ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成**一个**赋值
-#     （引号是保护里面的空格的）→ A 的值变成 `1 B=2` ✗。🧪 2026-12-02 在 tofd 上实测栽过。
-# ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**（`IDS=10 11 12`）和多变量**都对**。
+# ⚠️⚠️ **两种形状对引号的要求正好相反**（🧪 两次都栽过）：
+#   · **多变量**（`A=1 B=2`）→ 必须【逐条】加引号。写成 `Environment="A=1 B=2"` 会被
+#     当成**一个**赋值（引号保护里面的空格）→ A 的值变成 `1 B=2` ✗（2026-12-02 实测）
+#   · **单变量但值里有空格**（`IDS=20 21 22`）→ 必须**整条**只加一对引号。写成
+#     `"IDS=20" "21" "22"` → systemd **只认第一个**，其余当垃圾丢掉 ✗（2026-12-03 真卡抓到，
+#     症状是"页面上只剩 1 台舵机"，而它**只在 journal 里抱怨一句**，没人看）
+# ⭐ 一条规则同时满足两种：**含 `=` 的词开始一条新赋值；不含 `=` 的是上一条值的延续。**
+# ⛔ 别写成 `printf "$(printf … | sed '…')"` —— 双引号里嵌 `$( )`、`$( )` 里再带引号的
+#    sed 脚本，**dash 解析不了**（🧪 实测 `Unterminated quoted string`）。展开成 for/case 最稳。
 sudo install -d -m 755 /etc/systemd/system/robotd.service.d
-{ echo '[Service]'; printf 'Environment='; for kv in $ENVS; do printf '"%s" ' "$kv"; done; echo; } \
-    | sudo tee /etc/systemd/system/robotd.service.d/machine.conf >/dev/null
+{
+    echo '[Service]'
+    printf 'Environment='
+    _o=''
+    for _kv in $ENVS; do
+        case "$_kv" in
+            *=*) [ -n "$_o" ] && printf '"%s" ' "$_o"; _o="$_kv" ;;
+            *)   _o="$_o $_kv" ;;
+        esac
+    done
+    [ -n "$_o" ] && printf '"%s" ' "$_o"
+    echo
+} | sudo tee /etc/systemd/system/robotd.service.d/machine.conf >/dev/null
 
 # 专用用户 + 进 dialout（/dev/ttyS2 是 root:dialout 0660）
 if ! id robotd >/dev/null 2>&1; then

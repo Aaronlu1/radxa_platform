@@ -46,13 +46,28 @@ sudo chmod 640 /etc/webd.auth
 
 echo "==> 4/6  机器特有的值 → systemd drop-in"
 # ⭐ 机制和 robotd 那边一模一样：**机器事实走 drop-in，unit 保持可移植**。
-# ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成**一个**赋值
-#     （引号是保护里面的空格的）→ A 的值变成 `1 B=2` ✗。🧪 2026-12-02 在 tofd 上实测栽过。
-# ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**和多变量**都对**。
+# ⚠️⚠️ **两种形状对引号的要求正好相反**（🧪 两次都栽过）：
+#   · **多变量**（`A=1 B=2`）→ 必须【逐条】加引号。写成 `Environment="A=1 B=2"` 会被
+#     当成**一个**赋值（引号保护里面的空格）→ A 的值变成 `1 B=2` ✗（2026-12-02 实测）
+#   · **单变量但值里有空格**（`IDS=20 21 22`）→ 必须**整条**只加一对引号。写成
+#     `"IDS=20" "21" "22"` → systemd **只认第一个**，其余当垃圾丢掉 ✗（2026-12-03 真卡抓到）
+# ⭐ 一条规则同时满足两种：**含 `=` 的词开始一条新赋值；不含 `=` 的是上一条值的延续。**
+# ⛔ 别写成 `printf "$(printf … | sed '…')"` —— dash 解析不了（🧪 `Unterminated quoted string`）。
 if [ -n "$ENVV" ] && [ "$ENVV" != "-" ]; then
     sudo install -d -m 755 /etc/systemd/system/webd.service.d
-    { echo '[Service]'; printf 'Environment='; for kv in $ENVV; do printf '"%s" ' "$kv"; done; echo; } \
-        | sudo tee /etc/systemd/system/webd.service.d/machine.conf >/dev/null
+    {
+        echo '[Service]'
+        printf 'Environment='
+        _o=''
+        for _kv in $ENVV; do
+            case "$_kv" in
+                *=*) [ -n "$_o" ] && printf '"%s" ' "$_o"; _o="$_kv" ;;
+                *)   _o="$_o $_kv" ;;
+            esac
+        done
+        [ -n "$_o" ] && printf '"%s" ' "$_o"
+        echo
+    } | sudo tee /etc/systemd/system/webd.service.d/machine.conf >/dev/null
     echo "    $ENVV"
 else
     echo "    （列是 '-'，这台机器没有特有变量）"

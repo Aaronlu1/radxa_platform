@@ -74,20 +74,29 @@ ls -l /dev/i2c-3 | sed 's/^/    /'
 # ⭐ **机器特有的值走 drop-in**（总线 / 地址 / 频率 / 输出路径）——
 #    这样 unit 保持可移植，机器事实只有 board/machine.conf 一处。
 #
-# ⚠️⚠️ **每个赋值单独加引号**：Environment="A=1 B=2" 会被 systemd 当成
-#     **一个**赋值（引号保护里面的空格）→ A 的值变成 "1 B=2" ✗。
-#     🧪 2026-12-02 实测栽过：tofd 的 4 个变量被并成一个，
-#        bus 拿到了整串 /dev/i2c-3 TOFD_ADDR=0x29 … ✗。
-# ⭐ 正解是 Environment="A=1" "B=2" —— **单值带空格**（IDS=10 11 12）和
-#    **多个变量**两种情况**都对**。
-# ⛔⛔ **这里不许出现反引号** —— 这个 heredoc 是 `<<REMOTE`（**不加引号**），
-#     本地 shell 会先展开它，**反引号会被当真命令执行** ✗（🧪 刚栽过：报一串 A: not found）
+# ⚠️⚠️ **两种形状对引号的要求正好相反**（🧪 两次都栽过）：
+#   · **多变量**（A=1 B=2）→ 必须【逐条】加引号；写成 Environment="A=1 B=2" 会被当成
+#     **一个**赋值 → A 的值变成 "1 B=2" ✗。🧪 2026-12-02 在 tofd 上实测栽过（4 个变量被并成一个）
+#   · **单变量但值里有空格**（IDS=20 21 22）→ 必须**整条**只加一对引号；写成
+#     "IDS=20" "21" "22" → systemd **只认第一个**，其余当垃圾丢掉 ✗（2026-12-03 在真卡上抓到）
+# ⭐ 一条规则同时满足两种：**含 = 的词开始一条新赋值；不含 = 的是上一条值的延续。**
+# ⛔⛔ **这个 heredoc 是 `<<REMOTE`（不加引号），本地会先展开它** —— 两条纪律：
+#     ① **不许出现反引号**（会被当真命令执行 ✗，🧪 刚栽过：报一串 A: not found）
+#     ② **远程求值的变量必须写 `\$`**（`\$_kv` / `\$_o`），**本地求值的不要写**（`$TOFD_ENVS`）
+# ⛔ 也别写成 `printf "$(printf … | sed '…')"` —— dash 解析不了（🧪 `Unterminated quoted string`）
 if [ -n "$TOFD_ENVS" ] && [ "$TOFD_ENVS" != "-" ]; then
     sudo install -d -m 755 /etc/systemd/system/tofd.service.d
     {
         echo '[Service]'
         printf 'Environment='
-        for kv in $TOFD_ENVS; do printf '"%s" ' "\$kv"; done
+        _o=''
+        for _kv in $TOFD_ENVS; do
+            case "\$_kv" in
+                *=*) [ -n "\$_o" ] && printf '"%s" ' "\$_o"; _o="\$_kv" ;;
+                *)   _o="\$_o \$_kv" ;;
+            esac
+        done
+        [ -n "\$_o" ] && printf '"%s" ' "\$_o"
         echo
     } | sudo tee /etc/systemd/system/tofd.service.d/machine.conf >/dev/null
     echo "    drop-in: \$TOFD_ENVS"

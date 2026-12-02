@@ -18,6 +18,13 @@ trap 'rm -rf "$STAGE"' EXIT
 [ -n "$IP" ] || { echo "用法：sh $0 <板子IP> [用户名]" >&2; exit 2; }
 [ -d "$REF/vl53l5cx" ] || { echo "❌ 缺 $REF/vl53l5cx（参考仓不在？）" >&2; exit 2; }
 
+# ⭐ **这台机器特有**的值（总线 / 地址 / 频率 / 输出路径）从 machine.conf 读 ——
+#    它是"这台机器有什么"的**唯一一份说法**（和 deploy-robotd.sh 一个做法）。
+#    ⚠️ 读不到就明确退出：**宁可不出，也别装一个"不知道挂在哪"的守护**。
+TOFD_ENVS="$(grep '^tofd|' "$HERE/../machine.conf" 2>/dev/null | awk -F'|' '{print $5}')"
+[ -n "$TOFD_ENVS" ] || { echo "❌ 从 board/machine.conf 里读不到 tofd 的环境变量列" >&2; exit 2; }
+echo "    （机器清单说它的值是：$TOFD_ENVS）"
+
 echo "==> 1/3  收集源码"
 cp "$REF/platform.c" "$STAGE/"
 for f in vl53l5cx_api.c vl53l5cx_api.h vl53l5cx_buffers.h platform.h shim.c; do
@@ -33,12 +40,12 @@ ssh -o BatchMode=yes "$USER@$IP" "rm -rf /tmp/tofbuild && mkdir -p /tmp/tofbuild
 scp -q -o BatchMode=yes "$STAGE"/* "$USER@$IP:/tmp/tofbuild/"
 scp -q -o BatchMode=yes "$HERE/tofd.service" "$USER@$IP:/tmp/tofd.service"
 
-ssh -o BatchMode=yes "$USER@$IP" "bash -s" <<'REMOTE'
+ssh -o BatchMode=yes "$USER@$IP" "bash -s" <<REMOTE
 set -e
 cd /tmp/tofbuild
 CFLAGS="-O2 -I. -DTOF_PLATFORM=VL53L5CX_Platform"
-gcc $CFLAGS vl53l5cx_api.c platform.c shim.c tofd.c -o tofd
-gcc $CFLAGS vl53l5cx_api.c platform.c shim.c demo.c -o vl53l5cx-demo
+gcc \$CFLAGS vl53l5cx_api.c platform.c shim.c tofd.c -o tofd
+gcc \$CFLAGS vl53l5cx_api.c platform.c shim.c demo.c -o vl53l5cx-demo
 ls -la tofd vl53l5cx-demo | sed 's/^/    /'
 
 echo
@@ -53,6 +60,28 @@ fi
 sudo usermod -aG i2c tofd
 
 sudo install -m 644 /tmp/tofd.service /etc/systemd/system/tofd.service
+
+# ⭐ **机器特有的值走 drop-in**（总线 / 地址 / 频率 / 输出路径）——
+#    这样 unit 保持可移植，机器事实只有 board/machine.conf 一处。
+#
+# ⚠️⚠️ **每个赋值单独加引号**：Environment="A=1 B=2" 会被 systemd 当成
+#     **一个**赋值（引号保护里面的空格）→ A 的值变成 "1 B=2" ✗。
+#     🧪 2026-12-02 实测栽过：tofd 的 4 个变量被并成一个，
+#        bus 拿到了整串 /dev/i2c-3 TOFD_ADDR=0x29 … ✗。
+# ⭐ 正解是 Environment="A=1" "B=2" —— **单值带空格**（IDS=10 11 12）和
+#    **多个变量**两种情况**都对**。
+# ⛔⛔ **这里不许出现反引号** —— 这个 heredoc 是 `<<REMOTE`（**不加引号**），
+#     本地 shell 会先展开它，**反引号会被当真命令执行** ✗（🧪 刚栽过：报一串 A: not found）
+if [ -n "$TOFD_ENVS" ] && [ "$TOFD_ENVS" != "-" ]; then
+    sudo install -d -m 755 /etc/systemd/system/tofd.service.d
+    {
+        echo '[Service]'
+        printf 'Environment='
+        for kv in $TOFD_ENVS; do printf '"%s" ' "\$kv"; done
+        echo
+    } | sudo tee /etc/systemd/system/tofd.service.d/machine.conf >/dev/null
+    echo "    drop-in: \$TOFD_ENVS"
+fi
 sudo systemctl daemon-reload
 sudo systemctl enable tofd >/dev/null 2>&1
 sudo systemctl restart tofd

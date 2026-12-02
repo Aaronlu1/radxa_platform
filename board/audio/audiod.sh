@@ -92,62 +92,74 @@ run_request() {
 # ⭐ 启动时先把【已经存在的】请求号记下来 ——
 #    否则 audiod 一重启，会把上次留下的那条旧请求当成新的、再执行一遍。
 [ -f "$REQ" ] && LAST_REQ="$(req_ts)"
+# ⭐⭐ **占空比**：录一小段 → 睡一段。
+#
+# 判据**和机身 IMU 的 5 Hz 是同一条**：⭐ **页面 5 秒才刷一次，采太快是白耗电**。
+# 🧪 原来这里是**连着 `arecord` 不撒手**的：实测持续占 **~17% 的一个核**、SoC **60+ °C** ——
+#    而产出（电平）**5 秒才被看一次**。低功耗准则下这是硬伤。
+# → 现在录 `ON` 秒、睡 `OFF` 秒（默认 0.2 / 0.8 = 20% 占空比，等效 1 Hz）。
+# ⚠️ 代价：点了「录音」最多等 `ON+OFF` 才开工（≈1 秒）—— 页面会显示「进行中」，可接受。
+#    （所以下面**录完先看一眼请求**，把延迟压到一个录制窗。）
+ON="${AUDIO_ON:-0.2}"
+OFF="${AUDIO_OFF:-0.8}"
+RAW=/tmp/audiod-chunk.raw          # ⚠️ unit 里有 PrivateTmp=true ✓
+
+# 有新请求吗？（请求号 == 上次处理过的，就不算新）
+has_req() {
+    [ -f "$REQ" ] || return 1
+    cur="$(req_ts)"
+    [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ]
+}
+
+# 从一段**原始 PCM** 算电平：peak / rms / dBFS / 样本数
+level_of() {
+    od -An -td2 -v "$1" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                v = $i; n++; s += v; a = (v < 0 ? -v : v); if (a > peak) peak = a
+                val[n] = v
+            }
+        }
+        END {
+            if (n == 0) { print "0 0 -99 0"; exit }
+            mean = s / n
+            for (i = 1; i <= n; i++) { d = val[i] - mean; ss += d * d }
+            rms = sqrt(ss / n)
+            # dBFS：相对满量程 32768
+            db = (rms > 0) ? 20 * log(rms / 32768) / log(10) : -99
+            printf "%d %.0f %.1f %d\n", peak, rms, db, n
+        }'
+}
 
 # ⚠️ 外层循环是为了 arecord 万一死了能自己重来（拔了设备、被别的进程抢了…）
 while :; do
-    # 不在录音的时候也要能接请求（否则空闲时的请求要等下一轮才处理）
-    if [ -f "$REQ" ]; then
-        cur="$(req_ts)"
-        if [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ]; then
-            run_request
-            continue
+    if has_req; then run_request; continue; fi
+
+    # ① ⭐ 录【一小段】—— 有限时长，**不是连着跑**
+    if arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw -d "$ON" 2>/dev/null > "$RAW"; then
+        line="$(level_of "$RAW")"
+        set -- $line
+        if [ "$4" != 0 ]; then
+            write_level "$1" "$2" "$3" "$4"
+        else
+            # ⭐ **一个样本都没读到** → **不写电平**。
+            #    宁可让页面说「未接入」，也不写一个**编出来的静默读数**（-99 dBFS 看着像真的）。
+            #    🧪 这条是 2026-12-02 抓空转时顺带修的（原来每轮都往 level.txt 写 n=0）。
+            echo "arecord 没出数据（声卡不在？）"
+            status "state=idle ok=0 error=no-samples"
         fi
+        rm -f "$RAW"
+    else
+        echo "arecord 起不来（声卡不在？）"
+        status "state=idle ok=0 error=arecord-failed"
     fi
 
-    arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw 2>/dev/null | \
-    while :; do
-        # ⭐ 每块（0.25 秒）瞄一眼有没有新请求：有就退出，把麦克风让出去。
-        #    （这个 while 在管道里 = 子 shell，所以只能 break 出去；
-        #      真正的处理留到外层做 —— 那样才拿得到设备。）
-        if [ -f "$REQ" ]; then
-            cur="$(req_ts)"
-            [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ] && break
-        fi
+    # ② 录完**先看一次请求**（把「点录音」的延迟压到一个录制窗，不等睡完）
+    if has_req; then run_request; continue; fi
 
-        # 每次读 0.25 秒，算这一块的电平
-        line=$(dd bs="$CHUNK" count=1 2>/dev/null | od -An -td2 -v | awk '
-            {
-                for (i = 1; i <= NF; i++) {
-                    v = $i; n++; s += v; a = (v < 0 ? -v : v); if (a > peak) peak = a
-                    val[n] = v
-                }
-            }
-            END {
-                if (n == 0) { print "0 0 -99 0"; exit }
-                mean = s / n
-                for (i = 1; i <= n; i++) { d = val[i] - mean; ss += d * d }
-                rms = sqrt(ss / n)
-                # dBFS：相对满量程 32768
-                db = (rms > 0) ? 20 * log(rms / 32768) / log(10) : -99
-                printf "%d %.0f %.1f %d\n", peak, rms, db, n
-            }')
-        # ⚠️⚠️ **`[ -z "$line" ]` 永远不会成立** —— 上面那个 awk 在"一个样本都没读到"时
-        #    也会打印 `0 0 -99 0`（**不是空行**）→ **arecord 死了也 break 不出去** →
-        #    内层 `while :` **全速空转**（每轮 fork `dd` + `od` + `awk` 三个进程），
-        #    而外层那句"arecord 万一死了能自己重来"**形同虚设**（永远回不到外层）。
-        #
-        #    🧪 2026-12-02 在真卡上实测：声卡没起来时 audiod 吃 **23% CPU**、**31% 系统态**、
-        #       把 SoC 顶到 **71 °C** —— 而 `/run/audiod/level.txt` 是 `n=0`：**什么都没干**。
-        #       ⭐ 低功耗准则下这是硬伤：**花 1/5 个核的力气，产出为零。**
-        [ -z "$line" ] && break                 # 真·空输出时的兜底
-        set -- $line
-        if [ "$4" = 0 ]; then
-            # 这一轮**一个样本都没读到** = arecord 没在出数据 → 退回外层（外层会 sleep 再重来）
-            echo "arecord 没出数据（声卡不在？）—— 退回外层重试"
-            sleep 1
-            break
-        fi
-        write_level "$1" "$2" "$3" "$4"
-    done
-    sleep 1
+    # ③ 睡 —— ⭐ **这一觉就是低功耗准则的落点**
+    sleep "$OFF"
+
+    # ④ 睡醒再看一次，免得白等一整个周期
+    if has_req; then run_request; continue; fi
 done

@@ -30,21 +30,26 @@ echo "==> 送上去（robotd / robotd.service）"
 ssh -o BatchMode=yes "$USER@$IP" "mkdir -p /tmp/robotdbuild"
 scp -q -o BatchMode=yes "$BIN" "$HERE/robotd.service" "$USER@$IP:/tmp/robotdbuild/"
 
-# ⭐ 这台机器装了哪几个舵机在 board/machine.conf 里（**唯一一份说法**）
-SERVO_IDS="$(grep '^robotd|' "$CONF" | awk -F'|' '{print $5}' | sed 's/^ROBOTD_SERVO_IDS=//')"
-[ -n "$SERVO_IDS" ] || { echo "❌ 从 $CONF 里读不到 ROBOTD_SERVO_IDS" >&2; exit 2; }
-echo "    （机器清单说这台装了：$SERVO_IDS）"
+# ⭐ **这台机器有什么**在 board/machine.conf 里（**唯一一份说法**）。
+#    ⚠️ 取的是**整列环境变量**（第 5 列），**原样**送上去 ——
+#       不在本脚本里重建「ROBOTD_SERVO_IDS=」，否则那个键名就变成两处说法了。
+ENVS="$(grep '^robotd|' "$CONF" | awk -F'|' '{print $5}')"
+[ -n "$ENVS" ] || { echo "❌ 从 $CONF 里读不到 robotd 的环境变量列" >&2; exit 2; }
+echo "    （机器清单说它的值是：$ENVS）"
 
 echo
 echo "==> 装 + 交班"
-ssh -o BatchMode=yes "$USER@$IP" "bash -s -- '$SERVO_IDS'" <<'REMOTE'
+ssh -o BatchMode=yes "$USER@$IP" "bash -s -- '$ENVS'" <<'REMOTE'
 set -e
-SERVO_IDS="$1"
+ENVS="$1"
 sudo install -m 755 /tmp/robotdbuild/robotd /usr/local/bin/robotd
 sudo install -m 644 /tmp/robotdbuild/robotd.service /etc/systemd/system/robotd.service
-# ⭐ 机器特有的值走 drop-in（⚠️ 必须带引号：Environment= 按空格切分）
+# ⭐ 机器特有的值走 drop-in。
+# ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成**一个**赋值
+#     （引号是保护里面的空格的）→ A 的值变成 `1 B=2` ✗。🧪 2026-12-02 在 tofd 上实测栽过。
+# ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**（`IDS=10 11 12`）和多变量**都对**。
 sudo install -d -m 755 /etc/systemd/system/robotd.service.d
-printf '[Service]\nEnvironment="ROBOTD_SERVO_IDS=%s"\n' "$SERVO_IDS" \
+{ echo '[Service]'; printf 'Environment='; for kv in $ENVS; do printf '"%s" ' "$kv"; done; echo; } \
     | sudo tee /etc/systemd/system/robotd.service.d/machine.conf >/dev/null
 
 # 专用用户 + 进 dialout（/dev/ttyS2 是 root:dialout 0660）

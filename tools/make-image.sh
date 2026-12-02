@@ -340,7 +340,13 @@ machine_lines | while IFS='|' read -r s unit _scripts ug envs _note; do
         install -d -m 755 "$MNT/etc/systemd/system/$s.service.d"
         { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
           echo "[Service]"
-          echo "Environment=\"$envs\""
+          # ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成
+          #     **一个**赋值（引号保护里面的空格）→ A 的值变成 `1 B=2` ✗。
+          #     🧪 2026-12-02 实测栽过（tofd 的 4 个变量被并成一个）。
+          # ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**（`IDS=10 11 12`）和多变量**都对**。
+          printf 'Environment='
+          for kv in $envs; do printf '"%s" ' "$kv"; done
+          echo
         } > "$MNT/etc/systemd/system/$s.service.d/machine.conf"
         printf '    %-18s enabled  (+ drop-in)\n' "$s"
     else

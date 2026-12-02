@@ -99,10 +99,17 @@ static void write_error(const char *out, const char *msg)
 
 int main(int argc, char **argv)
 {
-    const char *bus = "/dev/i2c-3";
-    const char *out = "/run/tof.txt";
-    uint8_t addr = 0x29;
-    int hz = 15;
+    /* ⭐ **机器特有的值从环境变量读**（和 robotd / webd 一个形状）——
+     *    于是 unit 里**不写死总线和地址**，那份 unit 保持**可移植**；
+     *    这台机器实际挂在哪儿，由 `board/machine.conf` 的 drop-in 给。
+     * ⚠️ 默认值是**可覆盖的**（换平台要改的就是这几个默认值，或者干脆不传、让配置给）。
+     * 优先级：默认值 ← 环境变量 ← 命令行参数。
+     */
+    const char *env;
+    const char *bus = (env = getenv("TOFD_BUS"))  && *env ? env : "/dev/i2c-3";
+    const char *out = (env = getenv("TOFD_OUT"))  && *env ? env : "/run/tofd/frame.txt";
+    uint8_t addr    = (env = getenv("TOFD_ADDR")) && *env ? (uint8_t)strtol(env, NULL, 0) : 0x29;
+    int hz          = (env = getenv("TOFD_HZ"))   && *env ? atoi(env) : 15;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bus")  && i + 1 < argc) bus  = argv[++i];

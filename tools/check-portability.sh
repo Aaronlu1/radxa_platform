@@ -35,14 +35,17 @@ for tok in $TOKENS; do
     printf '  %s\n' "$tok"
     echo "$out" | while IFS= read -r line; do
         case "$line" in
-            # ⭐ "可覆盖的默认值"有三种写法，都算合格：
-            #   shell: `${VAR:-默认}` · `"${VAR}"`     Rust: `env_str("K", "默认")` / `env_num(…)`
-            #   ⚠️ 少了 Rust 那两种的话，`env_str("ROBOTD_DEV", "/dev/ttyS2")` 会被误报成
-            #      "写死的字面量" —— 而**喊狼来了的体检器会被无视**（这比不检查更糟）。
-            *':-'"$tok"*|*'="${'*"$tok"*'}"'*|*'env_str('*"$tok"*|*'env_num('*"$tok"*) \
+            # ⭐ "可覆盖的默认值"的几种写法，都算合格：
+            #   shell: `${VAR:-默认}` · `"${VAR}"`   Rust: `env_str("K", "默认")` / `env_num(…)`
+            #   C:     `getenv("K") … : "默认"`
+            #   ⚠️ 少一种就会出现**误报**（`env_str("ROBOTD_DEV", "/dev/ttyS2")`、
+            #      `getenv("TOFD_BUS") … : "/dev/i2c-3"` 都被判成"写死"）——
+            #      而**喊狼来了的体检器会被无视**（那比不检查更糟）。
+            *':-'"$tok"*|*'="${'*"$tok"*'}"'*|*'env_str('*"$tok"*|*'env_num('*"$tok"*|*'getenv('*"$tok"*) \
                 mark="  ✓ 可覆盖的默认值" ;;
-            # ⚠️ Rust 的注释是 `//` —— 只认 `#` 的话，`//! … /dev/ttyS2 …` 也会被算成写死的
-            *'#'*|*'//'*)                       mark="  · 注释（不算）" ;;
+            # ⚠️ 注释有三种：shell/配置的 `#` · C/Rust 的 `//` · **C 块注释的续行 ` * `**
+            #    （🧪 少认第三种的话，` * ⚠️ 前提：i2c3 必须…` 会被算成写死的字面量）
+            *'#'*|*'//'*|' * '*)                mark="  · 注释（不算）" ;;
             *)                                  mark="  ⚠️ 写死的字面量 —— 换平台要改" ;;
         esac
         printf '    %s%s\n' "$line" "$mark"

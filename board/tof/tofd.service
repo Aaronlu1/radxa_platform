@@ -8,7 +8,12 @@ After=local-fs.target
 
 [Service]
 Type=exec
-ExecStart=/usr/local/sbin/tofd --bus /dev/i2c-3 --addr 0x29 --hz 15 --out /run/tofd/frame.txt
+# ⭐ **这里不写总线 / 地址 / 频率** —— 那是本台机器的事实，走 machine.conf 的 drop-in：
+#     /etc/systemd/system/tofd.service.d/machine.conf  →  Environment="TOFD_BUS=… TOFD_ADDR=…"
+#   ⭐ 于是这份 unit 保持**可移植**（换块板子照用），机器事实只有一处。
+# ⚠️ 代码里的默认值只是**兜底**（`TOFD_BUS` 不传时用 `/dev/i2c-3`）——
+#    和 robotd / webd 一个形状。
+ExecStart=/usr/local/sbin/tofd
 
 # ⚠️ 不进 root：/dev/i2c-3 是 root:i2c 0660，进 i2c 组就够。
 User=tofd

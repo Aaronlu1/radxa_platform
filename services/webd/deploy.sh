@@ -46,13 +46,12 @@ sudo chmod 640 /etc/webd.auth
 
 echo "==> 4/6  机器特有的值 → systemd drop-in"
 # ⭐ 机制和 robotd 那边一模一样：**机器事实走 drop-in，unit 保持可移植**。
-#    ⚠️ 值必须带引号：systemd 的 Environment= 按空格切分，
-#      不引起来 'A=1 B=2' 会被当成两个赋值里只有第一个生效，**而且不报错**。
+# ⚠️⚠️ **每个赋值单独加引号**：`Environment="A=1 B=2"` 会被 systemd 当成**一个**赋值
+#     （引号是保护里面的空格的）→ A 的值变成 `1 B=2` ✗。🧪 2026-12-02 在 tofd 上实测栽过。
+# ⭐ `"A=1" "B=2"` 这种写法，**单值带空格**和多变量**都对**。
 if [ -n "$ENVV" ] && [ "$ENVV" != "-" ]; then
     sudo install -d -m 755 /etc/systemd/system/webd.service.d
-    printf '[Service]
-Environment="%s"
-' "$ENVV" \
+    { echo '[Service]'; printf 'Environment='; for kv in $ENVV; do printf '"%s" ' "$kv"; done; echo; } \
         | sudo tee /etc/systemd/system/webd.service.d/machine.conf >/dev/null
     echo "    $ENVV"
 else

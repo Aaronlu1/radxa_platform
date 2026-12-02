@@ -125,10 +125,10 @@ cleanup() {
 trap cleanup EXIT
 step() { printf '\n==> %s\n' "$*"; }
 
-step "1/10  复制基镜像（基镜像不动）"
+step "1/11  复制基镜像（基镜像不动）"
 cp --reflink=auto "$BASE" "$OUT"
 
-step "2/10  挂载"
+step "2/11  挂载"
 LOOP="$(losetup -Pf --show "$OUT")"
 MNT="$(mktemp -d)"
 mount "${LOOP}p1" "$MNT"
@@ -136,7 +136,7 @@ KVER="$(ls "$MNT/lib/modules" | head -1)"
 echo "    $LOOP -> $MNT"
 echo "    镜像里的内核: $KVER"
 
-step "3/10  写首启预置 /root/.not_logged_in_yet"
+step "3/11  写首启预置 /root/.not_logged_in_yet"
 cat > "$MNT/root/.not_logged_in_yet" <<EOF
 # 首次开机自动配置 —— Armbian 的正规入口
 # 生成自 tools/make-image.sh，参数在 cache/provision.env
@@ -168,7 +168,7 @@ PRESET_USER_SHELL="bash"
 EOF
 chmod 600 "$MNT/root/.not_logged_in_yet"
 
-step "4/10  放公钥（root + /etc/skel —— 新用户家目录的模板）"
+step "4/11  放公钥（root + /etc/skel —— 新用户家目录的模板）"
 PUB="$(cat "$SSH_PUBKEY_FILE")"
 for d in "$MNT/root" "$MNT/etc/skel"; do
     install -d -m 700 "$d/.ssh"
@@ -177,7 +177,7 @@ for d in "$MNT/root" "$MNT/etc/skel"; do
 done
 echo "    ${PUB%% *} ... $(printf '%s' "$PUB" | awk '{print $NF}')"
 
-step "5/10  编译并装入我们自己的 overlay"
+step "5/11  编译并装入我们自己的 overlay"
 install -d -m 755 "$MNT/boot/overlay-user"
 for name in $USER_OVERLAYS; do
     src="$OVL_SRC/$name.dts"
@@ -187,7 +187,7 @@ for name in $USER_OVERLAYS; do
     printf '    %-24s ← %s\n' "$name.dtbo" "$(basename "$src")"
 done
 
-step "6/10  改 /boot/armbianEnv.txt"
+step "6/11  改 /boot/armbianEnv.txt"
 ENVF="$MNT/boot/armbianEnv.txt"
 [ -f "$ENVF" ] || { echo "❌ 基镜像里没有 $ENVF" >&2; exit 1; }
 cp -a "$ENVF" "$ENVF.orig-in-image"
@@ -199,7 +199,7 @@ sed -i '/^overlays=/d' "$ENVF";      echo "overlays=$KERNEL_OVERLAYS" >> "$ENVF"
 sed -i '/^user_overlays=/d' "$ENVF"; echo "user_overlays=$USER_OVERLAYS" >> "$ENVF"
 sed 's/^/      /' "$ENVF"
 
-step "7/10  装预编译产物"
+step "7/11  装预编译产物"
 install -d -m 755 "$MNT/lib/modules/$KVER/updates"
 for ko in "$PREBUILT"/*.ko; do
     [ -e "$ko" ] || continue
@@ -261,7 +261,60 @@ done
 # ⚠️ 工具类模块（servoprobe / webd / robotd）的二进制从 cache/prebuilt/ 来，
 #    上面的循环已经装过它们了。**少了谁，对应的服务就会 active 但什么都不出来。**
 
-step "8/10  装 systemd 服务并 enable"
+step "8/11  补两件【老卡上手工做过】的事：免密 sudo + i2c-tools"
+
+# ── ① 免密 sudo ────────────────────────────────────────────────────
+# ⚠️ **这不是图方便，是部署通路的前提**：`make deploy-*` 全是
+#    【非交互 ssh + `sudo install`】—— 没有 tty，sudo 一要密码就直接失败。
+# 🧪 老卡上有人手工加过，所以一直没暴露；新卡没有 → **部署全废**。
+#    和同一天那条 `.ko` 没 `depmod` 是**同一类**：手工做过 ≠ 镜像里有。
+install -d -m 755 "$MNT/etc/sudoers.d"
+printf '# 由 tools/make-image.sh 写入 —— 部署脚本要走【非交互 ssh + sudo】\n%s ALL=(ALL) NOPASSWD: ALL\n' \
+    "$USER_NAME" > "$MNT/etc/sudoers.d/010-$USER_NAME"
+chmod 440 "$MNT/etc/sudoers.d/010-$USER_NAME"
+# ⭐ 写坏一份 sudoers，症状是"sudo 整个不能用" —— 所以**当场用 visudo 验语法**
+if command -v visudo >/dev/null 2>&1; then
+    visudo -c -f "$MNT/etc/sudoers.d/010-$USER_NAME" >/dev/null 2>&1 \
+        || { echo "❌ 生成的 sudoers 语法不对（写了它 = sudo 全废）" >&2; exit 1; }
+    echo "    ✅ /etc/sudoers.d/010-$USER_NAME（$USER_NAME 免密）· visudo 验过"
+else
+    echo "    ⚠️ 宿主机没 visudo，没法验语法 —— 自己看一眼 $MNT/etc/sudoers.d/010-$USER_NAME"
+fi
+
+# ── ② i2c-tools ────────────────────────────────────────────────────
+# ⭐ **我们自己的核验流程要用它**：架构文档 B.2 第 1 / 6 步、`tools/verify-board.sh` 都写着
+#    `i2cdetect` —— 新卡上没有它，那套流程就只能降级到 `ls /sys/bus/i2c/devices/`。
+# ⚠️ 这一步**要联网**（chroot 里 apt）。它换来的确定性是：**镜像里真的有它**，
+#    而且 `tools/check-image.sh` 挂起来就能核 —— 比"等到板上再 apt"可靠。
+QB=/usr/bin/qemu-aarch64-static
+if [ ! -x "$QB" ]; then
+    echo "    ⚠️ 宿主机缺 qemu-aarch64-static —— 跳过 i2c-tools（chroot 里跑不了 aarch64 的 apt）"
+elif [ -x "$MNT/usr/sbin/i2cdetect" ]; then
+    echo "    ✅ i2c-tools 已经在基镜像里了"
+else
+    install -m 755 "$QB" "$MNT/usr/bin/"
+    # ⚠️ chroot 里的 /etc/resolv.conf 常常是指向 /run/… 的坏软链 → apt 解析不了域名
+    if [ -L "$MNT/etc/resolv.conf" ] || [ ! -s "$MNT/etc/resolv.conf" ]; then
+        rm -f "$MNT/etc/resolv.conf"
+        cp /etc/resolv.conf "$MNT/etc/resolv.conf"
+    fi
+    mount -t proc proc "$MNT/proc" 2>/dev/null || true
+    chroot "$MNT" apt-get update -qq 2>&1 | tail -2 | sed 's/^/      /'
+    chroot "$MNT" env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y -qq --no-install-recommends i2c-tools 2>&1 | tail -3 | sed 's/^/      /' || true
+    umount "$MNT/proc" 2>/dev/null || true
+    rm -f "$MNT/usr/bin/qemu-aarch64-static"
+    chroot "$MNT" apt-get clean >/dev/null 2>&1 || true
+    rm -rf "$MNT/var/lib/apt/lists"/* 2>/dev/null || true
+    # ⭐ 装完就核（判据：我要的那个可执行文件在不在）
+    if [ -x "$MNT/usr/sbin/i2cdetect" ]; then
+        echo "    ✅ i2c-tools 装上了（i2cdetect 在）"
+    else
+        echo "    ⚠️ i2c-tools 没装上 —— `verify-board.sh` 会降级用 /sys 兜底，但 B.2 那套流程不完整" >&2
+    fi
+fi
+
+step "9/11  装 systemd 服务并 enable"
 install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
 # ⭐ unit 的路径也来自 machine.conf —— **不再有一个需要手工同步的 case 表**
 #    （那个表曾经把 webd 指到一个不存在的路径，靠一句兜底活着）
@@ -325,7 +378,7 @@ for u in "$MNT"/etc/systemd/system/*.service; do
 done
 echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 
-step "9/10  建系统用户 + webd 凭据"
+step "10/11  建系统用户 + webd 凭据"
 install -d -m 755 "$MNT/etc/sysusers.d"
 install -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$MNT/etc/sysusers.d/70-board.conf"
 echo "    sysusers.d/70-board.conf（tofd / audiod / robotd / camd / webd + 各自的附加组）"
@@ -358,7 +411,7 @@ echo "    /etc/webd.auth（640 root:adm）"
 chmod 644 "$MNT/etc/radxa-platform-release"
 echo "    /etc/radxa-platform-release（版本 $VER · commit $COMMIT · 脏=$DIRTY）"
 
-step "10/10  provisioning.sh + 卸载 + fsck"
+step "11/11  provisioning.sh + 卸载 + fsck"
 cat > "$MNT/root/provisioning.sh" <<EOF
 #!/bin/bash
 set -e

@@ -93,6 +93,23 @@ for s in robotd webd; do
                 || no "$s 没有 drop-in"
 done
 
+# ⭐⭐ 下面两条是 2026-12-02 补的 —— 起因是**新烧的卡上少了这两样**，
+#    而它们是"老卡上手工做过的"（见 docs/烧录前检查表.md）。
+echo "   · ⭐ 免密 sudo（make deploy-* 全靠它：非交互 ssh + sudo install）"
+if ls "$M"/etc/sudoers.d/010-* >/dev/null 2>&1; then
+    # ⚠️ sudoers 文件是 `440 root:root`（**应该的**）→ 普通用户读不了，
+    #    所以这里要用 sudo（脚本本来就已经在 sudo 挂载了）
+    ok "$(basename "$(ls "$M"/etc/sudoers.d/010-* | head -1)")（$(sudo grep -h NOPASSWD "$M"/etc/sudoers.d/010-* 2>/dev/null | head -1 | sed 's/^ *//')）"
+else
+    no "没有 /etc/sudoers.d/010-* —— **新卡上 make deploy-* 会全废**"
+fi
+echo "   · ⭐ i2c-tools（架构 B.2 第 1/6 步 + tools/verify-board.sh 要用）"
+if [ -x "$M/usr/sbin/i2cdetect" ]; then
+    ok "i2cdetect 在"
+else
+    no "没有 i2cdetect —— B.2 那套核验流程会降级"
+fi
+
 echo "   · ⭐ 卡里的二进制 == cache/prebuilt/ 里那份（防装了个【旧的】进去）"
 for b in robotd servoprobe webd; do
     a=$(sha256sum "$M/usr/local/bin/$b" 2>/dev/null | cut -c1-12)

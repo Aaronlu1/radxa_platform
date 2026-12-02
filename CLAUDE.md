@@ -67,5 +67,5 @@ cmemory/11-当前焦点.md ← 一页纸：现在在哪 · 下一步 · 卡在�
 ## 开工自检
 
 ```bash
-source env.sh && make check      # 六段：工具链 · 测试 · 脚本语法 · 可移植性 · 分层 · 文档
+source env.sh && make check      # 七段：工具链 · 测试 · 脚本语法 · 可移植性 · 分层 · 文档 · 跨节指代
 ```

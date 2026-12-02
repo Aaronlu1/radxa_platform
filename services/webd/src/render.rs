@@ -1,0 +1,392 @@
+//! 渲染器：页面壳 + 工作 / 调试两种视图
+//!
+//! > 从 `main.rs` 拆出来的（2026-12-02）· ⭐ **行为一字未改**，只是搬家。
+//! > ⚠️ 边界是文件里原有的 `// ── XXX ──` 分节（对照过行号，不是机械按行数）。
+
+use crate::*;
+
+// ── 渲染器 ──────────────────────────────────────────────────────
+/// ⚠️ CSS 用 const + push_str 拼，**不用 format!** —— CSS 里 `{}` 太多，
+///    走 format! 就得把每个大括号写成 `{{ }}`，改一次错一次。
+pub(crate) const CSS: &str = r#"
+:root{color-scheme:dark;
+ --plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
+ --border:rgba(255,255,255,.10);
+ --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--plane);color:var(--ink);
+ font:13px/1.45 system-ui,-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;}
+.wrap{max-width:1180px;margin:0 auto;padding:14px 14px 30px}
+header{display:flex;align-items:baseline;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+h1{font-size:14px;margin:0;font-weight:600}
+.sub{color:var(--ink2);font-size:11px}
+.spacer{flex:1}
+.tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
+.tabs a.on{background:var(--surface);color:var(--ink)}
+.rate{color:var(--ink2);font-size:11px}
+.rate select{background:var(--surface);color:var(--ink);border:1px solid var(--border);
+ border-radius:6px;padding:3px 5px;font-size:11px;font-family:inherit}
+/* 状态：色 + 图标 + 文字，三重编码 */
+.dot{display:inline-flex;justify-content:center;width:13px;font-size:12px}
+.good{color:var(--good)}.warning{color:var(--warning)}
+.serious{color:var(--serious)}.critical{color:var(--critical)}
+.muted{color:var(--ink2)}.busy{color:var(--warning)}
+/* 工作模式：一屏，每模块一行 */
+.work{border:1px solid var(--border);border-radius:10px;background:var(--surface);overflow:hidden}
+.wrow{display:grid;grid-template-columns:16px 170px 56px 46px 1fr;align-items:center;
+ gap:8px;padding:7px 12px;border-top:1px solid var(--border);font-size:12px}
+.wrow:first-child{border-top:0}
+.wname{font-weight:600}
+.wbus{color:var(--ink2);font-size:10px}
+.wstate{font-size:11px}
+.wval{text-align:right;font-variant-numeric:tabular-nums}
+/* ── 调试模式的子菜单 ──
+   ⭐ 每组带一个状态点 + 文字：**只看得到选中那组时，别组的问题必须还能看见**，
+      否则"更清晰"就变成了"看不见"。 */
+.subtabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px}
+.subtabs a{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;
+ border:1px solid var(--border);border-radius:8px;background:var(--surface);
+ color:var(--ink2);text-decoration:none;font-size:11.5px}
+.subtabs a:hover{border-color:#519ced}
+.subtabs a.on{color:var(--ink);border-color:#519ced}
+.subtabs .sstate{font-size:10px;opacity:.85}
+.subtabs a.on .sstate{opacity:1}
+/* 调试模式：卡片 */
+/* ⚠️ align-items:start 是必须的：不然同一行的卡片会被拉到一样高，
+   于是短卡（SoC）下面空一大块、长卡（ToF）把整行撑高 —— 白扔屏幕。 */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:8px;
+ align-items:start}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.chead{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.chead b{font-size:12px}
+.chip{font-size:10px;color:var(--ink2);border:1px solid var(--border);border-radius:5px;padding:1px 5px}
+.cstate{font-size:10px;margin-left:auto}
+.rows{display:grid;gap:3px}
+.row{display:flex;gap:6px;font-size:11.5px;align-items:baseline}
+.k{color:var(--ink2);min-width:84px;flex:none}
+.v{font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:5px;flex-wrap:wrap}
+.hint{color:var(--ink2);font-size:10.5px}
+.acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.btn{display:inline-block;padding:5px 10px;border-radius:7px;border:1px solid var(--border);
+ background:var(--plane);color:var(--ink);text-decoration:none;font-size:11.5px}
+.btn:hover{border-color:#519ced}
+.btn.off{color:var(--ink2);border-style:dashed}
+.cnote{margin:8px 0 0;color:var(--ink2);font-size:10.5px;line-height:1.4}
+/* ToF 热图：单色顺序梯度（近亮远暗），无效格不靠颜色 */
+.tof-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:2px;background:var(--plane);
+ border:1px solid var(--border);border-radius:8px;padding:2px;max-width:296px;margin:9px 0 4px}
+.cell{aspect-ratio:1;display:flex;align-items:center;justify-content:center;
+ font-size:10px;font-variant-numeric:tabular-nums;border-radius:3px}
+.cell.none{background:#232323;color:var(--ink2)}
+.meter{height:10px;background:var(--plane);border:1px solid var(--border);border-radius:5px;
+ overflow:hidden;max-width:296px;margin:8px 0 2px}
+.meter i{display:block;height:100%;background:#519ced}
+/* 摄像头那一帧：灰度图，宽度撑满卡片、不拉变形 */
+.cam{display:block;width:100%;max-width:296px;height:auto;margin:9px 0 2px;
+ border:1px solid var(--border);border-radius:8px;background:var(--plane)}
+details{margin-top:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+summary{cursor:pointer;padding:8px 12px;font-size:11px;color:var(--ink2)}
+details pre{margin:0;padding:0 12px 12px;max-height:50vh;overflow:auto;font-size:11px;
+ line-height:1.5;white-space:pre-wrap;word-break:break-all;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+footer{color:var(--ink2);font-size:10.5px;margin-top:12px}
+footer a{color:var(--ink2)}
+"#;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mode {
+    Work,
+    Debug,
+}
+
+/// 页面上那段 JS。
+///
+/// ⭐⭐ **为什么不再用整页刷新（`<meta refresh>`）**：
+///    ① 整页刷新会**打断阅读、丢滚动位置**，日志还会跳；
+///    ② 更讨厌的是 —— **点一个按钮（比如"录音"）跳走再回来，页面就回到初始态**
+///       （用户的原话："我点某个按钮，一刷新就会回到初始态"）。
+///    → 所以改成：**局部换内容**（`innerHTML` 换掉那一块），页面不动。
+///      ⭐ 而且按钮也走 fetch 触发，**不跳页**，所以模式和滚动位置都留着。
+///
+/// ⚠️ 它是**原生 JS、无依赖**（同 webd 的零依赖原则）：只用 fetch + innerHTML。
+///    没有 JS 时页面**仍然是完整的**（服务端渲染好的），只是不会自动更新 ——
+///    按钮还是普通链接，照常能用。
+pub(crate) const JS: &str = r#"
+(function () {
+  var el = document.getElementById('live');
+  var api = el.dataset.api;            // 当前模式对应的片段接口
+  var timer = null;
+
+  // ⭐ 默认值由服务端注入（WEB_DEFAULT_RATE）—— 一个数只有一处定义，
+  //    不会出现"服务端以为是 5 秒、JS 里写死 3 秒"这种对不上。
+  function rate() {
+    var d = window.WEB_DEFAULT_RATE || 5;
+    return +(localStorage.getItem('webd.rate') || d);
+  }
+
+  function tick() {
+    // ⚠️ **每次都从 dataset 现读** —— 切了子菜单之后 api 会变，
+    //    在初始化时读一次（闭包捕获）就会一直刷老那一组。
+    var api = el.dataset.api;
+    fetch(api, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (t) { if (t !== null) el.innerHTML = t; })
+      .catch(function () { /* 板子忙/断线：这一拍不更新，下一拍再来 */ });
+  }
+
+  function schedule() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(tick, rate() * 1000);
+  }
+
+  window.setRate = function (v) {
+    localStorage.setItem('webd.rate', v);
+    schedule();
+  };
+
+  // ⭐ 动作按钮：fetch 触发 + 立刻刷一次，**不跳页**（跳页 = 回到初始态）
+  window.act = function (a) {
+    fetch(a.getAttribute('href'), { cache: 'no-store' })
+      .then(function () { setTimeout(tick, 400); });
+    return false;
+  };
+
+  // ⭐ 调试模式的子菜单：切过去就只刷那一组。
+  //    链接本身是 `href="/debug?g=…"` —— **没 JS 时它就是普通跳转**（照样能用）。
+  window.tab = function (a) {
+    var api = a.getAttribute('data-api');
+    fetch(api, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (t) {
+        if (t !== null) {
+          el.innerHTML = t;
+          el.dataset.api = api;      // ⭐ 之后每拍只刷这一组
+        }
+      });
+    return false;
+  };
+
+  var sel = document.getElementById('rate');
+  if (sel) sel.value = String(rate());
+  schedule();
+  // 先等页面画完再开始轮询，避免一上来就抢带宽
+  window.addEventListener('load', function () { setTimeout(tick, 200); });
+})();
+"#;
+
+pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
+    let host = html_escape(&read_trim("/etc/hostname"));
+    let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
+    let (w_on, d_on, api) = match mode {
+        Mode::Work => (" class=\"on\"", "", "/api/work"),
+        Mode::Debug => ("", " class=\"on\"", "/api/debug"),
+    };
+    let mut h = String::with_capacity(8192 + inner.len());
+    h.push_str("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n");
+    h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
+    // ⚠️ 这里【故意没有】meta refresh —— 整页刷新已经换掉了，见 JS 那段注释
+    h.push_str(&format!(
+        "<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
+    ));
+    h.push_str(&format!(
+        "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
+         <span class=\"spacer\"></span>\
+         <label class=\"rate\">刷新 <select id=\"rate\" onchange=\"setRate(this.value)\">\
+           <option value=\"1\">1 秒</option><option value=\"2\">2 秒</option>\
+           <option value=\"5\">5 秒</option><option value=\"10\">10 秒</option>\
+           <option value=\"30\">30 秒</option></select></label>\
+         <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav></header>\n"
+    ));
+    // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
+    h.push_str(&format!("<div id=\"live\" data-api=\"{api}\">\n{inner}\n</div>\n"));
+    // ⭐ 页脚带上**这张卡的版本** —— "手里这张是哪次构建"必须能一眼看到。
+    //    🧪 已经吃过一次亏：烧出来的卡少两个服务，**老卡上完全看不出来**。
+    let ver = card_version()
+        .map(|v| format!(" · 版本 {v}"))
+        .unwrap_or_default();
+    h.push_str(&format!(
+        "<footer>局域网明文（Basic 认证）· 别暴露到公网{ver}\
+         <noscript> · ⚠️ 没开 JS：页面不会自动更新，手动刷新即可</noscript></footer>\n"
+    ));
+    h.push_str(&format!(
+        "<script>window.WEB_DEFAULT_RATE={REFRESH_SECS};</script>\n<script>{JS}</script>\n"
+    ));
+    h.push_str("</div></body></html>");
+    h
+}
+
+/// **工作模式**：每模块一行，一屏看完 —— 只回答"这台机器现在正不正常"。
+pub(crate) fn render_work() -> String {
+    page_shell(Mode::Work, &render_work_rows())
+}
+
+/// 工作模式那几行的**片段**（局部刷新换的就是这一块）。
+pub(crate) fn render_work_rows() -> String {
+    let panels = build_panels();
+    let mut rows = String::new();
+    for p in &panels {
+        rows.push_str(&format!(
+            "<div class=\"wrow\">\
+               <span class=\"dot {cls}\">{ic}</span>\
+               <span class=\"wname\">{title}</span>\
+               <span class=\"wbus\">{bus}</span>\
+               <span class=\"wstate {cls}\">{stext}</span>\
+               <span class=\"wval\">{val}</span>\
+             </div>",
+            cls = p.state.cls(),
+            ic = p.state.icon(),
+            title = html_escape(&p.title),
+            bus = p.bus,
+            stext = p.state.text(),
+            val = html_escape(&p.summary),
+        ));
+    }
+    format!("<div class=\"work\">\n{rows}</div>")
+}
+
+
+
+/// 子菜单标签栏（每组带一个状态点 + 文字）。
+///
+/// ⭐ **总线号是在这儿【拼】出来的，不是写在 `core` 里的常量。**
+///    🧪 原来 `core::panel::Group::title()` 返回 `HAT（i2c-2 / i2c-3）` ——
+///    那是**板级事实住在 core 里**，被 `tools/check-layers.sh` 抓了。
+///    ⭐ 现在 core 只给抽象名（`HAT` / `总线`），具体是哪条总线**从面板数据里取**
+///    （每块面板本来就带 `bus=`）—— 「事实由数据带，不由常量带」。
+pub(crate) fn render_subtabs(panels: &[Panel], cur: Group) -> String {
+    let mut s = String::from("<nav class=\"subtabs\">");
+    for g in Group::ALL {
+        let st = group_state(panels, g);
+        let on = if g == cur { " class=\"on\"" } else { "" };
+        // 这一组下面出现过哪些总线（去重、保持出现顺序）
+        let mut buses: Vec<&str> = Vec::new();
+        for p in panels.iter().filter(|p| p.group == g) {
+            if !p.bus.is_empty() && !buses.contains(&p.bus.as_str()) {
+                buses.push(p.bus.as_str());
+            }
+        }
+        let title = if buses.is_empty() {
+            g.title().to_string()
+        } else {
+            format!("{}（{}）", g.title(), buses.join(" / "))
+        };
+        s.push_str(&format!(
+            "<a{on} href=\"/debug?g={key}\" data-api=\"/api/debug?g={key}\" onclick=\"return tab(this)\">\
+             <span class=\"dot {cls}\">{ic}</span>{title}\
+             <span class=\"sstate {cls}\">{stext}</span></a>",
+            key = g.key(),
+            cls = st.cls(),
+            ic = st.icon(),
+            title = title,
+            stext = st.text(),
+        ));
+    }
+    s.push_str("</nav>");
+    s
+}
+
+/// **调试模式**：卡片 + 原始值 + 判据 + 动作 —— 独立测任何一个模块。
+/// `g` 是当前选中的子菜单：**只渲染那一组**（也意味着别组的数据不刷新）。
+pub(crate) fn render_debug(g: Group) -> String {
+    let log = format!(
+        "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
+         <pre>{}</pre></details>",
+        html_escape(&tail(SYSLOG, LOG_LINES))
+    );
+    // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
+    //    它只在打开页面时抓一次，要看新的就手动刷。
+    page_shell(Mode::Debug, &format!("{}\n{log}", render_debug_cards(g)))
+}
+
+/// 调试模式那一组卡片的**片段**（不含日志）。
+pub(crate) fn render_debug_cards(g: Group) -> String {
+    let panels = build_panels();
+    let tabs = render_subtabs(&panels, g);
+    let mut cards = String::new();
+    for p in panels.iter().filter(|p| p.group == g) {
+        let mut rows = String::new();
+        for r in &p.rows {
+            let dot = match r.state {
+                Some(s) => format!(
+                    "<span class=\"dot {} {}\">{}</span>",
+                    s.cls(),
+                    s.cls(),
+                    s.icon()
+                ),
+                None => String::new(),
+            };
+            let hint = match &r.hint {
+                Some(x) => format!("<span class=\"hint\">{}</span>", html_escape(x)),
+                None => String::new(),
+            };
+            rows.push_str(&format!(
+                "<div class=\"row\"><span class=\"k\">{}</span><span class=\"v\">{}{}{}</span></div>",
+                html_escape(&r.label),
+                dot,
+                html_escape(&r.value),
+                hint
+            ));
+        }
+        let acts: String = p
+            .actions
+            .iter()
+            .map(|a| {
+                if !a.on {
+                    format!("<span class=\"btn off\">{}</span>", a.label)
+                } else if a.nav {
+                    // ⭐ 导航/下载类：**什么都不加**。加了 onclick 就下不来了。
+                    format!("<a class=\"btn\" href=\"{}\">{}</a>", a.href, a.label)
+                } else {
+                    // ⭐ 动作类：走 fetch、不跳页（跳页会把模式/滚动位置全丢掉）。
+                    //    href 留着当无 JS 的退路。
+                    format!(
+                        "<a class=\"btn\" href=\"{}\" onclick=\"return act(this)\">{}</a>",
+                        a.href, a.label
+                    )
+                }
+            })
+            .collect();
+        let acts = if acts.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"acts\">{acts}</div>")
+        };
+        // ⭐ `core` 只描述"**有什么**"（一张图 / 一个矩阵 / 一个电平条），
+        //    **怎么画是这一层的事** —— 所以下面三个渲染函数都在这儿。
+        let body = match &p.body {
+            Some(Body::Image { path, w, h }) => nv12_to_data_uri(path, *w, *h).unwrap_or_default(),
+            Some(Body::Grid8x8 { cells }) => render_tof_grid(cells),
+            Some(Body::Meter { dbfs }) => render_meter(*dbfs),
+            None => String::new(),
+        };
+        let note = match &p.note {
+            Some(n) => format!("<p class=\"cnote\">{}</p>", html_escape(n)),
+            None => String::new(),
+        };
+        cards.push_str(&format!(
+            "<section class=\"card\">\
+               <div class=\"chead\">\
+                 <span class=\"dot {cls}\">{ic}</span><b>{title}</b>\
+                 <span class=\"chip\">{bus}</span>\
+                 <span class=\"cstate {cls}\">{stext}</span>\
+               </div>\
+               <div class=\"rows\">{rows}</div>{body}{acts}{note}\
+             </section>\n",
+            cls = p.state.cls(),
+            ic = p.state.icon(),
+            title = html_escape(&p.title),
+            bus = p.bus,
+            stext = p.state.text(),
+        ));
+    }
+    // ⚠️ 这里**只返回卡片**，不套 page_shell —— 它是给局部刷新用的片段。
+    //    （踩过：改名时把原来的 page_shell 调用留在里面了，于是
+    //      `/api/debug` 每次返回**整页**，而 JS 把整页塞进 #live ——
+    //      页面上就出现了两个页头。**"片段"和"整页"必须泾渭分明。**）
+    format!("{tabs}\n<div class=\"grid\">\n{cards}</div>")
+}
+
+pub(crate) fn render_log_fragment() -> String {
+    format!("<pre class=\"log\">{}</pre>", html_escape(&tail(SYSLOG, LOG_LINES)))
+}

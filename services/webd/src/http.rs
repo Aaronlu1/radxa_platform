@@ -1,0 +1,146 @@
+//! HTTP 层：handle · respond
+//!
+//! > 从 `main.rs` 拆出来的（2026-12-02）· ⭐ **行为一字未改**，只是搬家。
+//! > ⚠️ 边界是文件里原有的 `// ── XXX ──` 分节（对照过行号，不是机械按行数）。
+
+use crate::*;
+
+pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
+    let mut reader = BufReader::new(s.try_clone()?);
+
+    // ── 请求行 ──
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    // ⭐ 请求行里是**整个 target**（含 `?g=hat` 这种查询串）—— 要拆开：
+    //   路径用来路由，查询串里带的是"调试模式选中的子菜单"。
+    let target = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let group = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("g="))
+        .map(Group::from_key)
+        .unwrap_or(Group::Soc);
+
+    // ── 头 ──
+    let mut auth_header = String::new();
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h)? == 0 {
+            break;
+        }
+        if h == "\r\n" || h == "\n" {
+            break;
+        }
+        // ⚠️ 踩过的坑：这里**不能把整行转小写再匹配** ——
+        //    Basic 后面的 base64 是【大小写敏感】的，一转就全毁了。
+        //    只把【头名】做大小写无关比较，值原样保留。
+        if let Some((name, value)) = h.split_once(':') {
+            if name.eq_ignore_ascii_case("authorization") {
+                auth_header = value.trim().to_string();
+            }
+        }
+    }
+
+    // ── 路由 ──
+    // /health 不鉴权 —— 监控要用（而它只说"活着"，不吐信息）
+    if path == "/health" {
+        return respond(&mut s, 200, "text/plain; charset=utf-8", "ok\n");
+    }
+
+    if !check_auth(&auth_header) {
+        let _ = write!(
+            s,
+            "HTTP/1.1 401 Unauthorized\r\n\
+             WWW-Authenticate: Basic realm=\"webd\", charset=\"UTF-8\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return Ok(());
+    }
+
+    match path.as_str() {
+        // ⭐ 两个视图是**两个路由**（不是 query 参数）：可收藏、无 JS 也能切换。
+        //    工作模式在 `/`（平时就看这个），调试模式在 `/debug`。
+        "/" => {
+            let body = render_work();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/debug" => {
+            let body = render_debug(group);
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        // ── 局部刷新用的两个"片段"接口 ──
+        // ⭐⭐ 为什么是 **HTML 片段**而不是 JSON：
+        //    渲染逻辑已经在服务端了（Panel → HTML）。返回片段 = **同一份渲染代码**，
+        //    浏览器那边只要 `innerHTML = 返回值`，**不用在手写 JSON 解析 + 客户端模板**，
+        //    也不会出现"服务端渲染的和 JS 渲染的对不上"这种漂移。
+        //    （而且 webd 零依赖：手写 JSON 还得自己做转义，容易出洞。）
+        "/api/work" => {
+            let body = render_work_rows();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/api/debug" => {
+            let body = render_debug_cards(group);
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/log" => {
+            let body = render_log_fragment();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        // ── 麦克风的两个"动作" ──
+        // ⚠️ 它们**故意不在首页上直接触发**：首页每 5 秒自动刷新，
+        //    直接在首页上放个动作链接，会**每 5 秒重复录一次**。
+        //    所以是"点一下 → 换个页面 → 干完自动跳回来"。
+        "/rec" => action_rec(&mut s),
+        "/play" => action_play(&mut s),
+        "/rec.wav" => serve_wav(&mut s),
+        // ── 摄像头 ──
+        "/cam" => action_cam(&mut s),
+        "/cam.bmp" => serve_cam_bmp(&mut s),
+        _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
+    }
+}
+
+pub(crate) fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Result<()> {
+    respond_bytes(s, code, ctype, body.as_bytes())
+}
+
+/// 回一段**二进制**（WAV 用）。和 respond 的区别只有一处：长度算的是**字节**不是字符。
+pub(crate) fn respond_bytes(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_bytes_ttl(s, code, ctype, body, 0)
+}
+
+/// 同上，但可以给一个缓存时间。
+/// ⭐ **摄像头那帧需要它**：URL 里带着 `?t=<毫秒>`，同一帧的内容**永远不会变** ——
+///    所以让它缓存住，否则每次刷新都要重传 300 KB。
+///    ⚠️ 别的接口一律 `no-store`（那些是"当前状态"，缓存了就成假的了）。
+pub(crate) fn respond_bytes_ttl(
+    s: &mut TcpStream,
+    code: u16,
+    ctype: &str,
+    body: &[u8],
+    ttl_secs: u32,
+) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "OK",
+    };
+    let cache = if ttl_secs == 0 {
+        "no-store".to_string()
+    } else {
+        format!("max-age={ttl_secs}")
+    };
+    write!(
+        s,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
+         Cache-Control: {cache}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    s.write_all(body)?;
+    s.flush()
+}

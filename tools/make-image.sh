@@ -387,6 +387,16 @@ echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 step "10/11  建系统用户 + webd 凭据"
 install -d -m 755 "$MNT/etc/sysusers.d"
 install -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$MNT/etc/sysusers.d/70-board.conf"
+
+# ⭐ **udev 规则**（数据类模块，和 sysusers.d 一个形状）——
+#    ⚠️ 别漏：`/dev/i2c-*` 的默认权限是 **0600 root:root** ✗，
+#       少了这条，**非 root 的守护打不开它**（🧪 tofd 就这么哑了一整天而"服务 active" ✗）。
+install -d -m 755 "$MNT/etc/udev/rules.d"
+for r in "$ROOT"/board/udev/*.rules; do
+    [ -e "$r" ] || continue
+    install -m 644 "$r" "$MNT/etc/udev/rules.d/"
+    printf '    %-26s → /etc/udev/rules.d/\n' "$(basename "$r")"
+done
 echo "    sysusers.d/70-board.conf（tofd / audiod / robotd / camd / webd + 各自的附加组）"
 
 # ⚠️ webd 的凭据文件 —— 就是 provision.env 里的那个账号

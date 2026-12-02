@@ -39,6 +39,7 @@ echo "==> 2/3  送上去并在板上编译"
 ssh -o BatchMode=yes "$USER@$IP" "rm -rf /tmp/tofbuild && mkdir -p /tmp/tofbuild"
 scp -q -o BatchMode=yes "$STAGE"/* "$USER@$IP:/tmp/tofbuild/"
 scp -q -o BatchMode=yes "$HERE/tofd.service" "$USER@$IP:/tmp/tofd.service"
+scp -q -o BatchMode=yes "$HERE/../udev/99-i2c-group.rules" "$USER@$IP:/tmp/99-i2c-group.rules"
 
 ssh -o BatchMode=yes "$USER@$IP" "bash -s" <<REMOTE
 set -e
@@ -60,6 +61,15 @@ fi
 sudo usermod -aG i2c tofd
 
 sudo install -m 644 /tmp/tofd.service /etc/systemd/system/tofd.service
+
+# ⭐ **给 /dev/i2c-* 补一条 udev 规则**（属组 i2c、0660）——
+#    ⚠️ 这套镜像上它的默认权限是 **0600 root:root** ✗ → 以 `tofd` 用户**打不开** ✗，
+#       而症状是"服务 active 但每轮写一行 error"（页面还显示着上一个冻住的帧）✗✗。
+sudo install -m 644 /tmp/99-i2c-group.rules /etc/udev/rules.d/99-i2c-group.rules
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=i2c-dev
+sleep 1
+ls -l /dev/i2c-3 | sed 's/^/    /' 
 
 # ⭐ **机器特有的值走 drop-in**（总线 / 地址 / 频率 / 输出路径）——
 #    这样 unit 保持可移植，机器事实只有 board/machine.conf 一处。

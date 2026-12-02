@@ -206,6 +206,37 @@ for ko in "$PREBUILT"/*.ko; do
     install -m 644 "$ko" "$MNT/lib/modules/$KVER/updates/"
     printf '    %-26s → /lib/modules/%s/updates/\n' "$(basename "$ko")" "$KVER"
 done
+# ⭐⭐ **装完 .ko 必须 depmod** —— 否则 `modprobe`（以及 `modules-load.d`）**找不到它们**。
+#
+#    🧪 2026-12-02 在**真卡**上抓到的：
+#       新烧的卡里 `.ko` 躺在 `updates/` 里，而 `modules.dep` 还是**基镜像的**
+#       （文件日期差好几个月）→ `modprobe -v snd-soc-tlv320aic3x` 报
+#       `FATAL: Module ... not found in directory /lib/modules/…`
+#       → **codec 不加载 → 没声卡 → `aic3104-mixer` 失败**；`bmi088_accel_i2c` 同理
+#       → **头部 IMU 也没了**（页面上"没找到设备"）。
+#
+#    ⚠️ **为什么一直没暴露**：老卡上**有人手工跑过 `depmod -a`**
+#       （`docs/从0到1-构建文档.md` 里那条手工步骤）。
+#       → ⭐ **"手工做过一次" ≠ "镜像里有"**。镜像必须自己把它做掉。
+depmod -b "$MNT" "$KVER" 2>&1 | sed 's/^/      /' || true
+
+# ⭐ 装完**立刻核**：每个装进去的 .ko 都得出现在 `modules.dep` 里，否则**构建期就炸**。
+#    ⚠️ 判据**不写"该加载哪些模块"**（那份清单本身会漂），而是
+#       **从"我刚装进去的东西"反推** —— 装了什么，就得能查到什么。
+n_ko=0
+for ko in "$MNT/lib/modules/$KVER/updates"/*.ko; do
+    [ -e "$ko" ] || continue
+    n_ko=$((n_ko + 1))
+    b="$(basename "$ko")"
+    grep -q "updates/$b" "$MNT/lib/modules/$KVER/modules.dep" || {
+        echo "❌ 架构检查：$b 装进去了，但 modules.dep 里【没有它】" >&2
+        echo "   → 开机时 modprobe / modules-load.d 会找不到（症状：设备节点不见、" >&2
+        echo "     服务 active 但什么都不出来）—— depmod 没生效？" >&2
+        exit 1
+    }
+done
+echo "    ✅ depmod 过了：$n_ko 个模块都在 modules.dep 里"
+
 install -d -m 755 "$MNT/etc/modules-load.d"
 for m in $MODULES_LOAD; do echo "$m" >> "$MNT/etc/modules-load.d/board.conf"; done
 printf '    modules-load.d: %s\n' "$MODULES_LOAD"

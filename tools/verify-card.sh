@@ -18,6 +18,8 @@ export PATH=/usr/sbin:/sbin:$PATH      # ⚠️ 非交互 SSH 的 PATH 里没有
 bad=0
 hdr() { printf '\n\033[1m=== %s\033[0m\n' "$*"; }
 ok()  { printf '  ✅ %s\n' "$*"; }
+warn() { printf '  ⚠️  %s\n' "$*"; }
+note() { printf '      %s\n' "$*"; }
 no()  { printf '  ❌ %s\n' "$*"; bad=1; }
 kv()  { printf '  %-22s %s\n' "$1" "$2"; }
 
@@ -46,12 +48,26 @@ for s in aic3104-mixer tofd audiod robotd camd webd; do
 done
 
 hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
-users=$(fuser -v /dev/ttyS2 2>/dev/null | awk 'NR>1{print $1}' | sort -u | tr '\n' ' ')
-case "$users" in
-    "robotd ") ok "/dev/ttyS2 上只有 robotd 一个" ;;
-    "")        no "/dev/ttyS2 没人占 —— 总线守护没在跑？（页面会全空）" ;;
-    *)         no "/dev/ttyS2 上不止一个：$users（半双工线上会互相踩）" ;;
-esac
+# ⚠️⚠️ `fuser` **不加 `sudo` 看不见别人家的进程**（`robotd` 跑在 `robotd` 用户下）。
+#    🧪 踩过：脚本报"没人占"，而**同一份输出的第 3 节里 IMU 的 ts 明明在走** ——
+#       自相矛盾。**一条自相矛盾的判据，比没有判据更糟。**
+# ⚠️ 而**新卡上 `sudo` 是要密码的**（老卡免密，那是手工加的）→ `sudo fuser` 也用不了。
+# → 所以分两条路：能 sudo 就直说"持有者是谁"（强判据）；
+#   不能就**用效果反证**：数据在动 ⇒ 确实有人在读；再加上 `Bus::open` 那把**独占锁**
+#   （机制，不是约定），主人只可能有一个。
+if sudo -n true 2>/dev/null; then
+    users=$(sudo fuser -v /dev/ttyS2 2>/dev/null | awk 'NR>1{print $1}' | sort -u | tr '\n' ' ')
+    case "$users" in
+        "robotd ") ok "/dev/ttyS2 上只有 robotd 一个（sudo fuser）" ;;
+        "")        no "/dev/ttyS2 没人占 —— 总线守护没在跑？（页面会全空）" ;;
+        *)         no "/dev/ttyS2 上不止一个：$users（半双工线上会互相踩）" ;;
+    esac
+else
+    warn "**列不出**持有者：fuser 要 root，而这台机器的 sudo 要密码"
+    note "→ 看第 3 节：ts 在走 = **确实有人在读这条线**；"
+    note "  再加 Bus::open 那把独占锁（机制），**主人只可能有一个**。"
+    note "⚠️ 想要「谁占着」这个直接证据：给这块卡配上免密 sudo（见待办）。"
+fi
 
 hdr "3. ⭐ 数据在不在动（看 ts 走不走 —— 冻住和静止长得一模一样）"
 t1=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)

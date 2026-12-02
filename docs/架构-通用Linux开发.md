@@ -461,6 +461,8 @@ sh ~/radxa_platform/tools/selfcheck.sh      # 工具链齐不齐（可复现，�
 | **嵌套 heredoc 传给 wsl** | `wsl -e bash -c 'cat > X' <<'MD'` 把内容当成了脚本 | 用 `bash -s <<'WSL'`；或先 Write 写文件再 `cp` |
 | **PowerShell 读无 BOM 的 .ps1** | 按 GBK 解 → 中文标签报"意外的标记" | `.ps1` 里只用 ASCII |
 | **全角/半角引号** | 中文 `"` 打成半角 `"` → 字符串被截断 | 用 `「」` 或明确半角 |
+| **反引号在双引号里** | `echo "再加 `X` 那把锁"` → **反引号是命令替换** → 跑出一条 `X: command not found` | 中文串里别用反引号，用 `「」` |
+| **`bash -n` 说"语法 OK"** | 🧪 漏了行首 `#` 的说明行（`⚠️ 第二个参数…`）**是合法的 bash**（一个名叫 `⚠️` 的命令）→ 语法检查放行，运行时报 command not found | ⭐ **语法过 ≠ 对**；关键脚本要真跑一遍 |
 | **`zig --version`** | 打印帮助并报错 | 是 **`zig version`** |
 
 ---

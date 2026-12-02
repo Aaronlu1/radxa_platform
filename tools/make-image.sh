@@ -220,44 +220,51 @@ done
 #       → ⭐ **"手工做过一次" ≠ "镜像里有"**。镜像必须自己把它做掉。
 depmod -b "$MNT" "$KVER" 2>&1 | sed 's/^/      /' || true
 
-# ⭐ 装完**立刻核**：每个装进去的 .ko 都得出现在 `modules.dep` 里，否则**构建期就炸**。
-#    ⚠️ 判据**不写"该加载哪些模块"**（那份清单本身会漂），而是
-#       **从"我刚装进去的东西"反推** —— 装了什么，就得能查到什么。
+# ⭐ 装完**立刻核**两件事（都是**从"我刚装进去的东西"反推** —— 那份"该有哪些模块"的清单本身会漂）：
+#    ① 每个装进去的 .ko 都得在 `modules.dep` 里**有自己的条目**（否则 module 找不到）
+#    ② ⭐⭐ **内核自带的模块，不许反过来依赖它**（依赖方向反了 = 符号撞车）
+#
+# ② 的病根（2026-12-02 真踩过）：我们编的外部 .ko 把**内核里已经有的那一份**
+#    （core / 同名符号）又链了一遍进去 → 两边都导出同一个符号 → 内核拒绝加载 ✗
+#    ⚠️⚠️ 而它报给用户的是 **`modprobe: Exec format error`** ——
+#       字面上完全看不出是「符号撞车」，会一路把人带去查 ELF / vermagic（真被带偏过一整轮）。
+#    ⭐ depmod 会把这件事**如实写进依赖方向**：它认为内核那个模块需要我们的符号，
+#       于是 modules.dep 里出现 `kernel/…/xxx.ko: updates/我们所做的.ko`。
+#
+# ⚠️ **只查我们装进去的那几个**（用它们的 basename），**不写 `updates/` 通配** ——
+#    基础镜像自带 DKMS 驱动（`updates/dkms/aic8800_*.ko`），in-tree 模块依赖它**是正常的**
+#    （🧪 第一版就是这么误报的：抓到 aic8800_btlpm/fdrv → 构建白炸一次）。
 n_ko=0
+n_rev=0
 for ko in "$MNT/lib/modules/$KVER/updates"/*.ko; do
     [ -e "$ko" ] || continue
     n_ko=$((n_ko + 1))
     b="$(basename "$ko")"
-    grep -q "updates/$b" "$MNT/lib/modules/$KVER/modules.dep" || {
-        echo "❌ 架构检查：$b 装进去了，但 modules.dep 里【没有它】" >&2
+    # ① 自己的条目必须**在行首**（`updates/x.ko:`）——
+    #    ⚠️ 只写 `grep "updates/$b"` 是不够的：② 那种坏形状里它**也**出现在 dep 列表里，
+    #       于是"装进去了但没条目"会被漏过去。
+    grep -qE "^updates/$b:" "$MNT/lib/modules/$KVER/modules.dep" || {
+        echo "❌ 架构检查：$b 装进去了，但 modules.dep 里【没有它的条目】" >&2
         echo "   → 开机时 modprobe / modules-load.d 会找不到（症状：设备节点不见、" >&2
         echo "     服务 active 但什么都不出来）—— depmod 没生效？" >&2
         exit 1
     }
+    # ② ⭐ 反过来：内核自带的模块不许依赖我们装进去的这个
+    rev="$(grep -E "^kernel/[^:]*:.*updates/$b( |\$)" "$MNT/lib/modules/$KVER/modules.dep" || true)"
+    if [ -n "$rev" ]; then
+        n_rev=$((n_rev + 1))
+        echo "❌ 架构检查：内核自带的模块【反过来依赖】了我们装的 $b：" >&2
+        printf '%s\n' "$rev" | sed 's/^/     /' >&2
+        echo "   → 多半是这个 .ko 把内核已有的东西（core / 同名符号）又链了一份进去 →" >&2
+        echo "     两边导出同一个符号 → 内核拒绝加载（报成骗人的 Exec format error）。" >&2
+        echo "     正解：**只编内核缺的那一半**，其余符号让内核自带的模块提供" >&2
+        echo "     （例：board/imu/build.sh 只编 i2c 绑定，core 用内核自带的）。" >&2
+    fi
 done
-echo "    ✅ depmod 过了：$n_ko 个模块都在 modules.dep 里"
-
-# ⭐⭐ **内核自带的模块，不许反过来依赖 `updates/` 里的东西** —— 2026-12-02 加（它抓过一个真 bug）。
-#
-#    病根：我们编的外部 .ko 把**内核里已经有的那一份**（core / 同名符号）又链了一遍进去
-#      → 两边都导出同一个符号 → 内核拒绝加载 ✗
-#      → ⚠️⚠️ 而它报给用户的是 **`modprobe: Exec format error`**，
-#         字面上完全看不出是「符号撞车」，会把人一路带去查 ELF / vermagic（真被带偏过）。
-#    ⭐ depmod 会把这件事**如实写进依赖**：它认为内核那个模块需要我们的符号，
-#      于是 modules.dep 里出现 `kernel/…/xxx.ko: updates/我们所做的.ko`。
-#    → 判据：**任何 `kernel/…` 开头的模块，依赖里不许出现 `updates/`**。
-#      ⚠️ 只看**依赖方向**，不看具体模块名 —— 名单会漂，方向不会。
-bad="$(grep -E '^kernel/[^:]*:.*updates/' "$MNT/lib/modules/$KVER/modules.dep" || true)"
-if [ -n "$bad" ]; then
-    echo "❌ 架构检查：内核自带的模块【反过来依赖】了我们塞进 updates/ 的模块：" >&2
-    printf '%s\n' "$bad" | sed 's/^/     /' >&2
-    echo "   → 多半是我们的 .ko 把内核已有的东西又链了一份进去（重复符号）。" >&2
-    echo "     开机时的症状是骗人的 `Exec format error`，不是文件坏了。" >&2
-    echo "     正解：**只编内核缺的那一半**，让内核自带的模块提供其余符号" >&2
-    echo "     （例：board/imu/build.sh 只编 i2c 绑定，core 用内核自带的）。" >&2
+if [ "$n_rev" -gt 0 ]; then
     exit 1
 fi
-echo "    ✅ 依赖方向对：没有内核模块反过来依赖 updates/"
+echo "    ✅ depmod 过了：$n_ko 个模块都有条目，且没有内核模块反过来依赖它们"
 
 install -d -m 755 "$MNT/etc/modules-load.d"
 for m in $MODULES_LOAD; do echo "$m" >> "$MNT/etc/modules-load.d/board.conf"; done
@@ -332,7 +339,7 @@ else
     if [ -x "$MNT/usr/sbin/i2cdetect" ]; then
         echo "    ✅ i2c-tools 装上了（i2cdetect 在）"
     else
-        echo "    ⚠️ i2c-tools 没装上 —— `verify-board.sh` 会降级用 /sys 兜底，但 B.2 那套流程不完整" >&2
+        echo "    ⚠️ i2c-tools 没装上 —— 「verify-board.sh」会降级用 /sys 兜底，但 B.2 那套流程不完整" >&2
     fi
 fi
 

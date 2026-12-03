@@ -1,0 +1,273 @@
+#!/bin/sh
+# tools/make-scenario.sh —— 从一个场景定义打一个**场景包**
+#
+# 用法：  sh tools/make-scenario.sh <场景名> [输出目录]
+#         sh tools/make-scenario.sh --list
+#
+# ── 为什么是"包"，不是"又一张 2.2 GB 镜像" ──────────────────────────
+#   要"多个 demo"是对的，但**每换个 demo 就重烧 2.2 GB** 正是麻烦的来源。
+#   拆成两层：
+#     **基础镜像**（内核 / 设备树 / 根文件系统 / 驱动 / 免密 sudo / i2c-tools）—— 很少变
+#     **场景包**（我们自己的那层：二进制 + .ko + unit + drop-in + 脚本）—— 常变，几 MB
+#   ⭐ 同一份场景定义，两种用法：
+#     · 盖上刚烧好的基础镜像 → 这张卡就是这个 demo（`make image S=<名字>`，待做）
+#     · 推到一台已经在跑的板子上 → ⭐ **这就是 OTA 的载荷**（applier 待做）
+#
+# ── 包长什么样：**一棵要盖到根目录上的树** ──────────────────────────
+#   ⭐ 刻意**不做**"每个文件一张映射表" —— **包里的路径就是板上的路径**。
+#      于是"应用一个场景" = `tar -xzf 包 -C /`：一句话、没有解析、没有歧义；
+#      而 `tar -tzf` 天然就是"这个场景动了哪些文件"的清单（⭐ OTA 回滚要用它）。
+#
+#   SCENARIO                                  元数据（名字 / 版本 / commit / 目标内核）
+#   SHA256SUMS                                包里每个文件的校验
+#   usr/local/bin/… · usr/local/sbin/…        二进制与脚本
+#   etc/systemd/system/<svc>.service
+#   etc/systemd/system/<svc>.service.d/machine.conf          机器特有的值（drop-in）
+#   etc/systemd/system/multi-user.target.wants/<svc>.service ← enable（软链）
+#   etc/modules-load.d/board.conf
+#   lib/modules/<内核版本>/updates/*.ko
+#   etc/sysusers.d/70-board.conf · etc/udev/rules.d/*.rules
+#
+# ── 判据（本脚本自己查，错了**构建期就炸**）────────────────────────
+#   ① 场景里每个服务名 **必须在 machine.conf 里**（不在 → 报错，**不去猜**）
+#   ② 每个声明的二进制 / 内核模块 **必须在 cache/prebuilt/ 里**
+#   ③ ⭐ **每个选中服务的 `ExecStart` 指向的文件，必须真的进了包** ——
+#      防的是"选了 `aic3104-mixer` 却没选带脚本的 `audiod`"这类**组合漏**
+#      （🧪 2026-12-01 那个"镜像里漏了 robotd"是同一个形状：
+#        编译是好的、不报错，烧出来才少东西）
+#
+# ⭐ **可复现**：包的时间戳取 **commit 日期**，不是构建时的钟 ——
+#    于是"同一个 commit 打两次"得到**逐字节一样**的包（sha256 也一样）。
+#    OTA 要靠这个：**同一个版本必须是同一份东西**。
+
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCEN_DIR="$ROOT/board/scenarios"
+MACHINE="$ROOT/board/machine.conf"
+PREBUILT="$ROOT/cache/prebuilt"
+# ⚠️ 引号那条规则**只定义一处**（被踩过两次），见那个文件
+. "$ROOT/tools/dropin-env.sh"
+
+# ── 列出现有场景 ─────────────────────────────────────────────────
+list_scenarios() {
+    echo "现有场景（$SCEN_DIR/）："
+    for f in "$SCEN_DIR"/*.conf; do
+        [ -e "$f" ] || continue
+        n="$(basename "$f" .conf)"
+        d="$(sed -n 's/^desc *= *//p' "$f" | head -1)"
+        printf '  %-12s %s\n' "$n" "$d"
+    done
+}
+
+if [ "${1:-}" = "--list" ] || [ "${1:-}" = "-l" ]; then list_scenarios; exit 0; fi
+
+NAME="${1:-}"
+OUTDIR="${2:-$ROOT/cache/scenarios}"
+if [ -z "$NAME" ]; then
+    echo "用法：sh $0 <场景名> [输出目录]" >&2
+    echo >&2
+    list_scenarios >&2
+    exit 2
+fi
+
+# 名字 → board/scenarios/<名字>.conf；也可以直接给一个**路径**（临时场景用得上）
+case "$NAME" in
+    */*|*.conf) CONF="$NAME"; NAME="$(basename "$NAME" .conf)" ;;
+    *)          CONF="$SCEN_DIR/$NAME.conf" ;;
+esac
+[ -f "$CONF" ] || { echo "❌ 没有场景 $NAME（$CONF）" >&2; echo >&2; list_scenarios >&2; exit 2; }
+[ -f "$MACHINE" ] || { echo "❌ 缺 $MACHINE" >&2; exit 2; }
+
+scen_get()  { sed -n "s/^$1 *= *//p" "$CONF" | head -1; }
+mach_get()  { sed -n "s/^$1 *= *//p" "$MACHINE" | head -1; }
+# 服务行 = 含 `|` 的行（`kernel.version = …` 那种事实行不算）
+machine_lines() { grep '|' "$MACHINE" | grep -vE '^[[:space:]]*#'; }
+svc_row()   { machine_lines | awk -F'|' -v n="$1" '$1==n {print; exit}'; }
+
+DESC="$(scen_get desc)"
+SERVICES="$(scen_get services)"
+BINS="$(scen_get bins)"
+MODULES="$(scen_get modules)"
+KVER="$(mach_get kernel.version)"
+[ -n "$KVER" ] || { echo "❌ machine.conf 里没有 kernel.version" >&2; exit 2; }
+
+VER="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')"
+COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CDATE="$(git -C "$ROOT" log -1 --format=%cI 2>/dev/null || echo 1970-01-01T00:00:00+00:00)"
+if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then DIRTY=yes; else DIRTY=no; fi
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local/sbin" \
+         "$STAGE/etc/systemd/system" "$STAGE/etc/modules-load.d"
+
+echo "==> 场景 $NAME · $DESC"
+echo "    版本 $VER · commit $COMMIT（脏=$DIRTY）· 目标内核 $KVER"
+echo
+
+n_svc=0 n_file=0 n_mod=0
+
+# ── 服务：unit / drop-in / enable / 脚本；并从 ExecStart 反推二进制 ──
+echo "==> 服务"
+for s in $SERVICES; do
+    row="$(svc_row "$s")"
+    if [ -z "$row" ]; then
+        echo "❌ 场景 $NAME 里有服务「$s」，但 board/machine.conf 里没有它" >&2
+        echo "   → ⛔ 不去猜它是什么。要么改场景，要么先在 machine.conf 里加一行。" >&2
+        exit 1
+    fi
+    unit="$(printf '%s' "$row" | cut -d'|' -f2)"
+    scripts="$(printf '%s' "$row" | cut -d'|' -f3)"
+    envs="$(printf '%s' "$row" | cut -d'|' -f5)"
+    src="$ROOT/$unit"
+    [ -f "$src" ] || { echo "❌ $s：machine.conf 指的 unit 不存在：$unit" >&2; exit 1; }
+
+    install -D -m 644 "$src" "$STAGE/etc/systemd/system/$s.service"
+    # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）
+    mkdir -p "$STAGE/etc/systemd/system/multi-user.target.wants"
+    ln -sf "/etc/systemd/system/$s.service" \
+           "$STAGE/etc/systemd/system/multi-user.target.wants/$s.service"
+
+    if [ -n "$envs" ] && [ "$envs" != "-" ]; then
+        mkdir -p "$STAGE/etc/systemd/system/$s.service.d"
+        { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
+          echo "[Service]"
+          dropin_environment "$envs"
+        } > "$STAGE/etc/systemd/system/$s.service.d/machine.conf"
+        n_file=$((n_file + 1))
+    fi
+
+    # 模块自己的脚本（machine.conf 的「源:目标」对，逗号分隔）
+    # ⚠️⚠️ **必须 `printf '%s\n'`（带换行），不能 `printf '%s'`** ——
+    #    `while read` 在**没有换行符的最后一行**上会读到了却不执行循环体，
+    #    于是**最后一个脚本被静默丢掉** ✗
+    #    🧪 2026-12-03 真踩到：`aic3104-mixer.sh` 丢了 → 被下面那条 ExecStart 判据抓住。
+    if [ -n "$scripts" ]; then
+        printf '%s\n' "$scripts" | tr ',' '\n' | while IFS=: read -r s_src s_dst; do
+            [ -n "$s_src" ] || continue
+            [ -f "$ROOT/$s_src" ] || { echo "❌ $s：machine.conf 指的脚本不存在：$s_src" >&2; exit 1; }
+            install -D -m 755 "$ROOT/$s_src" "$STAGE$s_dst"
+        done
+    fi
+
+    # ⭐ 二进制**从 unit 的 ExecStart 反推** —— 不再维护第二份"谁用哪个二进制"的清单
+    ex="$(sed -n 's/^ExecStart=//p' "$src" | head -1 | awk '{print $1}')"
+    case "$ex" in
+        /*)
+            bn="$(basename "$ex")"
+            if [ -f "$PREBUILT/$bn" ]; then
+                install -m 755 "$PREBUILT/$bn" "$STAGE$ex"
+                n_file=$((n_file + 1))
+            fi
+            ;;
+    esac
+    n_svc=$((n_svc + 1))
+    printf '    %-16s unit%s%s\n' "$s" \
+        "$([ -n "$scripts" ] && printf ' + 脚本' || true)" \
+        "$([ -n "$envs" ] && [ "$envs" != "-" ] && printf ' + drop-in' || true)"
+done
+
+# ⭐ 判据 ③：每个选中服务的 ExecStart，必须真的在包里
+echo
+echo "==> 判据：每个 ExecStart 指向的文件都在包里吗"
+for s in $SERVICES; do
+    unit="$(svc_row "$s" | cut -d'|' -f2)"
+    ex="$(sed -n 's/^ExecStart=//p' "$ROOT/$unit" | head -1 | awk '{print $1}')"
+    case "$ex" in
+        /*) if [ -e "$STAGE$ex" ]; then
+                printf '    ✅ %-16s %s\n' "$s" "$ex"
+            else
+                echo "    ❌ $s 的 ExecStart 是 $ex，但包里没有这个文件" >&2
+                echo "       → ⛔ 这张卡装上去会是「服务 active 但什么都不出来」。" >&2
+                echo "       两个可能，按可能性排：" >&2
+                echo "         ① 那条服务行的 scripts 字段**没解析全**" >&2
+                echo "            （⚠️ 经典坑：printf 不带换行符 → tr 出的最后一行没换行 →" >&2
+                echo "             「while read」会**丢掉最后一行**。🧪 2026-12-03 真踩到）" >&2
+                echo "         ② 组合漏：这个服务的脚本由**另一条服务行**装着" >&2
+                echo "            （比如 aic3104-mixer 的脚本在 audiod 那行）→ 两条要一起选" >&2
+                exit 1
+            fi ;;
+        *) printf '    ⚠️ %-16s ExecStart 不是绝对路径（%s）—— 跳过\n' "$s" "$ex" ;;
+    esac
+done
+
+# ── 额外二进制 ────────────────────────────────────────────────────
+echo
+echo "==> 额外二进制（cache/prebuilt/）"
+for b in $BINS; do
+    if [ ! -f "$PREBUILT/$b" ]; then
+        echo "❌ 场景 $NAME 声明了二进制「$b」，但 $PREBUILT/$b 不存在" >&2
+        echo "   → 先在板上/宿主机编出来，或从场景里去掉。" >&2
+        exit 1
+    fi
+    install -m 755 "$PREBUILT/$b" "$STAGE/usr/local/bin/$b"
+    n_file=$((n_file + 1))
+    printf '    %-24s → /usr/local/bin/\n' "$b"
+done
+
+# ── 内核模块 ──────────────────────────────────────────────────────
+echo
+echo "==> 内核模块（→ /lib/modules/$KVER/updates/）"
+if [ -n "$MODULES" ]; then
+    mkdir -p "$STAGE/lib/modules/$KVER/updates"
+    for m in $MODULES; do
+        if [ ! -f "$PREBUILT/$m.ko" ]; then
+            echo "❌ 场景 $NAME 声明了模块「$m」，但 $PREBUILT/$m.ko 不存在" >&2
+            exit 1
+        fi
+        install -m 644 "$PREBUILT/$m.ko" "$STAGE/lib/modules/$KVER/updates/$m.ko"
+        n_mod=$((n_mod + 1))
+    done
+    printf '%s\n' $MODULES > "$STAGE/etc/modules-load.d/board.conf"
+    printf '    %s\n' "$MODULES"
+else
+    echo "    （这个场景一个内核模块都不要）"
+fi
+
+# ── 系统用户声明 + udev 规则（小，且和"有没有服务"无关，一律带上）──
+install -D -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$STAGE/etc/sysusers.d/70-board.conf"
+for r in "$ROOT"/board/udev/*.rules; do
+    [ -e "$r" ] || continue
+    install -D -m 644 "$r" "$STAGE/etc/udev/rules.d/$(basename "$r")"
+done
+
+# ── 元数据 + 校验 ────────────────────────────────────────────────
+{
+    echo "# 场景包 —— 由 tools/make-scenario.sh 生成，别手改"
+    echo "scenario=$NAME"
+    echo "desc=$DESC"
+    echo "version=$VER"
+    echo "commit=$COMMIT"
+    echo "commit_date=$CDATE"
+    echo "dirty=$DIRTY"
+    echo "kernel=$KVER"
+    echo "services=$(printf '%s' "$SERVICES" | tr ' ' ',')"
+    echo "modules=$(printf '%s' "$MODULES" | tr ' ' ',')"
+} > "$STAGE/SCENARIO"
+
+# ⚠️ 校验要**在写 SHA256SUMS 之前**算（不然会把自己也算进去）
+( cd "$STAGE" && find . -type f ! -name SHA256SUMS | sort | sed 's|^\./||' \
+    | xargs -r sha256sum > SHA256SUMS )
+
+mkdir -p "$OUTDIR"
+OUT="$OUTDIR/${NAME}-${VER}-${COMMIT}.tar.gz"
+# ⭐ **逐字节可复现**：排序 + 属主归零 + 时间戳取 **commit 日期**（不是构建时的钟），
+#    而且 gzip 用 `-n`（不写文件名和时间）→ 同一个 commit 打两次，**sha256 一样**。
+#    OTA 要靠这个：**同一个版本必须是同一份东西**（不然没法判断"板上是哪个版本"）。
+MT="$(date -d "$CDATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '1970-01-01 00:00:00')"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="$MT" \
+    -cf - -C "$STAGE" . | gzip -n > "$OUT"
+
+sha256sum "$OUT" | sed 's| .*/| |' > "$OUT.sha256"
+
+echo
+echo "==> 打好了"
+printf '    %s\n' "$OUT"
+awk -v b="$(wc -c < "$OUT")" -v s="$n_svc" -v m="$n_mod" \
+    -v f="$(find "$STAGE" -type f | wc -l)" \
+    'BEGIN { printf "    大小 %.1f KB · 服务 %d 个 · 进包文件 %d 个 · 内核模块 %d 个\n", b/1024, s, f, m }'
+printf '    sha256 %s\n' "$(cut -d' ' -f1 "$OUT.sha256")"
+echo
+echo "    包里都有什么（tar -tzf）："
+tar -tzf "$OUT" | sed 's/^\.\///' | grep -v '/$' | sed 's/^/      /'

@@ -30,7 +30,7 @@ define board_ip
 endef
 
 .PHONY: help version check test build image check-image drift drift deploy deploy-webd deploy-robotd deploy-servoprobe deploy-camd \
-        deploy-audio deploy-tof verify sim portability dissect profile clean
+        deploy-audio deploy-tof verify sim portability dissect profile clean scenarios scenario
 
 help:  ## 显示所有命令
 	@echo "radxa_platform —— 命令一览"
@@ -84,6 +84,13 @@ image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
 	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"
 	@$(MAKE) --no-print-directory prebuilt
 	@sudo sh tools/make-image.sh
+
+scenarios:  ## 列出所有场景（board/scenarios/*.conf）
+	@sh tools/make-scenario.sh --list
+
+scenario:  ## 打一个场景包：make scenario S=bus-only [OUT=目录]（默认 cache/scenarios/）
+	@[ -n "$(S)" ] || { echo "用法：make scenario S=<场景名>  （现有场景见 make scenarios）" >&2; exit 2; }
+	@sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
 
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
 	@install -m 755 target/$(OUTDIR)/release/webd cache/prebuilt/webd

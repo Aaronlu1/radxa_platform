@@ -184,6 +184,31 @@ fi
 echo "   · ⭐ i2c-tools（架构 B.2 第 1/6 步 + tools/verify-board.sh 要用）"
 [ -x "$M/usr/sbin/i2cdetect" ] && ok "i2cdetect 在" || no "没有 i2cdetect —— B.2 那套核验流程会降级"
 
+# ⭐⭐ OTA 工具（2026-12-03 加）—— ⚠️ 它们**必须在这张卡里**，
+#     因为"板子自己更新"靠的就是它们；而且**它们不在场景包里**（见 board/README 三·五）。
+echo "   · ⭐ OTA 工具（板子自己拉包更新，靠的就是这两个）"
+[ -x "$M/usr/local/sbin/apply-scenario" ] && ok "/usr/local/sbin/apply-scenario（root 内部）" \
+    || no "没有 apply-scenario —— 这张卡**不能 OTA**"
+[ -x "$M/usr/local/bin/radxa-ota" ] && ok "/usr/local/bin/radxa-ota（给人敲）" \
+    || no "没有 radxa-ota（或者放错目录了：放 sbin 的话普通用户敲不到）"
+
+# ⭐⭐ `/etc/hosts` 里必须有【自己的】主机名 —— 不然**每一次 sudo 要 20 秒**
+#      🧪 2026-12-03 实测：20 115 ms → 61 ms（快 330 倍）。详见 cmemory/04-实测数字.md A.6。
+echo "   · ⭐⭐ /etc/hosts 里有自己的主机名（没有的话每次 sudo 20 秒）"
+# ⚠️ 期望值取 **`provision.env` 的 HOSTNAME**（和 make-image 用的是同一个来源）——
+#    **不能读镜像里的 `/etc/hostname`**：那要到**首启**跑 `hostnamectl` 才改，
+#    构建时还是基线的 `radxa-zero3`。🧪 第一版就是这么误报的。
+host_in_img="$(sed -n 's/^HOSTNAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' cache/provision.env 2>/dev/null | head -1)"
+if [ -n "$host_in_img" ]; then
+    if sudo grep -qE "^127\.0\.1\.1[[:space:]]+$host_in_img([[:space:]]|$)" "$M/etc/hosts" 2>/dev/null; then
+        ok "127.0.1.1 $host_in_img 在"
+    else
+        no "/etc/hosts 里没有 127.0.1.1 $host_in_img —— **这张卡的每次 sudo 会慢 20 秒**"
+    fi
+else
+    no "从 cache/provision.env 读不到 HOSTNAME"
+fi
+
 echo
 if [ "$bad" = 0 ]; then
     printf '  \033[1m✅ 这张卡没毛病，可以烧\033[0m'

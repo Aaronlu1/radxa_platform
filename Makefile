@@ -80,10 +80,11 @@ version:  ## 这个仓库现在是什么版本（VERSION + git 状态）
 	@printf '  脏      : %s\n' "$$( [ -n "$$(git status --porcelain)" ] && echo 'yes（这张卡不可复现）' || echo no )"
 	@echo '  ⭐ 组镜像时这份信息会写进卡里：/etc/radxa-platform-release（网页页脚也显示）'
 
-image:  ## 从基镜像做出"开机即可用"的卡（⚠️ 要 sudo）
+image:  ## 出卡：make image [S=场景] [OUT=目录]（默认场景 full · ⚠️ 要 sudo）
 	@echo "⭐ 组镜像前先刷新预编译产物（否则烧出来的是老功能，而且不报错）"
 	@$(MAKE) --no-print-directory prebuilt
-	@sudo sh tools/make-image.sh
+	@echo "⭐ 场景：$(if $(S),$(S),full)（现有场景见 make scenarios）"
+	@sudo sh tools/make-image.sh "$(S)" "$(OUT)"
 
 scenarios:  ## 列出所有场景（board/scenarios/*.conf）
 	@sh tools/make-scenario.sh --list

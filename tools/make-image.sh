@@ -24,9 +24,8 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# ⭐ `Environment=` 那条引号规则（被踩过两次）—— **只定义一处**，见那个文件
-# shellcheck disable=SC1091
-. "$ROOT/tools/dropin-env.sh"
+# ⚠️ 这里**不再** source `tools/dropin-env.sh` —— 生成 drop-in 的活儿整个搬到
+#    `tools/make-scenario.sh` 了（本脚本只解包，不生成）。那条规则仍然只有一处定义。
 ENV="$ROOT/cache/provision.env"
 [ -f "$ENV" ] || { echo "❌ 缺 $ENV" >&2; exit 2; }
 # shellcheck disable=SC1090
@@ -59,7 +58,15 @@ BASE="$ROOT/cache/Armbian_26.8.1_Radxa-zero3_trixie_vendor_6.1.115_minimal.img"
 #    🧪 踩过：脏的那次跑通了，干净的那次跑到这儿就没了（还只报一句 Error 1）。
 DIRTY_SUFFIX=""
 [ "$DIRTY" = yes ] && DIRTY_SUFFIX="-dirty"
-OUT="$ROOT/cache/radxa-zero3w-provisioned-${VER}-${COMMIT}${DIRTY_SUFFIX}.img"
+# ⭐ **场景**：这张卡要装哪一套（`board/scenarios/<名字>.conf`）。
+#    默认 `full`（= 完整调试平台，和以前那张卡等价）→ 老用法一个字都不用改。
+#    ⚠️ 走**位置参数**而不是环境变量：这个脚本是用 `sudo` 跑的，而 sudo 默认清环境变量。
+#    用法：  sudo sh tools/make-image.sh [场景名] [输出目录]
+#    ⭐ 场景名**写进文件名** —— "多个 demo 的卡"摆在一起时，不挂载就能分辨谁是谁。
+S="${1:-${S:-full}}"
+IMGDIR="${2:-${IMGDIR:-$ROOT/cache}}"
+SCEN_OUT="$ROOT/cache/scenarios"
+OUT="$IMGDIR/radxa-zero3w-provisioned-${S}-${VER}-${COMMIT}${DIRTY_SUFFIX}.img"
 OVL_SRC="$ROOT/board/overlays"
 PREBUILT="$ROOT/cache/prebuilt"
 MNT=""
@@ -89,19 +96,22 @@ USER_OVERLAYS="$(conf_get overlays.user)"
 #                    因为它解的本来就是【一整条总线】，codec 只是上面的设备之一。
 #                 （禁用 fusb302 的代价是失去 USB-C PD 协商，见附录 F.9）
 
-MODULES_LOAD="snd-soc-tlv320aic3x bmi088_accel_i2c"
-#   snd-soc-tlv320aic3x  音频 codec —— Armbian 内核没编，自己编的外部模块
-#   bmi088_accel_i2c     BMI088 加速度计 —— ⚠️ 主线内核 v6.1 连 I2C 版都没有，
-#                        是从 v6.12 回移编出来的，见 board/imu/build.sh
+# ⭐ **要加载哪些内核模块，也不写在这里** —— 那是**场景**的事
+#    （`board/scenarios/<名字>.conf` 的 `modules` 键）。本脚本一个字都不记。
+#   （原来这里硬写着 `snd-soc-tlv320aic3x bmi088_accel_i2c` —— 换个场景就错了。）
 
-# ⭐ 要装的服务**不写在这里** —— 从 board/machine.conf 读（那是"这台机器有什么"的唯一说法）。
-# ⚠️ 以前这里手写一份、下面装脚本一份、case 里再一份：**同一件事写三遍**，
-#    而 2026-12-01 的教训正是"漏了一处 → 烧出来的卡少两个服务，老卡上看不出来"。
-# machine.conf 有两种行：**服务行**用 `|` 分隔，**事实行**是 `key = value`。
-# ⚠️ 只挑含 `|` 的（不然 `overlays.kernel = …` 会被当成一个服务行，
-#    症状是"某个服务的 unit 不存在" —— 而它根本不是服务）
-machine_lines() { grep '|' "$MACHINE" | grep -vE '^[[:space:]]*#'; }
-SERVICES="$(machine_lines | cut -d'|' -f1 | tr '\n' ' ')"
+# ⭐⭐ **本脚本不认识"服务"** —— 装什么由**场景**决定（`board/scenarios/<名字>.conf`），
+#    而"这台机器有什么"由 `board/machine.conf` 决定。两者都由 `tools/make-scenario.sh`
+#    读，这里只管"打一个包、解开它"。
+#    ⚠️ 以前这一段从 machine.conf 派生出 `SERVICES`，然后自己装 unit / 脚本 / 二进制 ——
+#       **同一件事在好几个地方各写一遍**，而漏一处的症状是"烧出来的卡少东西"。
+SCEN_CONF="$ROOT/board/scenarios/$S.conf"
+[ -f "$SCEN_CONF" ] || {
+    echo "❌ 没有场景「$S」（缺 $SCEN_CONF）" >&2
+    echo "   现有场景：" >&2
+    sh "$ROOT/tools/make-scenario.sh" --list >&2
+    exit 2
+}
 
 [ -f "$BASE" ] || { echo "❌ 缺基镜像：$BASE" >&2; exit 2; }
 [ -d "$PREBUILT" ] || { echo "❌ 缺 $PREBUILT" >&2; exit 2; }
@@ -202,13 +212,78 @@ sed -i '/^overlays=/d' "$ENVF";      echo "overlays=$KERNEL_OVERLAYS" >> "$ENVF"
 sed -i '/^user_overlays=/d' "$ENVF"; echo "user_overlays=$USER_OVERLAYS" >> "$ENVF"
 sed 's/^/      /' "$ENVF"
 
-step "7/11  装预编译产物"
-install -d -m 755 "$MNT/lib/modules/$KVER/updates"
-for ko in "$PREBUILT"/*.ko; do
-    [ -e "$ko" ] || continue
-    install -m 644 "$ko" "$MNT/lib/modules/$KVER/updates/"
-    printf '    %-26s → /lib/modules/%s/updates/\n' "$(basename "$ko")" "$KVER"
-done
+step "7/11  装场景包（场景 = $S）"
+# ⭐⭐ **"这张卡上装什么"只有一份说法** —— 就是场景包（`board/scenarios/$S.conf`
+#    → `tools/make-scenario.sh`）。本脚本**不再自己知道什么是"服务"**：
+#    它只做两件事 —— **打一个包、把它解开**。
+#
+#    ⭐ 于是"组镜像"和"OTA"变成**同一个动作、同一个产物**，只是目的地不同：
+#         组镜像 = 解到 $MNT           OTA = 解到一台正在跑的板子（applier，待做）
+#
+#    ⚠️ 以前这里手写着「二进制清单 / 脚本循环 / unit 的 case」—— **同一件事写好几遍**，
+#       而 2026-12-01 的教训正是"漏了一处 → 烧出来的卡少两个服务，老卡上还看不出来"。
+mkdir -p "$SCEN_OUT"
+# ⚠️ 场景包自己会做全部构建期检查（服务名在 machine.conf 里 / ExecStart 在包里 /
+#    drop-in 过 systemd-analyze / 用户:组 三处一致）—— **失败了这里就停**。
+sh "$ROOT/tools/make-scenario.sh" "$S" "$SCEN_OUT" 2>&1 | sed 's/^/    /' || {
+    echo "❌ 场景包没打出来（场景 $S）" >&2; exit 1; }
+# ⚠️ **算准文件名，不用通配** —— `$SCEN_OUT/` 里会**按 commit 攒下好几份**包
+#    （那是故意的：每个版本一个产物，OTA 要能回到旧的那份）。
+#    🧪 用 `"$S-"*.tar.gz` 去配会一次匹配到好几份 → tar 把第二个当成"包里的成员名"→
+#       `Not found in archive` ✗（我自己在测试里踩到了）。
+SCEN_PKG="$SCEN_OUT/$S-$VER-$COMMIT.tar.gz"
+[ -f "$SCEN_PKG" ] || { echo "❌ 没找到刚打的场景包：$SCEN_PKG" >&2; exit 1; }
+
+# ⭐ **解开 = 应用一个场景**。包里路径就是板上路径，所以这一句就是全部。
+#    ⚠️⚠️ 但"解包"**不只是加文件** —— 它还会把包里【目录条目】的属性盖到目的地已有的东西上。
+#       🧪 2026-12-03 一天踩到**两个**，都是这个性质，而且**镜像级检查全没抓到**
+#          （它们以 root 查"文件在不在"，不是"能不能跑"）：
+#
+#       ① 权限：stage 是 `mktemp -d`（700），它作为 `./` 条目进包 →
+#          解开把**镜像的 `/` 改成 700** → 非 root 进程遍历不了 `/`。
+#       ② ⛔ **软链被换成真目录**：包里有 `lib/modules/…`，于是带一个 `./lib/` 目录条目 →
+#          解开把镜像的 **`/lib -> usr/lib`（usrmerge）换成真目录** →
+#          **动态加载器 `/lib/ld-linux-aarch64.so.1` 没了** →
+#          ⛔ **任何 ELF 都跑不起来（连 systemd 都不行）—— 这张卡是砖**。
+#          ⭐ 修法就是下面那个 `--keep-directory-symlink`（GNU tar 1.28+ 专为这事加的）。
+#
+#    → 所以这里**前后各拍一张"目录 + 软链"快照**，要求"**原来就有的，一个都不许变**"。
+#      ⚠️ 快照必须**同时管软链**（`-type l`）：只拍目录的话，① 抓得到、② **抓不到**。
+DIRS_TMP="$(mktemp -d)"
+snap() { find "$1" \( -type d -o -type l \) -printf '%y %m %P\n' 2>/dev/null | sort; }
+snap "$MNT" > "$DIRS_TMP/before"
+tar -xzf "$SCEN_PKG" -C "$MNT" --keep-directory-symlink
+printf '    %-30s → 解到镜像根\n' "$(basename "$SCEN_PKG")"
+snap "$MNT" > "$DIRS_TMP/after"
+# `comm -23` = "只在 before 里出现"的行 → 属性变了（或没了）的那些
+if comm -23 "$DIRS_TMP/before" "$DIRS_TMP/after" > "$DIRS_TMP/changed" && [ -s "$DIRS_TMP/changed" ]; then
+    echo "❌ 架构检查：解场景包**改动了镜像里已有的目录/软链**：" >&2
+    head -10 "$DIRS_TMP/changed" | sed 's/^/     /' >&2
+    echo "   → ⛔ 权限被改 → 非 root 的守护连目录都遍历不了（服务起不来 / 设备打不开）；" >&2
+    echo "     软链被换成真目录 → ⛔ 更狠：usrmerge 断了、**动态加载器没了、卡是砖**。" >&2
+    echo "     （格式：`类型 权限 路径`；`l`=软链 `d`=目录）" >&2
+    rm -rf "$DIRS_TMP"
+    exit 1
+fi
+rm -rf "$DIRS_TMP"
+echo "    ✅ 没动过镜像里已有的目录/软链"
+
+# ⭐⭐ 解开之后**核完整性**：拿包里的 SHA256SUMS 对着刚解出来的树重算一遍。
+#    判据是「**包说它装了什么**」⇔「**镜像里真的是什么**」——
+#    防的是**解到一半**（磁盘满 / tar 中途报错被吞）这种"看着成功、实际残卡"。
+if [ -f "$MNT/etc/radxa-platform/SHA256SUMS" ]; then
+    if ( cd "$MNT" && sha256sum -c etc/radxa-platform/SHA256SUMS >/dev/null 2>&1 ); then
+        echo "    ✅ 完整性核过：SHA256SUMS 全对（$(grep -c . "$MNT/etc/radxa-platform/SHA256SUMS") 个文件）"
+    else
+        echo "❌ 解开之后对不上 SHA256SUMS —— 镜像里少东西或坏了" >&2
+        ( cd "$MNT" && sha256sum -c etc/radxa-platform/SHA256SUMS 2>&1 \
+          | grep -v ': OK$' | head -10 | sed 's/^/     /' >&2 ) || true
+        exit 1
+    fi
+else
+    echo "❌ 场景包里没有 /etc/radxa-platform/SHA256SUMS —— 这不像 make-scenario.sh 打的包" >&2
+    exit 1
+fi
 # ⭐⭐ **装完 .ko 必须 depmod** —— 否则 `modprobe`（以及 `modules-load.d`）**找不到它们**。
 #
 #    🧪 2026-12-02 在**真卡**上抓到的：
@@ -269,29 +344,9 @@ if [ "$n_rev" -gt 0 ]; then
 fi
 echo "    ✅ depmod 过了：$n_ko 个模块都有条目，且没有内核模块反过来依赖它们"
 
-install -d -m 755 "$MNT/etc/modules-load.d"
-for m in $MODULES_LOAD; do echo "$m" >> "$MNT/etc/modules-load.d/board.conf"; done
-printf '    modules-load.d: %s\n' "$MODULES_LOAD"
-
-install -d -m 755 "$MNT/usr/local/bin" "$MNT/usr/local/sbin"
-for b in servoprobe vl53l5cx-demo webd robotd; do
-    [ -f "$PREBUILT/$b" ] || continue
-    install -m 755 "$PREBUILT/$b" "$MNT/usr/local/bin/$b"
-    printf '    %-26s → /usr/local/bin/\n' "$b"
-done
-[ -f "$PREBUILT/tofd" ] && { install -m 755 "$PREBUILT/tofd" "$MNT/usr/local/sbin/tofd"; echo "    tofd                       → /usr/local/sbin/"; }
-# ⭐ 各模块的脚本也从 machine.conf 读（"源:目标"对，逗号分隔）
-machine_lines | while IFS='|' read -r _svc _unit scripts _ug _envs _note; do
-    [ -z "$scripts" ] && continue
-    echo "$scripts" | tr ',' '\n' | while IFS=: read -r src dst; do
-        [ -n "$src" ] || continue
-        [ -f "$ROOT/$src" ] || { echo "❌ machine.conf 指的脚本不存在：$src" >&2; exit 1; }
-        install -D -m 755 "$ROOT/$src" "$MNT$dst"
-        printf '    %-34s → %s\n' "$src" "$dst"
-    done
-done
-# ⚠️ 工具类模块（servoprobe / webd / robotd）的二进制从 cache/prebuilt/ 来，
-#    上面的循环已经装过它们了。**少了谁，对应的服务就会 active 但什么都不出来。**
+# ⭐ **modules-load.d / 二进制 / 脚本 / unit / drop-in —— 全都在上一步解开的场景包里了**，
+#    这里一个字都不用装。原来那几段（手写清单 + 脚本循环 + unit 的 case）已经删掉：
+#    它们在"同一件事写好几遍"，而漏一处就是一张**静默的残卡**。
 
 step "8/11  补两件【老卡上手工做过】的事：免密 sudo + i2c-tools"
 
@@ -346,56 +401,11 @@ else
     fi
 fi
 
-step "9/11  装 systemd 服务并 enable"
-install -d -m 755 "$MNT/etc/systemd/system/multi-user.target.wants"
-# ⭐ unit 的路径也来自 machine.conf —— **不再有一个需要手工同步的 case 表**
-#    （那个表曾经把 webd 指到一个不存在的路径，靠一句兜底活着）
-machine_lines | while IFS='|' read -r s unit _scripts ug envs _note; do
-    src="$ROOT/$unit"
-    [ -f "$src" ] || { echo "❌ machine.conf 里 $s 的 unit 不存在：$unit" >&2; exit 1; }
-    # ⚠️ 顺带核一条**很容易对不上、又很难倒查**的：unit 里的 User=/Group=
-    #    必须和 machine.conf 那一列一致（对不上的症状是"服务起不来"）
-    if [ "$ug" != "-" ]; then
-        u="${ug%%:*}"; g="${ug##*:}"
-        grep -q "^User=$u$" "$src" || { echo "❌ $s：unit 里没有 User=$u（machine.conf 说应该是它）" >&2; exit 1; }
-        grep -q "^Group=$g$" "$src" || { echo "❌ $s：unit 里没有 Group=$g" >&2; exit 1; }
-        # 再核 sysusers.d 里声明了这个人（三处对不上，服务就是起不来）
-        grep -q "^u $u " "$ROOT/board/sysusers.d/70-board.conf" || {
-            echo "❌ $s：sysusers.d/70-board.conf 里没声明用户 $u" >&2; exit 1; }
-    fi
-    install -m 644 "$src" "$MNT/etc/systemd/system/$s.service"
-    # ⭐ 机器特有的环境变量写成 **systemd drop-in** ——
-    #    于是模块自己的 unit 保持可移植，机器事实只在这份清单里有一处。
-    if [ -n "$envs" ] && [ "$envs" != "-" ]; then
-        install -d -m 755 "$MNT/etc/systemd/system/$s.service.d"
-        DROPIN="$MNT/etc/systemd/system/$s.service.d/machine.conf"
-        # ⚠️⚠️ **引号那条规则不写在这里** —— 它被踩过两次（多变量 / 值带空格 的要求正好相反），
-        #    所以**只定义一处**：`tools/dropin-env.sh`。改规则去那里改。
-        { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
-          echo "[Service]"
-          dropin_environment "$envs"
-        } > "$DROPIN"
-        # ⭐⭐ 写完**立刻拿【真的 systemd 解析器】核** ——
-        #    "什么算合法"是 systemd 说了算；我们自己照抄规则，等于照抄自己的误解
-        #    （今天这个 bug 就是这么来的：**提交信息写着"两种情况都对"，其实没测**）。
-        if command -v systemd-analyze >/dev/null 2>&1; then
-            bad="$(systemd-analyze verify "$DROPIN" 2>&1 \
-                   | grep -i 'Invalid environment assignment' || true)"
-            if [ -n "$bad" ]; then
-                echo "❌ 架构检查：$s 的 drop-in 里有 systemd【不认】的赋值：" >&2
-                printf '%s\n' "$bad" | sed 's/^/     /' >&2
-                echo "     → 那几条会被**静默丢掉**（症状：比如舵机面板只剩 1 台）" >&2
-                exit 1
-            fi
-        fi
-        printf '    %-18s enabled  (+ drop-in)\n' "$s"
-    else
-        printf '    %-18s enabled\n' "$s"
-    fi
-    # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）
-    ln -sf "/etc/systemd/system/$s.service" \
-           "$MNT/etc/systemd/system/multi-user.target.wants/$s.service"
-done
+step "9/11  核：解出来的东西在镜像里真的对得上吗"
+# ⭐ 这一步原来自己做"装 unit / 写 drop-in / enable / 三处一致性检查"——
+#    **整段搬进 `tools/make-scenario.sh` 了**：那些事**打包时**就该做完并检查，
+#    而且**对每个场景都做**（不只是组镜像这一次）。
+#    本脚本剩下的判断是下面这条：**声明要起的东西，在镜像里真的能跑吗**。
 
 # ⭐⭐ **挡住一整类"静默残卡"**：每个 unit 的 `ExecStart` 指的那个文件，真的在镜像里吗？
 #
@@ -417,27 +427,19 @@ for u in "$MNT"/etc/systemd/system/*.service; do
     esac
     if [ ! -x "$MNT$exe" ]; then
         echo "❌ $(basename "$u") 的 ExecStart 指向 $exe，但**镜像里没有这个文件**" >&2
-        echo "   ⚠️ 这就是"编译是好的、卡是残的"那种坏法：症状是服务起不来，" >&2
+        echo "   ⚠️ 这就是「编译是好的、卡是残的」那种坏法：症状是服务起不来，" >&2
         echo "      而构建期**完全看不出来**（要烧出来开机才发现）。" >&2
         exit 1
     fi
 done
 echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 
-step "10/11  建系统用户 + webd 凭据"
-install -d -m 755 "$MNT/etc/sysusers.d"
-install -m 644 "$ROOT/board/sysusers.d/70-board.conf" "$MNT/etc/sysusers.d/70-board.conf"
-
-# ⭐ **udev 规则**（数据类模块，和 sysusers.d 一个形状）——
-#    ⚠️ 别漏：`/dev/i2c-*` 的默认权限是 **0600 root:root** ✗，
-#       少了这条，**非 root 的守护打不开它**（🧪 tofd 就这么哑了一整天而"服务 active" ✗）。
-install -d -m 755 "$MNT/etc/udev/rules.d"
-for r in "$ROOT"/board/udev/*.rules; do
-    [ -e "$r" ] || continue
-    install -m 644 "$r" "$MNT/etc/udev/rules.d/"
-    printf '    %-26s → /etc/udev/rules.d/\n' "$(basename "$r")"
-done
-echo "    sysusers.d/70-board.conf（tofd / audiod / robotd / camd / webd + 各自的附加组）"
+step "10/11  凭据 + 版本戳"
+# ⚠️ **系统用户声明（`sysusers.d`）和 udev 规则在场景包里**（上一步已经解开）——
+#    它们和"这张卡装哪些服务"是同一件事，所以归场景管。
+#    （udev 那条别漏：`/dev/i2c-*` 默认 `0600 root:root`，少了它非 root 守护打不开——
+#      🧪 tofd 就这么哑了一整天而"服务 active"。）
+#    ⭐ 这里只留**和场景无关**的两样：网页凭据、版本戳。
 
 # ⚠️ webd 的凭据文件 —— 就是 provision.env 里的那个账号
 printf '%s:%s' "$USER_NAME" "$USER_PASSWORD" > "$MNT/etc/webd.auth"
@@ -453,19 +455,23 @@ echo "    /etc/webd.auth（640 root:adm）"
     echo "NAME=\"radxa_platform\""
     echo "VERSION=\"$VER\""
     echo "VERSION_ID=\"$VER\""
+    echo "SCENARIO=\"$S\""          # ⭐ 这张卡是哪个场景（"多个 demo"靠它分辨）
     echo "BUILD_ID=\"$COMMIT\""
     echo "BUILD_DIRTY=\"$DIRTY\""
     echo "BUILD_DATE=\"$BUILT_AT\""
     echo "BASE_IMAGE=\"$(basename "$BASE")\""
-    # ⭐ 每个预编译二进制的指纹（前 12 位）+ 大小 ——
-    #    用来回答"卡里那个 robotd 是不是我刚编的"
-    for b in robotd servoprobe webd tofd; do
-        [ -f "$PREBUILT/$b" ] && \
-            echo "BIN_$b=\"$(sha256sum "$PREBUILT/$b" | cut -c1-12) $(stat -c %s "$PREBUILT/$b")\"" || true
+    # ⭐ 二进制的指纹（前 12 位）+ 大小 —— 回答"卡里那个 robotd 是不是我刚编的"。
+    #    ⚠️ **从卡里现读**，不再手写清单（那清单会随场景变，手写必然漂）。
+    #    ⚠️ 键名要**合法**：`audiod.sh` 这种名字里有 `.`，直接当变量名会让
+    #       `source /etc/radxa-platform-release` 报错 → 非字母数字一律换成 `_`。
+    for b in "$MNT"/usr/local/bin/* "$MNT"/usr/local/sbin/*; do
+        [ -f "$b" ] || continue
+        n="$(basename "$b")"; k="$(printf '%s' "$n" | tr -c 'A-Za-z0-9' '_')"
+        echo "BIN_$k=\"$(sha256sum "$b" | cut -c1-12) $(stat -c %s "$b")\""
     done
 } > "$MNT/etc/radxa-platform-release"
 chmod 644 "$MNT/etc/radxa-platform-release"
-echo "    /etc/radxa-platform-release（版本 $VER · commit $COMMIT · 脏=$DIRTY）"
+echo "    /etc/radxa-platform-release（场景 $S · 版本 $VER · commit $COMMIT · 脏=$DIRTY）"
 
 step "11/11  provisioning.sh + 卸载 + fsck"
 cat > "$MNT/root/provisioning.sh" <<EOF

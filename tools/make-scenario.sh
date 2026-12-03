@@ -100,7 +100,8 @@ if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then DIRTY=yes; el
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/usr/local/bin" "$STAGE/usr/local/sbin" \
-         "$STAGE/etc/systemd/system" "$STAGE/etc/modules-load.d"
+         "$STAGE/etc/systemd/system" "$STAGE/etc/modules-load.d" \
+         "$STAGE/etc/radxa-platform"
 
 echo "==> 场景 $NAME · $DESC"
 echo "    版本 $VER · commit $COMMIT（脏=$DIRTY）· 目标内核 $KVER"
@@ -119,9 +120,21 @@ for s in $SERVICES; do
     fi
     unit="$(printf '%s' "$row" | cut -d'|' -f2)"
     scripts="$(printf '%s' "$row" | cut -d'|' -f3)"
+    ug="$(printf '%s' "$row" | cut -d'|' -f4)"
     envs="$(printf '%s' "$row" | cut -d'|' -f5)"
     src="$ROOT/$unit"
     [ -f "$src" ] || { echo "❌ $s：machine.conf 指的 unit 不存在：$unit" >&2; exit 1; }
+
+    # ⚠️ 核一条**很容易对不上、又很难倒查**的：`machine.conf` 的「用户:组」、
+    #    unit 里的 `User=`/`Group=`、`sysusers.d` 里的声明 —— **三处必须一致**。
+    #    对不上的症状是"服务起不来"（运行期才显形，很难倒查）→ 这里**构建期就炸**。
+    if [ "$ug" != "-" ]; then
+        _u="${ug%%:*}"; _g="${ug##*:}"
+        grep -q "^User=$_u$" "$src" || { echo "❌ $s：unit 里没有 User=$_u（machine.conf 说应该是它）" >&2; exit 1; }
+        grep -q "^Group=$_g$" "$src" || { echo "❌ $s：unit 里没有 Group=$_g" >&2; exit 1; }
+        grep -q "^u $_u " "$ROOT/board/sysusers.d/70-board.conf" || {
+            echo "❌ $s：sysusers.d/70-board.conf 里没声明用户 $_u" >&2; exit 1; }
+    fi
 
     install -D -m 644 "$src" "$STAGE/etc/systemd/system/$s.service"
     # enable = 在 wants 目录里放个软链（就是 systemctl enable 干的事）
@@ -131,10 +144,23 @@ for s in $SERVICES; do
 
     if [ -n "$envs" ] && [ "$envs" != "-" ]; then
         mkdir -p "$STAGE/etc/systemd/system/$s.service.d"
+        _dp="$STAGE/etc/systemd/system/$s.service.d/machine.conf"
         { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
           echo "[Service]"
           dropin_environment "$envs"
-        } > "$STAGE/etc/systemd/system/$s.service.d/machine.conf"
+        } > "$_dp"
+        # ⭐⭐ 写完**立刻拿【真的 systemd 解析器】核** —— 规则见 tools/dropin-env.sh 开头。
+        #    "什么算合法"是 systemd 说了算；我们自己照抄规则 = 照抄自己的误解。
+        if command -v systemd-analyze >/dev/null 2>&1; then
+            _bad="$(systemd-analyze verify "$_dp" 2>&1 \
+                    | grep -i 'Invalid environment assignment' || true)"
+            if [ -n "$_bad" ]; then
+                echo "❌ $s 的 drop-in 里有 systemd【不认】的赋值：" >&2
+                printf '%s\n' "$_bad" | sed 's/^/     /' >&2
+                echo "     → 那几条会被**静默丢掉**（症状：比如舵机面板只剩 1 台）" >&2
+                exit 1
+            fi
+        fi
         n_file=$((n_file + 1))
     fi
 
@@ -244,14 +270,26 @@ done
     echo "kernel=$KVER"
     echo "services=$(printf '%s' "$SERVICES" | tr ' ' ',')"
     echo "modules=$(printf '%s' "$MODULES" | tr ' ' ',')"
-} > "$STAGE/SCENARIO"
+} > "$STAGE/etc/radxa-platform/scenario"
+# ⭐ 元数据和校验都放在 **`/etc/radxa-platform/`** —— 一个固定位置，
+#    于是**镜像里**（`check-image.sh` 读）和**板上**（applier 读）都能找到它。
 
 # ⚠️ 校验要**在写 SHA256SUMS 之前**算（不然会把自己也算进去）
 ( cd "$STAGE" && find . -type f ! -name SHA256SUMS | sort | sed 's|^\./||' \
-    | xargs -r sha256sum > SHA256SUMS )
+    | xargs -r sha256sum > etc/radxa-platform/SHA256SUMS )
 
 mkdir -p "$OUTDIR"
 OUT="$OUTDIR/${NAME}-${VER}-${COMMIT}.tar.gz"
+# ⚠️⚠️ **打包前必须把 stage 根目录的权限正过来**（`chmod 755`）——
+#    `mktemp -d` 建出来是 **700**，而 `tar -C "$STAGE" .` 会把**根目录自己**也打成一个
+#    `./` 条目。解开的时候（`tar -xzf … -C $MNT`）它会**把目的地的根目录改成 700** ✗✗
+#
+#    🧪 2026-12-03 真踩到：组出来的镜像 `/` 变成 `drwx------ root root`，
+#       而**镜像级的检查全是 root 跑的，一个都没看出来**（root 不受影响）。
+#       后果是致命的：**任何非 root 进程都没法遍历 `/`** —— robotd 以 `robotd` 用户跑，
+#       连 `/dev/ttyS2` 都打不开 → 整个平台在这种卡上跑不起来。
+#    ⭐ 教训："解一个包"这个动作**会碰到目的地的权限**，不是纯加文件。
+chmod 755 "$STAGE"
 # ⭐ **逐字节可复现**：排序 + 属主归零 + 时间戳取 **commit 日期**（不是构建时的钟），
 #    而且 gzip 用 `-n`（不写文件名和时间）→ 同一个 commit 打两次，**sha256 一样**。
 #    OTA 要靠这个：**同一个版本必须是同一份东西**（不然没法判断"板上是哪个版本"）。

@@ -1,0 +1,18 @@
+[Unit]
+Description=USB gadget 网卡（有线那条链路：ws://10.55.0.1:8080/ws）
+# ⚠️ configfs 是**易失的**（重启就没了）→ 必须开机重建，不能只手工跑一次。
+#    这条和服务/内核模块那两个坑是同一类：**手工做过 ≠ 镜像里有**。
+After=sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 要写 /sys/kernel/config、要配网卡 → 只能 root
+ExecStart=/usr/local/sbin/usb-gadget.sh up
+# ⭐ **有 stop**：出问题时 `systemctl stop usbnet` 就能把那张网卡收回去
+#    （实测过：接口和 gadget 都会干净消失）
+ExecStop=/usr/local/sbin/usb-gadget.sh down
+
+[Install]
+WantedBy=multi-user.target

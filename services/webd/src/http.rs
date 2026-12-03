@@ -28,6 +28,8 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
 
     // ── 头 ──
     let mut auth_header = String::new();
+    // ⭐ WebSocket 握手要的那个键（RFC 6455：`Sec-WebSocket-Key`）
+    let mut ws_key = String::new();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 {
@@ -42,7 +44,23 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         if let Some((name, value)) = h.split_once(':') {
             if name.eq_ignore_ascii_case("authorization") {
                 auth_header = value.trim().to_string();
+            } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = value.trim().to_string();
             }
+        }
+    }
+
+    // ⭐ **WebSocket 的鉴权可以走查询串** —— 因为浏览器的 `new WebSocket()`
+    //    **不许加请求头**（加不了 `Authorization`）。所以支持 `?token=<base64(user:pass)>`。
+    //    ⚠️ token 会出现在 URL 里（日志/历史能看到）—— 这是**和 Basic 同级的**明文暴露，
+    //       局域网内的取舍见 cmemory/12-安全检查表.md。两种方式选一种即可。
+    if auth_header.is_empty() {
+        if let Some(tok) = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("token="))
+            .filter(|t| !t.is_empty())
+        {
+            auth_header = format!("Basic {tok}");
         }
     }
 
@@ -90,6 +108,18 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         "/log" => {
             let body = render_log_fragment();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        // ── ⭐ WebSocket：**长连接**，和上面那些"一问一答就关"的不一样 ──
+        //    🔁 两个载体（WiFi / USB gadget）走的是**同一段代码**——
+        //       换个网卡进来，协议一字不改。
+        //    ⚠️ 没有 `Sec-WebSocket-Key` 就不是合法的握手 → 明确 400，
+        //       别拿一个半吊子响应把对端晾在那儿。
+        "/ws" => {
+            if ws_key.is_empty() {
+                return respond(&mut s, 400, "text/plain; charset=utf-8",
+                               "not a websocket handshake (no Sec-WebSocket-Key)\n");
+            }
+            wsconn::serve(s, &ws_key)
         }
         // ── 麦克风的两个"动作" ──
         // ⚠️ 它们**故意不在首页上直接触发**：首页每 5 秒自动刷新，

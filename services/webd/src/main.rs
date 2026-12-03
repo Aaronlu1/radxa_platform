@@ -59,6 +59,7 @@ mod panels;
 mod body;
 mod render;
 mod wsconn;
+mod wstest;
 
 pub(crate) use config::*;
 pub(crate) use http::*;

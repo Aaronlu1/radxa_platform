@@ -348,7 +348,10 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 /// 标准 base64（带 `=` 填充）。`webd` 那边已有解码，这里补一个编码。
-fn b64_encode(b: &[u8]) -> String {
+///
+/// ⚠️ 公开它有个具体用处：**浏览器的 `new WebSocket()` 不许加请求头**，
+///    所以 WS 的鉴权只能走查询串 —— 服务端要用它把凭据编成 `token=`。
+pub fn b64_encode(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {

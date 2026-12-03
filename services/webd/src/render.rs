@@ -296,7 +296,10 @@ pub(crate) fn render_debug(g: Group) -> String {
     );
     // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
     //    它只在打开页面时抓一次，要看新的就手动刷。
-    page_shell(Mode::Debug, &format!("{}\n{log}", render_debug_cards(g)))
+    // ⭐ 一个入口：WebSocket 链路测试页（`ws://` 不能在地址栏敲，得有这一页）
+    let ws_link = "<p class=\"muted\">链路测试：<a href=\"/ws-test\">WebSocket 探针</a> \
+                   —— 连上看 <code>carrier=</code>（wifi/usb）和每次心跳的 RTT。</p>";
+    page_shell(Mode::Debug, &format!("{}\n{ws_link}\n{log}", render_debug_cards(g)))
 }
 
 /// 调试模式那一组卡片的**片段**（不含日志）。

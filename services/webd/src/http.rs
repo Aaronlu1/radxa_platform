@@ -109,6 +109,16 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_log_fragment();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
+        // ⭐ **在浏览器里验 WebSocket** 的那一页。
+        //    ⚠️ `ws://` **不能在地址栏敲**（浏览器拿到 101 之后不知道怎么渲染帧），
+        //       而且浏览器的 `new WebSocket()` 不许加请求头 → 鉴权只能走 `?token=`。
+        //       所以这一页由**服务端把 token 注进去**，打开点一下就通。
+        //    ⭐ 它显示的东西有用：`hello` 里的 **carrier=** 一眼看出走 WiFi 还是 USB；
+        //       每次心跳的 **RTT**；断开时的 **close code**。
+        "/ws-test" => {
+            let body = wstest::render();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
         // ── ⭐ WebSocket：**长连接**，和上面那些"一问一答就关"的不一样 ──
         //    🔁 两个载体（WiFi / USB gadget）走的是**同一段代码**——
         //       换个网卡进来，协议一字不改。

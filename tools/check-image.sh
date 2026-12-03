@@ -26,8 +26,16 @@ cd "$(dirname "$0")/.."
 
 IMG="${1:-}"
 if [ -z "$IMG" ]; then
+    # ⚠️ 现在 cache/ 里会有**多个场景**的镜像（`…-bus-only-…` / `…-full-…`），
+    #    所以不给路径时**必须说清挑的是哪张、还有哪些** —— 不然"核过了"会很含糊。
     # shellcheck disable=SC2012
-    IMG=$(ls -t cache/radxa-zero3w-provisioned-*.img 2>/dev/null | head -1 || true)
+    cand=$(ls -t cache/radxa-zero3w-provisioned-*.img 2>/dev/null || true)
+    IMG=$(printf '%s\n' "$cand" | head -1)
+    n=$(printf '%s\n' "$cand" | grep -c . || true)
+    if [ "$n" -gt 1 ]; then
+        echo "⚠️ cache/ 里有 $n 张，挑了最新的一张（要核别的：sh tools/check-image.sh <路径>）"
+        printf '%s\n' "$cand" | sed 's/^/     · /'
+    fi
 fi
 [ -n "$IMG" ] && [ -f "$IMG" ] || {
     echo "用法：sh tools/check-image.sh [镜像路径]" >&2

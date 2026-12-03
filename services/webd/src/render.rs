@@ -98,6 +98,15 @@ footer a{color:var(--ink2)}
 pub(crate) enum Mode {
     Work,
     Debug,
+    /// ⭐ **不自刷新的页** —— 工具页（比如 `/ws-test`）用它。
+    ///
+    /// ⚠️⚠️ **工具页必须有这么一个模式**，不能借 `Debug`：
+    ///    借了的话 `#live` 会带着 `data-api="/api/debug"`，
+    ///    于是 **JS 每 N 秒把整块内容换掉** —— 工具页里的**按钮和日志会全没**。
+    ///    🧪 2026-12-03 真写错过（`/ws-test` 第一版就是借的 Debug）。
+    ///    🔁 同 [08-界面与面板] 那条规矩：**动作/工具不能挂在自刷新的页上**。
+    ///    表现：`#live` 不带 `data-api`，而 JS 那边**没有 data-api 就不起定时器**。
+    Static,
 }
 
 /// 页面上那段 JS。
@@ -167,20 +176,33 @@ pub(crate) const JS: &str = r#"
     return false;
   };
 
-  var sel = document.getElementById('rate');
-  if (sel) sel.value = String(rate());
-  schedule();
-  // 先等页面画完再开始轮询，避免一上来就抢带宽
-  window.addEventListener('load', function () { setTimeout(tick, 200); });
+  // ⭐⭐ **没有 `data-api` = 这一页不自刷新**（工具页，比如 `/ws-test`）。
+  //    ⚠️ 必须**显式判**：不判的话每 N 秒白打一个 404（`fetch(undefined)`），
+  //       而且一旦哪天"空 api"变成了别的行为，就会**把工具页自己的内容冲掉**。
+  if (el.dataset.api) {
+    var sel = document.getElementById('rate');
+    if (sel) sel.value = String(rate());
+    schedule();
+    // 先等页面画完再开始轮询，避免一上来就抢带宽
+    window.addEventListener('load', function () { setTimeout(tick, 200); });
+  }
 })();
 "#;
 
 pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     let host = html_escape(&read_trim("/etc/hostname"));
     let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
+    // ⚠️ `Static` 的 api 是**空串** —— 下面会**整个省掉 `data-api` 属性**
+    //    （不能写成 `data-api=""`：那是个"有值但为空"的属性，JS 那边判不出来）。
     let (w_on, d_on, api) = match mode {
         Mode::Work => (" class=\"on\"", "", "/api/work"),
         Mode::Debug => ("", " class=\"on\"", "/api/debug"),
+        Mode::Static => ("", " class=\"on\"", ""), // 页签仍高亮"调试"（它是调试工具），但不刷新
+    };
+    let api_attr = if api.is_empty() {
+        String::new()
+    } else {
+        format!(" data-api=\"{api}\"")
     };
     let mut h = String::with_capacity(8192 + inner.len());
     h.push_str("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n");
@@ -189,17 +211,25 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     h.push_str(&format!(
         "<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
     ));
-    h.push_str(&format!(
-        "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
-         <span class=\"spacer\"></span>\
-         <label class=\"rate\">刷新 <select id=\"rate\" onchange=\"setRate(this.value)\">\
+    // ⚠️ "刷新"那个下拉在**不自刷新的页上要藏掉** —— 一个点了没用的控件比没有更糟
+    //    （和 `08-界面与面板` 那条同源：**忙时按钮变灰，不隐藏；但一个永远无效的控件不该在**）。
+    let rate_ctl = if api.is_empty() {
+        String::new()
+    } else {
+        "<label class=\"rate\">刷新 <select id=\"rate\" onchange=\"setRate(this.value)\">\
            <option value=\"1\">1 秒</option><option value=\"2\">2 秒</option>\
            <option value=\"5\">5 秒</option><option value=\"10\">10 秒</option>\
-           <option value=\"30\">30 秒</option></select></label>\
+           <option value=\"30\">30 秒</option></select></label>"
+            .to_string()
+    };
+    h.push_str(&format!(
+        "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
+         <span class=\"spacer\"></span>{rate_ctl}\
          <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav></header>\n"
     ));
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
-    h.push_str(&format!("<div id=\"live\" data-api=\"{api}\">\n{inner}\n</div>\n"));
+    //    （`Static` 模式下连 `data-api` 都没有 → 这一块**谁都不动它**）
+    h.push_str(&format!("<div id=\"live\"{api_attr}>\n{inner}\n</div>\n"));
     // ⭐ 页脚带上**这张卡的版本** —— "手里这张是哪次构建"必须能一眼看到。
     //    🧪 已经吃过一次亏：烧出来的卡少两个服务，**老卡上完全看不出来**。
     let ver = card_version()

@@ -70,5 +70,9 @@ pub(crate) fn render() -> String {
     let token = fs::read_to_string(AUTH_FILE)
         .map(|s| robot_core::ws::b64_encode(s.trim().as_bytes()))
         .unwrap_or_default();
-    page_shell(Mode::Debug, &PAGE.replace("__TOKEN__", &token))
+    // ⚠️⚠️ **必须是 `Static`，不能借 `Debug`** ——
+    //    借 Debug 的话 `#live` 会带 `data-api="/api/debug"`，
+    //    JS 每 5 秒就把这一页**整个换掉**：按钮、日志全没。
+    //    🧪 第一版就是借的 Debug（用户一句"和 debug 是一样的吗"把它问出来了）。
+    page_shell(Mode::Static, &PAGE.replace("__TOKEN__", &token))
 }

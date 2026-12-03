@@ -34,7 +34,7 @@
 #   ① 场景里每个服务名 **必须在 machine.conf 里**（不在 → 报错，**不去猜**）
 #   ② 每个声明的二进制 / 内核模块 **必须在 cache/prebuilt/ 里**
 #   ③ ⭐ **每个选中服务的 `ExecStart` 指向的文件，必须真的进了包** ——
-#      防的是"选了 `aic3104-mixer` 却没选带脚本的 `audiod`"这类**组合漏**
+#      防的是"选了 `audio-mixer` 却没选带脚本的 `audiod`"这类**组合漏**
 #      （🧪 2026-12-01 那个"镜像里漏了 robotd"是同一个形状：
 #        编译是好的、不报错，烧出来才少东西）
 #
@@ -109,7 +109,18 @@ write_dropin() { # $1=目标文件  $2=来源说明（写进文件头）  $3=环
 DESC="$(scen_get desc)"
 SERVICES="$(scen_get services)"
 BINS="$(scen_get bins)"
-MODULES="$(scen_get modules)"
+# ⭐⭐ 场景写的是 **角色名**（`modules = audio head-imu`），
+#    这里把它**展开成型号** —— `角色 → 型号` 的表在 machine.conf（`kernel.module.<角色>`）。
+#    ⚠️ 为什么要这层：场景**不该知道型号**（型号属这台机器，见 board/README 〇）；
+#       而"全都加载"也不行（最小卡会白带 .ko ✗ 低功耗）。
+MODULES=""
+for _role in $(scen_get modules); do
+    _m="$(mach_get "kernel.module.$_role")"
+    [ -n "$_m" ] || { echo "❌ 场景 $NAME 要模块角色「$_role」，但 machine.conf 里没有 kernel.module.$_role" >&2
+                      echo "   → ⛔ 不去猜它是什么型号。要么改场景，要么在 machine.conf 里加一行映射。" >&2
+                      exit 1; }
+    MODULES="$MODULES $_m"
+done
 KVER="$(mach_get kernel.version)"
 [ -n "$KVER" ] || { echo "❌ machine.conf 里没有 kernel.version" >&2; exit 2; }
 
@@ -205,7 +216,7 @@ for s in $SERVICES; do
     # ⚠️⚠️ **必须 `printf '%s\n'`（带换行），不能 `printf '%s'`** ——
     #    `while read` 在**没有换行符的最后一行**上会读到了却不执行循环体，
     #    于是**最后一个脚本被静默丢掉** ✗
-    #    🧪 2026-12-03 真踩到：`aic3104-mixer.sh` 丢了 → 被下面那条 ExecStart 判据抓住。
+    #    🧪 2026-12-03 真踩到：`audio-mixer.sh` 丢了 → 被下面那条 ExecStart 判据抓住。
     if [ -n "$scripts" ]; then
         printf '%s\n' "$scripts" | tr ',' '\n' | while IFS=: read -r s_src s_dst; do
             [ -n "$s_src" ] || continue
@@ -248,7 +259,7 @@ for s in $SERVICES; do
                 echo "            （⚠️ 经典坑：printf 不带换行符 → tr 出的最后一行没换行 →" >&2
                 echo "             「while read」会**丢掉最后一行**。🧪 2026-12-03 真踩到）" >&2
                 echo "         ② 组合漏：这个服务的脚本由**另一条服务行**装着" >&2
-                echo "            （比如 aic3104-mixer 的脚本在 audiod 那行）→ 两条要一起选" >&2
+                echo "            （比如 audio-mixer 的脚本在 audiod 那行）→ 两条要一起选" >&2
                 exit 1
             fi ;;
         *) printf '    ⚠️ %-16s ExecStart 不是绝对路径（%s）—— 跳过\n' "$s" "$ex" ;;

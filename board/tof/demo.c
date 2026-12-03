@@ -11,7 +11,7 @@
  *      （~/microduck/tof/vendor/）—— 见 build.sh。
  *
  *   编译：见同目录 build.sh
- *   用法：sudo ./vl53l5cx-demo [/dev/i2c-3] [0x29]
+ *   用法：sudo ./tof-demo [/dev/i2c-3] [0x29]
  */
 
 #include <stdint.h>

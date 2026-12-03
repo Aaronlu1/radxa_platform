@@ -17,7 +17,7 @@
 #   ⚠️ 这些【都不能在宿主机上编】：
 #      servoprobe / webd           → 宿主机交叉编译（本脚本不编，自己去编）
 #      snd-soc-tlv320aic3x.ko      → 只能在板上编（要板上的内核头文件）
-#      tofd / vl53l5cx-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
+#      tofd / tof-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
 #   对应的构建脚本：board/audio/build-codec.sh · board/tof/deploy.sh ·
 #                   ( cd services/webd && cargo zigbuild … ) · ( cd services/servoprobe && … )
 
@@ -122,7 +122,7 @@ command -v dtc >/dev/null 2>&1 || { echo "❌ 缺 dtc（sudo apt install device-
 for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe robotd; do
     [ -f "$PREBUILT/$f" ] || {
         echo "⚠️  $PREBUILT 里缺 $f" >&2
-        echo "    snd-soc-tlv320aic3x.ko / tofd / vl53l5cx-demo  只能在板上编：" >&2
+        echo "    snd-soc-tlv320aic3x.ko / tofd / tof-demo  只能在板上编：" >&2
         echo "        sh board/audio/build-codec.sh <板子IP>" >&2
         echo "        sh board/tof/deploy.sh <板子IP>" >&2
         echo "    servoprobe / webd                                宿主机交叉编译：" >&2
@@ -290,7 +290,7 @@ fi
 #       新烧的卡里 `.ko` 躺在 `updates/` 里，而 `modules.dep` 还是**基镜像的**
 #       （文件日期差好几个月）→ `modprobe -v snd-soc-tlv320aic3x` 报
 #       `FATAL: Module ... not found in directory /lib/modules/…`
-#       → **codec 不加载 → 没声卡 → `aic3104-mixer` 失败**；`bmi088_accel_i2c` 同理
+#       → **codec 不加载 → 没声卡 → `audio-mixer` 失败**；`bmi088_accel_i2c` 同理
 #       → **头部 IMU 也没了**（页面上"没找到设备"）。
 #
 #    ⚠️ **为什么一直没暴露**：老卡上**有人手工跑过 `depmod -a`**

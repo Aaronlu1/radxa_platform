@@ -780,7 +780,7 @@ sudo cat "$D/Mic Bias"                          # → "Mic Bias: On/Off  in N ou
 一路查下去，根因是 `make-image.sh` 把 `.ko` 装进 `/lib/modules/…/updates/` 之后
 **没有跑 `depmod`** → `modules.dep` 还是**基镜像那份**（文件日期差好几个月）→
 `modprobe -v snd-soc-tlv320aic3x` 报 `FATAL: Module ... not found`
-→ codec 不加载 → 没声卡 → `aic3104-mixer` 失败。`bmi088_accel_i2c` 同理。
+→ codec 不加载 → 没声卡 → `audio-mixer` 失败。`bmi088_accel_i2c` 同理。
 
 ⚠️ **为什么几个月都没暴露**：老卡上**有人手工跑过 `depmod -a`**
 （`从0到1-构建文档.md` 里那条手工步骤）。
@@ -858,9 +858,9 @@ sudo cat "$D/Mic Bias"                          # → "Mic Bias: On/Off  in N ou
 ② **所有权**：子进程只在"读的那几毫秒"持有设备，常驻进程**一直**持有
 （🧪 `fuser -v /dev/ttyS2` 现在只有它一个）。
 
-⚠️ **同时学到的一条 systemd 坑，值得单独记**（详见 `board/audio/aic3104-mixer.service` 的注释）：
+⚠️ **同时学到的一条 systemd 坑，值得单独记**（详见 `board/audio/audio-mixer.service` 的注释）：
 **`After=` 里不许出现「自己被它 `WantedBy` 的那个目标」** ——
-`aic3104-mixer` 写了 `After=multi-user.target`，而它自己被 `multi-user.target` 拉着，
+`audio-mixer` 写了 `After=multi-user.target`，而它自己被 `multi-user.target` 拉着，
 于是 `multi-user → mixer → audiod → multi-user` **成环**；
 systemd 解环的办法是**砍掉一个 job**，砍掉的正是 `audiod` ——
 **`enabled`、脚本没问题、开机就是不起**，全程只有开机日志里**一行**。

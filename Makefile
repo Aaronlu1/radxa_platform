@@ -71,6 +71,9 @@ check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性 + 分
 	@echo "== 文档体检（索引指向的文件真的存在吗）=="
 	@out=$$(sh tools/check-docs.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
 	@echo
+	@echo "== 型号体检（型号只许出现在【机器那一层】）=="
+	@out=$$(sh tools/check-models.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -14; exit $$rc
+	@echo
 	@echo "== 跨节指代体检（引用的节在本文件里吗）=="
 	@out=$$(sh tools/check-refs.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
 

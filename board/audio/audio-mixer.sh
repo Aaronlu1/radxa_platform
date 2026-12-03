@@ -30,7 +30,7 @@ for i in $(seq 1 "$TRIES"); do
 done
 
 if ! amixer -c "$CARD" info >/dev/null 2>&1; then
-    echo "aic3104-mixer: 等不到声卡 $CARD（试了 ${TRIES}s）" >&2
+    echo "audio-mixer: 等不到声卡 $CARD（试了 ${TRIES}s）" >&2
     exit 1
 fi
 
@@ -43,7 +43,7 @@ fi
 fail=0
 setmix() {   # 用法：setmix cset name='X' 1,1
     if ! amixer -c "$CARD" "$@" >/dev/null; then
-        echo "aic3104-mixer: ⚠️ 这条没配上：$*" >&2
+        echo "audio-mixer: ⚠️ 这条没配上：$*" >&2
         fail=$((fail + 1))
     fi
 }
@@ -72,7 +72,7 @@ setmix cset name='PGA Capture Switch' on,on
 setmix cset name='PGA Capture Volume' 60,60
 
 if [ "$fail" -gt 0 ]; then
-    echo "aic3104-mixer: ❌ 有 $fail 条没配上（见上面）—— 声音可能不对，别当成功" >&2
+    echo "audio-mixer: ❌ 有 $fail 条没配上（见上面）—— 声音可能不对，别当成功" >&2
     exit 1
 fi
-echo "aic3104-mixer: 16 条都配上了"
+echo "audio-mixer: 16 条都配上了"

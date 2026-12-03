@@ -41,7 +41,7 @@ else
 fi
 
 hdr "1. 六个服务（enabled 是"会拉起"，active 是"现在活着"）"
-for s in aic3104-mixer tofd audiod robotd camd webd; do
+for s in audio-mixer tofd audiod robotd camd webd; do
     en=$(systemctl is-enabled "$s" 2>&1); ac=$(systemctl is-active "$s" 2>&1)
     if [ "$en" = enabled ] && [ "$ac" = active ]; then ok "$s"
     else no "$s  enabled=$en  active=$ac"; fi

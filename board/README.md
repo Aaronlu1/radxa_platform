@@ -216,7 +216,7 @@ make image S=full OUT=/tmp/xxx # 产物放别处（默认 cache/）
 |---|---|---|
 | ① | 服务名**必须在 `machine.conf` 里** | 写错名字**不该被猜** |
 | ② | 声明的二进制 / 模块**必须在 `cache/prebuilt/`** | 装了不存在的产物 |
-| ③ | ⭐ 每个选中服务的 **`ExecStart` 指向的文件必须在包里** | **组合漏**（选了 `aic3104-mixer` 却没选带它脚本的 `audiod`）——🧪 这条判据**当场抓到过一个真 bug** |
+| ③ | ⭐ 每个选中服务的 **`ExecStart` 指向的文件必须在包里** | **组合漏**（选了 `audio-mixer` 却没选带它脚本的 `audiod`）——🧪 这条判据**当场抓到过一个真 bug** |
 | ④ | ⭐⭐ 解包**不许改动镜像里已有的目录 / 软链** | 见下面那节 —— 🧪 **2026-12-03 一天踩到两个，第二个能让整张卡变砖** |
 
 ### ⭐⭐ 把包推到一台**正在跑**的板子上（`make apply`）
@@ -310,8 +310,8 @@ make apply S=servo-bus PRUNE=1         # 真删
 
 | 改什么 | 备注 |
 |---|---|
-| 我们的**二进制**（robotd / webd / servoprobe / tofd / vl53l5cx-demo …） | 换版本、修 bug |
-| 我们的**脚本**（audiod.sh / camd.sh / aic3104-mixer.sh） | 同上 |
+| 我们的**二进制**（robotd / webd / servoprobe / tofd / tof-demo …） | 换版本、修 bug |
+| 我们的**脚本**（audiod.sh / camd.sh / audio-mixer.sh） | 同上 |
 | **systemd unit + drop-in + enable** | ⭐ 所以"**加一个新服务**"可以 OTA —— unit/二进制/环境变量/用户声明/udev 规则**全在白名单里** |
 | **内核模块 `.ko`** | ⚠️ **前提：内核版本没变**。变内核 = 要重烧 |
 | `sysusers.d` · `udev 规则` · `modules-load.d` | 跟着外设走 |

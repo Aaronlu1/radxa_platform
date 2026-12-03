@@ -52,13 +52,13 @@ cd /tmp/tofbuild
 #   我们只要一代，就不用重命名。
 gcc -O2 -I. -DTOF_PLATFORM=VL53L5CX_Platform \
     vl53l5cx_api.c platform.c shim.c demo.c \
-    -o vl53l5cx-demo 2>&1 | grep -vE "^$" | head -20
-ls -la vl53l5cx-demo 2>/dev/null && echo "    ✅ 编好了"
+    -o tof-demo 2>&1 | grep -vE "^$" | head -20
+ls -la tof-demo 2>/dev/null && echo "    ✅ 编好了"
 REMOTE
 
 echo
 echo "==> 4/5  ⭐ 跑（要 sudo —— /dev/i2c-* 是 root:i2c 0660）"
-ssh -o BatchMode=yes "$USER@$IP" "sudo /tmp/tofbuild/vl53l5cx-demo /dev/i2c-3 0x29" || true
+ssh -o BatchMode=yes "$USER@$IP" "sudo /tmp/tofbuild/tof-demo /dev/i2c-3 0x29" || true
 
 echo
 echo "==> 5/5  完"

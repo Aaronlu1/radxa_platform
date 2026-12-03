@@ -1,6 +1,6 @@
 [Unit]
 Description=TLV320AIC3104 mixer 配置（音量 / 静音开关 / mic 路由）
-Documentation=file:/usr/local/share/doc/aic3104-mixer/README.md
+Documentation=file:/usr/local/share/doc/audio-mixer/README.md
 # 声卡是 codec 模块 + i2c 探测之后才注册的，所以等 sound.target
 After=sound.target
 Wants=sound.target
@@ -10,9 +10,9 @@ Wants=sound.target
 #
 #   这个单元自己被 `WantedBy=multi-user.target` 拉着 → systemd 因此给它 `Before=multi-user.target`；
 #   再写 `After=multi-user.target` 就**自相矛盾**（"等我等的那个目标"）。而 `audiod` 又
-#   `After=aic3104-mixer.service`，于是：
+#   `After=audio-mixer.service`，于是：
 #
-#       multi-user.target → aic3104-mixer → audiod → multi-user.target      ← 成环
+#       multi-user.target → audio-mixer → audiod → multi-user.target      ← 成环
 #
 #   systemd 解环的办法是**砍掉一个 job 来解环**，砍掉的正好是 `audiod.service/start`。
 #   症状极具欺骗性：单元 `enabled`、脚本没问题、**开机就是不起**，
@@ -23,7 +23,7 @@ Wants=sound.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/aic3104-mixer.sh
+ExecStart=/usr/local/sbin/audio-mixer.sh
 
 # 只是一串 amixer 调用，收紧权限
 NoNewPrivileges=true

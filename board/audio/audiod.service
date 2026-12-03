@@ -1,8 +1,8 @@
 [Unit]
 Description=麦克风电平守护 —— 周期采一小段，写 /run/audiod/level.txt
 Documentation=file:/usr/local/share/doc/audiod/README.md
-After=sound.target aic3104-mixer.service
-Wants=sound.target aic3104-mixer.service
+After=sound.target audio-mixer.service
+Wants=sound.target audio-mixer.service
 # ⚠️ 声卡是 codec 模块 + i2c 探测之后才注册的 —— 但这里【不靠顺序保证】，
 #    脚本外层会一直重试（arecord 起不来就 sleep 再来）。
 

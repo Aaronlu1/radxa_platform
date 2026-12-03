@@ -368,6 +368,12 @@ board/machine.conf             ← 加一行：unit / 脚本 / 用户:组 / 机�
 board/scenarios/<场景>.conf    ← ⭐ 场景里**只写一行**：services = robotd balance
 ```
 
+⭐ **编 / 装 / 打包这三步不用你管** —— `make build` 和 `make prebuilt` 的二进制清单是
+**从 workspace 成员反推**的（`Makefile` 里的 `BOARD_PKGS`），加一个成员就自动带上。
+⚠️ 那两处原来是**手写**的（`-p robotd -p servoprobe -p webd`）→ 加一个应用会漏掉它，
+而报错出现在 `make scenario`（说"二进制不存在"）—— **离病根很远**。
+（同 2026-12-01 那个「镜像里漏了 robotd」是同一类：**手写清单会漂**。）
+
 ⭐ **"公共组件共用"不用另外发明** —— 它已经有两层了：
 
 | 想共用什么 | 放哪 | 判据 |

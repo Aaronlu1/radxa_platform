@@ -21,6 +21,15 @@ OUTDIR := aarch64-unknown-linux-gnu
 
 .DEFAULT_GOAL := help
 
+# ⭐⭐ **板上要编的二进制 = 从 workspace 成员反推**，不手写清单。
+#    ⚠️ 原来是手写的（`-p robotd -p servoprobe -p webd`）→ 加一个**应用**（比如 `balance`）
+#       就会漏掉它：`make build` 不编它、`prebuilt` 不装它 → 最后由 `make scenario`
+#       报「声明的二进制不存在」——**报错的地方离病根很远**。
+#       （同 2026-12-01 那个「镜像里漏了 robotd」是同一类：**手写清单会漂**。）
+#    ⭐ 取每个成员的 `package.name`（**不是目录名** —— 两者不一定一样）。
+#    ⭐ `core` / `device` 是库、没有二进制 → 后面按「文件在不在」自然跳过。
+BOARD_PKGS := $(shell sed -n '/^members *= *\[/,/^\]/p' Cargo.toml | grep -oE '"[^"]+"' | tr -d '"' | while read d; do sed -n 's/^name *= *"\([^"]*\)".*/\1/p' $$d/Cargo.toml | head -1; done | tr '\n' ' ')
+
 # 读凭据（**不回显**）；BOARD 没给就用 provision.env 里的 STATIC_IP
 define board_ip
 	@IP="$(BOARD)"; if [ -z "$$IP" ] && [ -f $(ENVFILE) ]; then \
@@ -69,10 +78,12 @@ test:  ## 跑所有 Rust 测试（宿主机上，不用板子）
 	@command -v cargo >/dev/null || { echo "  ❌ 找不到 cargo —— 先 source env.sh（见 CLAUDE.md「环境速用」）"; exit 1; }
 	@set -o pipefail; cargo test --workspace 2>&1 | grep -E '^(running|test result)' | paste - -
 
-build:  ## 交叉编译板上二进制（robotd / servoprobe / webd）
-	@echo "== 从 workspace 根编（产物在根 target/）=="
-	@cargo zigbuild --release --target $(TARGET) -p robotd -p servoprobe -p webd 2>&1 | tail -2
-	@ls -l target/$(OUTDIR)/release/robotd target/$(OUTDIR)/release/servoprobe target/$(OUTDIR)/release/webd
+build:  ## 交叉编译板上二进制（清单从 workspace 成员反推，见 BOARD_PKGS）
+	@echo "== 从 workspace 根编（产物在根 target/）· 目标：$(BOARD_PKGS)=="
+	@cargo zigbuild --release --target $(TARGET) $(foreach p,$(BOARD_PKGS),-p $(p)) 2>&1 | tail -2
+	@for p in $(BOARD_PKGS); do \
+	    [ -f target/$(OUTDIR)/release/$$p ] && ls -l target/$(OUTDIR)/release/$$p; \
+	done; true
 
 version:  ## 这个仓库现在是什么版本（VERSION + git 状态）
 	@printf '  VERSION : %s\n' "$$(head -1 VERSION)"
@@ -98,10 +109,12 @@ apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=servo-
 	@sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,) $(if $(PRUNE),--prune,)
 
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
-	@install -m 755 target/$(OUTDIR)/release/webd cache/prebuilt/webd
-	@install -m 755 target/$(OUTDIR)/release/servoprobe cache/prebuilt/servoprobe
-	@install -m 755 target/$(OUTDIR)/release/robotd cache/prebuilt/robotd
-	@echo "  已刷新：webd / servoprobe / robotd"
+	@for p in $(BOARD_PKGS); do \
+	    if [ -f target/$(OUTDIR)/release/$$p ]; then \
+	        install -m 755 target/$(OUTDIR)/release/$$p cache/prebuilt/$$p; echo "    已刷新 $$p"; \
+	    fi; \
+	done; true
+	@echo "  （清单从 workspace 成员反推 —— 加一个应用不用回来改这里）"
 
 drift:  ## ⭐ 漂移检查：**板上有什么是镜像里没有的**（⚠️ 刚烧完、没动过时跑最准）
 	@sh tools/drift.sh $(IMG)

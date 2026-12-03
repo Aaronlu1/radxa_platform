@@ -434,7 +434,18 @@ for u in "$MNT"/etc/systemd/system/*.service; do
 done
 echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 
-step "10/11  凭据 + 版本戳"
+step "10/11  OTA 工具 + 凭据 + 版本戳"
+# ⭐⭐ **应用场景包的工具装在【基础镜像】里，不在场景包里** —— 这一条是有意的：
+#    🔁 MCU 类比：**bootloader 不在 app 区里**。
+#    如果 applier 由它自己要应用的那个包来更新，那么**一个坏掉的 applier
+#    会把"以后所有更新"一起弄坏**（而且你没法用它自己修好）。
+#    → 所以它和免密 sudo / i2c-tools 一样，属于"镜像那一层"。
+#    ⚠️ 落点有讲究：`apply-scenario` 是**内部工具**（只有 root 用）→ `sbin`；
+#       `radxa-ota` 是**给人敲的入口** → `bin`（不然普通用户 `radxa-ota --check` 会
+#       `command not found` —— `/usr/local/sbin` 不在普通用户的 PATH 里。🧪 踩过）。
+install -m 755 "$ROOT/board/ota/apply-scenario.sh" "$MNT/usr/local/sbin/apply-scenario"
+install -m 755 "$ROOT/board/ota/radxa-ota.sh"      "$MNT/usr/local/bin/radxa-ota"
+echo "    /usr/local/sbin/apply-scenario（root 内部）· /usr/local/bin/radxa-ota（给人敲）"
 # ⚠️ **系统用户声明（`sysusers.d`）和 udev 规则在场景包里**（上一步已经解开）——
 #    它们和"这张卡装哪些服务"是同一件事，所以归场景管。
 #    （udev 那条别漏：`/dev/i2c-*` 默认 `0600 root:root`，少了它非 root 守护打不开——
@@ -472,6 +483,26 @@ echo "    /etc/webd.auth（640 root:adm）"
 } > "$MNT/etc/radxa-platform-release"
 chmod 644 "$MNT/etc/radxa-platform-release"
 echo "    /etc/radxa-platform-release（场景 $S · 版本 $VER · commit $COMMIT · 脏=$DIRTY）"
+
+# ⭐⭐ **`/etc/hosts` 里必须有【自己的】主机名** —— 不然**每一次 `sudo` 要 20 秒**。
+#    🧪 2026-12-03 实测（板上）：
+#        fork+exec /bin/true                   4.1 ms
+#        解析 hosts 里**有**的名字              5.4 ms
+#        解析 hosts 里**没有**的自己        **20 030 ms**   ← DNS 超时
+#        `sudo -n true`                     **20 115 ms**
+#        把 hosts 补上之后 `sudo -n true`       **61 ms**   ← 快 330 倍
+#
+#    ⚠️ 根因：基线镜像的 hosts 里是 `radxa-zero3`，而我们 `hostnamectl` 设的是
+#       `radxa-zero3w`（少一个 w）—— 两处对不上。**症状只是终端上一行警告**
+#       （`sudo: unable to resolve host`），没人会把它和"每个 sudo 慢 20 秒"联系起来。
+#    ⭐ 而我们的部署/OTA 脚本**全是 `sudo install`** —— 这条白交的税一整路都在付。
+#    修法两种都写：有那行就改名，没有就补一行。
+if grep -qE '^127\.0\.1\.1' "$MNT/etc/hosts" 2>/dev/null; then
+    sed -i "s|^127\.0\.1\.1.*|127.0.1.1\t$HOSTNAME|" "$MNT/etc/hosts"
+else
+    printf '127.0.1.1\t%s\n' "$HOSTNAME" >> "$MNT/etc/hosts"
+fi
+echo "    /etc/hosts：127.0.1.1 $HOSTNAME（不补的话每次 sudo 要 20 秒）"
 
 step "11/11  provisioning.sh + 卸载 + fsck"
 cat > "$MNT/root/provisioning.sh" <<EOF

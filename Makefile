@@ -89,13 +89,13 @@ image:  ## 出卡：make image [S=场景] [OUT=目录]（默认场景 full · �
 scenarios:  ## 列出所有场景（board/scenarios/*.conf）
 	@sh tools/make-scenario.sh --list
 
-scenario:  ## 打一个场景包：make scenario S=bus-only [OUT=目录]（默认 cache/scenarios/）
+scenario:  ## 打一个场景包：make scenario S=servo-bus [OUT=目录]（默认 cache/scenarios/）
 	@[ -n "$(S)" ] || { echo "用法：make scenario S=<场景名>  （现有场景见 make scenarios）" >&2; exit 2; }
 	@sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
 
-apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=bus-only [DRY=1]（DRY=1 只报告不改）
-	@[ -n "$(S)" ] || { echo "用法：make apply S=<场景名> [DRY=1]  （现有场景见 make scenarios）" >&2; exit 2; }
-	@sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,)
+apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=servo-bus [DRY=1] [PRUNE=1]
+	@[ -n "$(S)" ] || { echo "用法：make apply S=<场景名> [DRY=1] [PRUNE=1]  （现有场景见 make scenarios）" >&2; exit 2; }
+	@sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,) $(if $(PRUNE),--prune,)
 
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
 	@install -m 755 target/$(OUTDIR)/release/webd cache/prebuilt/webd

@@ -6,9 +6,14 @@
 # ⭐ 用语对照（MCU 那边）：这就是"**刷应用区**"——bootloader 不动、时钟树不动，
 #    只换"我们自己的那层"，而且**换之前先把旧的存一份**（= 备份区）。
 #
-# 用法（板上）：
-#   apply-scenario-remote.sh <包.tar.gz> [--dry-run]
-#   apply-scenario-remote.sh --rollback <备份目录>
+# 用法（板上，要 root）：
+#   apply-scenario.sh <包.tar.gz> [--dry-run] [--prune]
+#   apply-scenario.sh --rollback <备份目录>
+#
+#   --dry-run  只报告"会动什么"，**一个字节都不改**
+#   --prune    ⭐ **让板子精确等于这个场景**：把"别的场景装过的、这个场景没有的"
+#              也删掉。⚠️ 删的范围由宿主机算好送过来（`$BASE/prunable.list`）——
+#              那是**所有已知场景包的并集**，所以**永远不会碰到基础镜像自带的文件**。
 #
 # ── 三条设计决定，每条都对应一个踩过的坑 ──────────────────────────
 #   ① **先停服务**：解包**不是原子的**（几十个文件，中间任何一刻都是"半新半旧"），
@@ -67,8 +72,15 @@ if [ "${1:-}" = "--rollback" ]; then
     exit 0
 fi
 
-PKG="${1:-}"; DRY=0
-[ "${2:-}" = "--dry-run" ] && DRY=1
+PKG="${1:-}"; shift || true
+DRY=0; PRUNE=0
+for _a in "$@"; do
+    case "$_a" in
+        --dry-run) DRY=1 ;;
+        --prune)   PRUNE=1 ;;
+        *) die "不认识的参数：$_a" ;;
+    esac
+done
 [ -f "$PKG" ] || die "找不到包：$PKG"
 
 # ══ 1) 解到暂存区，核完整性 ═══════════════════════════════════════
@@ -173,6 +185,27 @@ if [ -f "$STATE/applied.files" ]; then
         [ -n "$p" ] || continue
         grep -qxF "$p" "$NEWLIST" || echo "$p" >> /tmp/rs-removed
     done < "$STATE/applied.files"
+fi
+# ⭐ `--prune`：**让板子精确等于这个场景** —— 把"别的场景装过、这个场景没有的"也删掉。
+#    ⚠️ 删的范围**由宿主机算好送来**（`prunable.list` = 所有已知场景包的并集），
+#       所以**永远不会碰到基础镜像自带的文件**（`/etc/systemd/system/ssh.service` 之类）。
+#    ⚠️ 而"上次装的是什么"那份记录（`applied.files`）**只有一条** ——
+#       第一次 apply 到陌生板子上时它是空的，光靠它删不干净 → 这就是 `--prune` 补的洞。
+if [ "$PRUNE" = 1 ]; then
+    if [ -f "$BASE/prunable.list" ]; then
+        n_prune=0
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            grep -qxF "$p" "$NEWLIST" && continue
+            { [ -e "/$p" ] || [ -L "/$p" ]; } || continue
+            echo "$p" >> /tmp/rs-removed
+            n_prune=$((n_prune + 1))
+        done < "$BASE/prunable.list"
+        sort -u -o /tmp/rs-removed /tmp/rs-removed
+        say "prune：另有 $n_prune 个路径属于别的场景，会被删掉"
+    else
+        echo "    ⚠️ --prune 但没收到 prunable.list（宿主机没送？）—— **只删上一份记过的**" >&2
+    fi
 fi
 printf '    新增 %s 个 · 覆盖 %s 个 · 删除 %s 个\n' \
     "$(grep -c . /tmp/rs-added || true)" "$(grep -c . /tmp/rs-changed || true)" "$(grep -c . /tmp/rs-removed || true)"

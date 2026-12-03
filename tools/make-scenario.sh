@@ -299,6 +299,22 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="$MT" \
 
 sha256sum "$OUT" | sed 's| .*/| |' > "$OUT.sha256"
 
+# ⭐ **OTA 清单**（`<场景>-latest.env`）—— 远端只要放这三样，板子就能自己更新：
+#      <场景>-latest.env · <场景>-<版本>-<commit>.tar.gz · 上面那个 .sha256
+#    🔁 就是 MCU 那套"固件包 + 版本文件"：板子读清单、比版本、下包、核哈希、应用。
+#    ⚠️ 清单和包**同源** → 里面的 sha256 只防**传输损坏**，不防**恶意替换**。
+#       要防那个，用 `radxa-ota --sha <从另一条路拿到的哈希>`（见 board/ota/radxa-ota.sh）。
+LATEST="$OUTDIR/${NAME}-latest.env"
+{
+    echo "# 由 tools/make-scenario.sh 生成 —— OTA 的清单（板子照着它去下包）"
+    echo "# ⚠️ 和包同源：sha256 只防传输损坏，不防恶意替换"
+    echo "scenario=$NAME"
+    echo "version=$VER"
+    echo "commit=$COMMIT"
+    echo "file=$(basename "$OUT")"
+    echo "sha256=$(cut -d' ' -f1 "$OUT.sha256")"
+} > "$LATEST"
+
 echo
 echo "==> 打好了"
 printf '    %s\n' "$OUT"

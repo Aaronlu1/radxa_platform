@@ -170,14 +170,14 @@ modules  = 要加载的内核模块
 
 ```bash
 make scenarios            # 列出所有场景
-make scenario S=bus-only  # 打一个包 → cache/scenarios/<名字>-<版本>-<commit>.tar.gz
+make scenario S=servo-bus  # 打一个包 → cache/scenarios/<名字>-<版本>-<commit>.tar.gz
 ```
 
 ### 怎么出一张卡（场景写进文件名，摆一起也分得清）
 
 ```bash
 make image                     # 默认场景 full（老用法，一个字都不用改）
-make image S=bus-only          # ⭐ 换一个场景 —— 这就是"多个 demo 的卡"
+make image S=servo-bus          # ⭐ 换一个场景 —— 这就是"多个 demo 的卡"
 make image S=full OUT=/tmp/xxx # 产物放别处（默认 cache/）
 ```
 
@@ -210,7 +210,7 @@ make image S=full OUT=/tmp/xxx # 产物放别处（默认 cache/）
 
 ```bash
 make apply S=full DRY=1     # ⭐ 先干跑：把包送上去、核过、算清"会动什么"，**一个字节都不改**
-make apply S=bus-only       # 真跑：停服务 → 换文件 → depmod → 起服务 → 健康检查
+make apply S=servo-bus       # 真跑：停服务 → 换文件 → depmod → 起服务 → 健康检查
 ```
 
 🔁 **MCU 类比：这就是"刷应用区"** —— bootloader 不动、分区表不动，
@@ -224,7 +224,42 @@ make apply S=bus-only       # 真跑：停服务 → 换文件 → depmod → �
 | **② 先备份** | 要覆盖的 + 要删的，**先存一份**到 `/var/backups/radxa-scenario/<时间>/` | 改坏了要能退 —— 而且 scp 断了、电脑崩了也还能退 |
 | **③ 健康检查** | 起完等 10 秒问 `is-active`，**不过就自动回滚** | 🔁 A/B 双区 + "新固件没喂狗就回滚" |
 
-**还带两道"动手之前"的闸**（都在 `tools/apply-scenario-remote.sh` 里）：
+**两个脚本，住在两个地方**（判据：**它跑在哪台机器上**）：
+
+| 脚本 | 住哪 | 干什么 |
+|---|---|---|
+| `tools/apply-scenario.sh` | **宿主侧**（`tools/`） | 找包、算哈希、算 `--prune` 的可删集合、送上去 |
+| ⭐ `board/ota/apply-scenario.sh` | **板上**（`board/ota/`） | 真正改板子的那份：白名单 · 预检 · 备份 · 停/起 · 健康检查 · 回滚 |
+
+⭐⭐ **`board/ota/` 里的两份会【装进镜像】** —— 于是**板子自己也能更新**：
+
+```bash
+# 在板上（不需要宿主机）：
+radxa-ota <清单URL> --check          # 只看远端是不是比板上新（普通用户就能跑）
+sudo radxa-ota <清单URL>             # 拉 + 核哈希 + 应用
+sudo radxa-ota <清单URL> --sha <期望sha256>   # ⭐ 哈希从【另一条路】带过来（防替换）
+```
+
+远端只要一个**静态目录**（nginx / `python3 -m http.server` / 局域网共享都行）：
+
+```
+<场景>-latest.env                      ← 清单（make scenario 顺手生成）
+<场景>-<版本>-<commit>.tar.gz  +  .sha256
+```
+
+⚠️⚠️ **安全，如实说**：清单和包**同源** → 里面的 sha256 **只防传输损坏，不防恶意替换**
+（谁能在中间改包，就能同时改清单里的 sha256）。
+⭐ 要真防，用 `--sha <期望值>` 把哈希**从另一条路**带过去（构建日志 / U 盘 / 你手上的终端）。
+局域网内可信可直接用；**过公网请带 `--sha` 或上签名**。
+
+⭐ 还有一条**有意的设计**：**applier 装在【基础镜像】里，不在场景包里** ——
+🔁 **MCU 类比：bootloader 不在 app 区里**。否则一个坏掉的 applier 会把"以后所有更新"
+一起弄坏，而你又没法用它自己修好。
+
+⚠️ **不做"定时自动检查"**：**低功耗是设计准则**，板子电池供电，
+定时拉 URL = 定时唤醒 WiFi。所以是**手动/被触发**的。
+
+**还带两道"动手之前"的闸**（都在 `board/ota/apply-scenario.sh` 里）：
 
 | 闸 | 挡什么 |
 |---|---|
@@ -234,10 +269,23 @@ make apply S=bus-only       # 真跑：停服务 → 换文件 → depmod → �
 ⭐ **回滚**：`sh tools/apply-scenario.sh --rollback <备份目录>` ——
 "当初是新增的"删掉、"当初覆盖/删掉的"恢复回来。🧪 两个分支都真验过。
 
-⚠️ **一个已知的边界**：**第一次** apply 到一台从来没应用过场景包的板子上时，
+⚠️ **一个已知的边界 + 它的解法**：**第一次** apply 到一台从来没应用过场景包的板子上时，
 板子没有 `/var/lib/radxa-scenario/applied.files`（"上一份装的是什么"），
-于是它**只会增/改，不会删**（它不知道哪些算"上一次装的"）。
-第二次起就准了。🎯 要做"让板子**精确等于**这个场景"，还差一个 `--prune`。
+于是它**只会增/改，不会删**。第二次起就准了。
+
+⭐ 要让板子**精确等于**这个场景，用 **`--prune`**：
+
+```bash
+make apply S=servo-bus PRUNE=1 DRY=1   # 先看会删什么
+make apply S=servo-bus PRUNE=1         # 真删
+```
+
+⚠️ 删的范围**由宿主机算好送过去**（`prunable.list` = `cache/scenarios/` 里
+**所有已知场景包的并集**）——
+⭐ 这个设计**天然安全**：集合里全是"某个场景真装过的路径"，
+所以**基础镜像自带的文件**（`ssh.service` 之类）**永远不在里面**。
+⚠️ 而**板子自己**（`radxa-ota`）**不做 prune** —— 它手上没有那份并集。
+🟡 要补的话，得让场景包**自己带上**那份并集（待做）。
 
 ### ⚠️⚠️ 一条关于"解包"本身的教训（两个坑，都是它）
 

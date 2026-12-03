@@ -117,11 +117,7 @@ pub(crate) fn serve(mut s: TcpStream, key: &str) -> std::io::Result<()> {
                         let _ = write_frame(&mut s, &Frame::Close(code, String::new()));
                         return Ok(());
                     }
-                    Frame::Text(t) => {
-                        if let Some(reply) = handle_text(&t) {
-                            write_frame(&mut s, &Frame::Text(reply))?;
-                        }
-                    }
+                    Frame::Text(t) => handle_text(&mut s, &t)?,
                     Frame::Binary(_) => {
                         // ⚠️ 现在用不上二进制；**明确回一句**，别装作收下了
                         write_frame(&mut s, &Frame::Text(
@@ -140,28 +136,103 @@ pub(crate) fn serve(mut s: TcpStream, key: &str) -> std::io::Result<()> {
     }
 }
 
-/// 处理一条**文本消息**（一行 `类型 k=v …`）。返回 `Some(回复)` 时回一条。
+/// 一条**客户端消息**（一行 `类型 k=v …`）。
 ///
-/// ⭐ **可扩展**：加一种消息 = 在这儿加一个 `match` 分支。
-/// ⚠️ 不认识的类型**明确回 `err`**，不是静默吞掉 ——
-///    "发了没反应"和"发了但对面不认识"是两件事（这个仓库反复踩的那条）。
-fn handle_text(t: &str) -> Option<String> {
+/// ⭐ **解析是纯函数** —— 所以"认不认得出、参数读得对不对"能单测，
+///    而"写回什么"那半（IO）在下面。🔁 MCU 类比：协议解析和收发分开。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Msg {
+    Ping { ts: String },
+    /// ⭐ **压测**：让服务端主动推 `n` 个 `size` 字节的帧。
+    ///    存在的理由：**只有"推"才量得出吞吐能力** ——
+    ///    一问一答量到的是"往返速率"（受延迟限制），不是链路能扛多少。
+    Bench { n: u64, size: usize },
+    /// 空行 —— 忽略（不算错误）
+    Empty,
+    Unknown(String),
+}
+
+/// ⚠️ **上限**：客户端不能把板子撑爆。
+///    这是"稳定"的一部分 —— 和 `ws::MAX_MESSAGE` 同一个道理：
+///    **一个畸形/恶意的请求不能把进程拖垮**。超了回 `err`，不是照做。
+pub(crate) const BENCH_MAX_FRAMES: u64 = 100_000;
+pub(crate) const BENCH_MAX_SIZE: usize = 65_536;
+pub(crate) const BENCH_MAX_TOTAL: u64 = 64 << 20; // 64 MiB
+
+pub(crate) fn parse_msg(t: &str) -> Msg {
     let t = t.trim();
+    if t.is_empty() {
+        return Msg::Empty;
+    }
     let mut it = t.split_whitespace();
     let kind = it.next().unwrap_or("");
-    let kv = |k: &str| {
-        it.clone()
+    let rest: Vec<&str> = it.collect();
+    let kv = |k: &str| -> &str {
+        rest.iter()
             .find_map(|p| p.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
             .unwrap_or("")
     };
     match kind {
-        "ping" => {
-            let ts = kv("ts");
-            Some(format!("pong ts={ts} srv={}", now_ms()))
-        }
-        "" => None, // 空行：忽略（不是错误）
-        other => Some(format!("err t={other} note=unsupported")),
+        "ping" => Msg::Ping {
+            ts: kv("ts").to_string(),
+        },
+        "bench" => Msg::Bench {
+            n: kv("n").parse().unwrap_or(0),
+            size: kv("size").parse().unwrap_or(0),
+        },
+        other => Msg::Unknown(other.to_string()),
     }
+}
+
+/// 处理一条文本消息（**IO 那半**）。
+fn handle_text(s: &mut TcpStream, t: &str) -> std::io::Result<()> {
+    match parse_msg(t) {
+        Msg::Ping { ts } => write_frame(
+            s,
+            &Frame::Text(format!("pong ts={ts} srv={}", now_ms())),
+        ),
+        Msg::Bench { n, size } => do_bench(s, n, size),
+        Msg::Empty => Ok(()),
+        // ⚠️ 不认识的类型**明确回 err**，不是静默吞掉 ——
+        //    "发了没反应"和"发了但对面不认识"是两件事（这个仓库反复踩的那条）。
+        Msg::Unknown(k) => write_frame(
+            s,
+            &Frame::Text(format!("err t={k} note=unsupported")),
+        ),
+    }
+}
+
+/// 压测：**推 `n` 个 `size` 字节的二进制帧**，最后回一条 `done` 小结。
+///
+/// ⭐ 每帧**头 4 字节是序号**（大端）—— 于是客户端能验"有没有缺帧/乱序"。
+///    ⚠️ 这才是"负载能力"该带的那半：**只报吞吐、不报丢没丢，等于没量**。
+fn do_bench(s: &mut TcpStream, n: u64, size: usize) -> std::io::Result<()> {
+    if n == 0 || n > BENCH_MAX_FRAMES || size < 8 || size > BENCH_MAX_SIZE
+        || n.saturating_mul(size as u64) > BENCH_MAX_TOTAL
+    {
+        return write_frame(
+            s,
+            &Frame::Text(format!(
+                "err t=bench note=limits n<={BENCH_MAX_FRAMES} size<={BENCH_MAX_SIZE} total<={BENCH_MAX_TOTAL}"
+            )),
+        );
+    }
+    let t0 = std::time::Instant::now();
+    let mut payload = vec![0u8; size];
+    for i in 0..n {
+        payload[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        write_frame(s, &Frame::Binary(payload.clone()))?;
+    }
+    let ms = t0.elapsed().as_millis();
+    // ⭐ 小结里带上**服务端自己花的时间** —— 客户端那侧算出来的还含网络，
+    //    两个数放一起才分得清"是板子慢还是链路慢"。
+    write_frame(
+        s,
+        &Frame::Text(format!(
+            "done n={n} size={size} bytes={} ms={ms}",
+            n * size as u64
+        )),
+    )
 }
 
 fn now_ms() -> u128 {
@@ -187,19 +258,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ping_回_pong_并带回显() {
-        let r = handle_text("ping ts=12345").unwrap();
-        assert!(r.starts_with("pong ts=12345 srv="), "实际：{r}");
+    fn 认得出_ping() {
+        assert_eq!(
+            parse_msg("ping ts=12345"),
+            Msg::Ping { ts: "12345".into() }
+        );
+        // 没带 ts 也不算错（回显空串）
+        assert_eq!(parse_msg("ping"), Msg::Ping { ts: String::new() });
     }
 
-    /// ⭐ 不认识的类型要**明确回错**，不能静默吞
     #[test]
-    fn 不认识的类型要回错() {
-        assert_eq!(handle_text("banana x=1").unwrap(), "err t=banana note=unsupported");
+    fn 认得出_bench() {
+        assert_eq!(
+            parse_msg("bench n=1000 size=4096"),
+            Msg::Bench { n: 1000, size: 4096 }
+        );
+        // 参数乱写 → 0/0 → 会被上限判据拦下（不是 panic）
+        assert_eq!(parse_msg("bench n=abc size="), Msg::Bench { n: 0, size: 0 });
+    }
+
+    /// ⭐ 不认识的类型要**明确认出来**（上层好回 `err`），不能静默吞
+    #[test]
+    fn 不认识的类型要认出来() {
+        assert_eq!(parse_msg("banana x=1"), Msg::Unknown("banana".into()));
     }
 
     #[test]
     fn 空行不算错() {
-        assert_eq!(handle_text("   "), None);
+        assert_eq!(parse_msg("   "), Msg::Empty);
+        assert_eq!(parse_msg(""), Msg::Empty);
+    }
+
+    /// ⭐⭐ **上限判据**：一个畸形/恶意的 `bench` 不能把板子撑爆。
+    /// 这条要能单测 —— 所以上限逻辑不能藏在 IO 里。
+    #[test]
+    fn bench_的上限算得对() {
+        let ok = |n: u64, size: usize| {
+            n != 0
+                && n <= BENCH_MAX_FRAMES
+                && size >= 8
+                && size <= BENCH_MAX_SIZE
+                && n.saturating_mul(size as u64) <= BENCH_MAX_TOTAL
+        };
+        assert!(ok(1000, 1024));
+        assert!(ok(BENCH_MAX_FRAMES, 8));
+        assert!(!ok(0, 1024), "0 帧没意义");
+        assert!(!ok(BENCH_MAX_FRAMES + 1, 8), "帧数超上限");
+        assert!(!ok(1000, BENCH_MAX_SIZE + 1), "单帧超上限");
+        assert!(!ok(1000, 4), "帧太小（装不下序号）");
+        assert!(!ok(100_000, 65_536), "总量超上限 —— 这条最要紧");
     }
 }

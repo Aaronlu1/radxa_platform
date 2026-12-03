@@ -67,7 +67,9 @@ sudo install -d -m 755 /etc/systemd/system/robotd.service.d
     done
     [ -n "$_o" ] && printf '"%s" ' "$_o"
     echo
-} | sudo tee /etc/systemd/system/robotd.service.d/machine.conf >/dev/null
+} | sudo tee /etc/systemd/system/robotd.service.d/10-machine.conf >/dev/null
+# ⚠️ **迁移**：老卡上那份叫 machine.conf（没序号）→ 不删的话它和 10- 会**同时生效**（脏）
+sudo rm -f /etc/systemd/system/robotd.service.d/machine.conf
 
 # 专用用户 + 进 dialout（/dev/ttyS2 是 root:dialout 0660）
 if ! id robotd >/dev/null 2>&1; then

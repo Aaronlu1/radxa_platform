@@ -67,7 +67,9 @@ if [ -n "$ENVV" ] && [ "$ENVV" != "-" ]; then
         done
         [ -n "$_o" ] && printf '"%s" ' "$_o"
         echo
-    } | sudo tee /etc/systemd/system/webd.service.d/machine.conf >/dev/null
+    } | sudo tee /etc/systemd/system/webd.service.d/10-machine.conf >/dev/null
+# ⚠️ **迁移**：老卡上那份叫 machine.conf（没序号）→ 不删的话它和 10- 会**同时生效**（脏）
+sudo rm -f /etc/systemd/system/webd.service.d/machine.conf
     echo "    $ENVV"
 else
     echo "    （列是 '-'，这台机器没有特有变量）"

@@ -19,6 +19,8 @@
 #      而 `tar -tzf` 天然就是"这个场景动了哪些文件"的清单（⭐ OTA 回滚要用它）。
 #
 #   SCENARIO                                  元数据（名字 / 版本 / commit / 目标内核）
+#   …/<svc>.service.d/10-machine.conf         机器事实（来自 machine.conf）
+#   …/<svc>.service.d/20-scenario.conf        ⭐ **本场景的覆盖**（`env.<服务>`）—— 盖住 10-
 #   SHA256SUMS                                包里每个文件的校验
 #   usr/local/bin/… · usr/local/sbin/…        二进制与脚本
 #   etc/systemd/system/<svc>.service
@@ -85,12 +87,45 @@ mach_get()  { sed -n "s/^$1 *= *//p" "$MACHINE" | head -1; }
 machine_lines() { grep '|' "$MACHINE" | grep -vE '^[[:space:]]*#'; }
 svc_row()   { machine_lines | awk -F'|' -v n="$1" '$1==n {print; exit}'; }
 
+# ⭐ 写一份 drop-in，并**立刻拿【真的 systemd 解析器】核**（规则见 tools/dropin-env.sh 开头）。
+#    "什么算合法"是 systemd 说了算；我们自己照抄规则 = 照抄自己的误解。
+write_dropin() { # $1=目标文件  $2=来源说明（写进文件头）  $3=环境变量串
+    { echo "# 生成自 $2"
+      echo "[Service]"
+      dropin_environment "$3"
+    } > "$1"
+    if command -v systemd-analyze >/dev/null 2>&1; then
+        _b="$(systemd-analyze verify "$1" 2>&1 \
+              | grep -i 'Invalid environment assignment' || true)"
+        if [ -n "$_b" ]; then
+            echo "❌ $(basename "$1") 里有 systemd【不认】的赋值：" >&2
+            printf '%s\n' "$_b" | sed 's/^/     /' >&2
+            echo "     → 那几条会被**静默丢掉**（症状：比如舵机面板只剩 1 台）" >&2
+            exit 1
+        fi
+    fi
+}
+
 DESC="$(scen_get desc)"
 SERVICES="$(scen_get services)"
 BINS="$(scen_get bins)"
 MODULES="$(scen_get modules)"
 KVER="$(mach_get kernel.version)"
 [ -n "$KVER" ] || { echo "❌ machine.conf 里没有 kernel.version" >&2; exit 2; }
+
+# ⭐ 校验：`env.<服务>` 指的那个服务**必须在本场景的 `services` 里**。
+#    ⚠️ 不查的话，写错一个名字（比如 `env.robotdd = …`）会**静默什么都不做** ——
+#    而"覆盖没生效"是最难查的一类（你改了配置，行为没变，两边都没报错）。
+#    （同 board/README 那条：**"没生效"和"没配"是两件事**。）
+for _k in $(sed -n 's/^env\.\([A-Za-z0-9_-][A-Za-z0-9_-]*\) *=.*/\1/p' "$CONF"); do
+    case " $SERVICES " in
+        *" $_k "*) ;;
+        *) echo "❌ 场景 $NAME 里有 env.$_k，但 services 里没有「$_k」" >&2
+           echo "   → 覆盖只能给【这个场景装了】的服务写。" >&2
+           echo "     照抄一份能用的：env.$_k = 键=值 键2=值2" >&2
+           exit 1 ;;
+    esac
+done
 
 VER="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')"
 COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -142,25 +177,27 @@ for s in $SERVICES; do
     ln -sf "/etc/systemd/system/$s.service" \
            "$STAGE/etc/systemd/system/multi-user.target.wants/$s.service"
 
+    _d="$STAGE/etc/systemd/system/$s.service.d"
+    # ── ① 机器事实（machine.conf）→ `10-machine.conf` ──
+    #    ⚠️ 名字里那个 `10-` 不是随手加的：systemd 的 drop-in **按文件名字典序叠加**，
+    #       所以 `10-` 是"机器那一层"、`20-` 是"这个场景那一层"——
+    #       ⭐ **进目录一眼就能看出谁盖谁**（见下面 ②）。
     if [ -n "$envs" ] && [ "$envs" != "-" ]; then
-        mkdir -p "$STAGE/etc/systemd/system/$s.service.d"
-        _dp="$STAGE/etc/systemd/system/$s.service.d/machine.conf"
-        { echo "# 生成自 board/machine.conf（这台机器有什么的唯一说法）"
-          echo "[Service]"
-          dropin_environment "$envs"
-        } > "$_dp"
-        # ⭐⭐ 写完**立刻拿【真的 systemd 解析器】核** —— 规则见 tools/dropin-env.sh 开头。
-        #    "什么算合法"是 systemd 说了算；我们自己照抄规则 = 照抄自己的误解。
-        if command -v systemd-analyze >/dev/null 2>&1; then
-            _bad="$(systemd-analyze verify "$_dp" 2>&1 \
-                    | grep -i 'Invalid environment assignment' || true)"
-            if [ -n "$_bad" ]; then
-                echo "❌ $s 的 drop-in 里有 systemd【不认】的赋值：" >&2
-                printf '%s\n' "$_bad" | sed 's/^/     /' >&2
-                echo "     → 那几条会被**静默丢掉**（症状：比如舵机面板只剩 1 台）" >&2
-                exit 1
-            fi
-        fi
+        mkdir -p "$_d"
+        write_dropin "$_d/10-machine.conf" \
+            "board/machine.conf（这台机器有什么的唯一说法）" "$envs"
+        n_file=$((n_file + 1))
+    fi
+    # ── ② ⭐ **本场景的覆盖**（`board/scenarios/$NAME.conf` 里的 `env.<服务>`）→ `20-scenario.conf` ──
+    #    为什么要有这一层：同一个服务在不同场景下**可能要不一样**
+    #    （例：`full` 那张要 5 Hz 让页面跟得上；`servo-bus` 是台架卡、没人看页面，1 Hz 更省电）。
+    #    ⚠️ 它能表达的**只有两类**：**参数** 和 **模式开关**。
+    #       ⛔ **"换一台状态机"不是配置能干的** —— 那是**另一个 app**（判据见 board/README 三·六）。
+    _ov="$(scen_get "env.$s")"
+    if [ -n "$_ov" ]; then
+        mkdir -p "$_d"
+        write_dropin "$_d/20-scenario.conf" \
+            "board/scenarios/$NAME.conf —— 本场景对 $s 的覆盖（盖住 10-machine.conf）" "$_ov"
         n_file=$((n_file + 1))
     fi
 

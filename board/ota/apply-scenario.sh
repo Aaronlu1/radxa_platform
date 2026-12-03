@@ -254,6 +254,15 @@ while IFS= read -r p; do
 done < /tmp/rs-removed
 tar -xzf "$PKG" -C / --keep-directory-symlink --warning=no-timestamp
 say "解包完成（$(grep -c . "$NEWLIST") 个路径）"
+# ⚠️⚠️ **迁移：drop-in 改过名**（`machine.conf` → `10-machine.conf`，2026-12-04）。
+#    老卡上那份**旧名字的**不在新包里 → **光解包删不掉它** → 它和 `10-` 会**同时生效**
+#    （值一样时无害，但脏，而且以后"哪层盖哪层"就说不清了）→ 这里显式删一遍（幂等）。
+for s in $NEWSVCS; do
+    [ -e "/etc/systemd/system/$s.service.d/machine.conf" ] && {
+        rm -f "/etc/systemd/system/$s.service.d/machine.conf"
+        say "迁移：删掉旧的 $s.service.d/machine.conf（已由 10-machine.conf 接管）"
+    }
+done
 
 # ══ 8) 内核模块：depmod ══════════════════════════════════════════
 if [ -f "$B/had_modules" ]; then

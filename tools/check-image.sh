@@ -135,7 +135,10 @@ echo "   · drop-in（有环境变量的服务应该有）"
 for s in $SCEN_SVCS; do
     u="$M/etc/systemd/system/$s.service"; [ -f "$u" ] || continue
     grep -q '^Environment=' "$u" && continue            # unit 自己带值 → 不用 drop-in
-    f="$M/etc/systemd/system/$s.service.d/machine.conf"
+    # ⚠️ 名字是 `10-machine.conf`（2026-12-04 起带序号）—— systemd 的 drop-in **按文件名字典序叠加**：
+    #    `10-` 是机器那一层、`20-` 是这个场景那一层（**看一眼目录就知道谁盖谁**）。
+    #    这里查的是**机器那一层**在不在（场景那一层是可选的，不查）。
+    f="$M/etc/systemd/system/$s.service.d/10-machine.conf"
     [ -f "$f" ] && ok "$(printf '%-16s %s' "$s" "$(grep Environment "$f" | sed 's/^ *//')")" || true
 done
 

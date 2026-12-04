@@ -71,6 +71,9 @@ check:  ## 全部检查：工具链 + 测试 + 脚本语法 + 可移植性 + 分
 	@echo "== 文档体检（索引指向的文件真的存在吗）=="
 	@out=$$(sh tools/check-docs.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
 	@echo
+	@echo "== 引号体检（双引号里的反引号会被当命令执行）=="
+	@out=$$(sh tools/check-quotes.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -10; exit $$rc
+	@echo
 	@echo "== 型号体检（型号只许出现在【机器那一层】）=="
 	@out=$$(sh tools/check-models.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -14; exit $$rc
 	@echo

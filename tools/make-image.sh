@@ -261,7 +261,7 @@ if comm -23 "$DIRS_TMP/before" "$DIRS_TMP/after" > "$DIRS_TMP/changed" && [ -s "
     head -10 "$DIRS_TMP/changed" | sed 's/^/     /' >&2
     echo "   → ⛔ 权限被改 → 非 root 的守护连目录都遍历不了（服务起不来 / 设备打不开）；" >&2
     echo "     软链被换成真目录 → ⛔ 更狠：usrmerge 断了、**动态加载器没了、卡是砖**。" >&2
-    echo "     （格式：`类型 权限 路径`；`l`=软链 `d`=目录）" >&2
+    echo "     （格式：「类型 权限 路径」；l=软链 d=目录）" >&2
     rm -rf "$DIRS_TMP"
     exit 1
 fi

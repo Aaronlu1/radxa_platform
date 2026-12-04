@@ -330,7 +330,7 @@ pub(crate) fn render_debug(g: Group) -> String {
     let log = format!(
         "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
          <pre>{}</pre></details>",
-        html_escape(&tail(SYSLOG, LOG_LINES))
+        html_escape(&log_lines("", "").join("\n"))
     );
     // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
     //    它只在打开页面时抓一次，要看新的就手动刷。
@@ -433,17 +433,98 @@ pub(crate) fn render_debug_cards(g: Group) -> String {
 
 /// ⭐ **单独的日志页**（`/log`）—— `Mode::Log` 把 `#live` 的 api 指到 `/api/log`，
 /// 所以它**自己刷自己** ✓（看日志就是要看它动）。
-pub(crate) fn render_log_page() -> String {
+/// ⭐ **过滤行**：一排链接，**复用调试子菜单那套**（`tab()` ✓ 零新 JS）。
+/// ⚠️ 链接里**两个条件都带着**（换模块时级别不丢 ✓）；
+///    而且 `href` 是**真的 URL** ✓ —— 没 JS 时它就是普通跳转，照样能用 ✓
+fn log_filter_row(label: &str, opts: &[(&str, String)], href: impl Fn(&str) -> String) -> String {
+    let mut h = format!("<span class=\"muted\">{label}：</span>");
+    for (name, api) in opts {
+        h.push_str(&format!(
+            "<a class=\"chip\" href=\"{}\" data-api=\"{}\" onclick=\"return tab(this)\">{}</a> ",
+            href(name),
+            api,
+            if name.is_empty() { "全部".to_string() } else { name.to_string() }
+        ));
+    }
+    h
+}
+
+pub(crate) fn render_log_page(u: &str, m: &str) -> String {
+    // ⭐ 模块清单**从日志里现读**（不写死 ✓）—— 见过谁就列谁，按出现多少排
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for l in tail(SYSLOG, 500).lines() {
+        if let Some(p) = robot_core::logline::parse(l) {
+            match counts.iter_mut().find(|(n, _)| n == p.unit) {
+                Some((_, c)) => *c += 1,
+                None => counts.push((p.unit.to_string(), 1)),
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut u_opts: Vec<(String, String)> = vec![(String::new(), format!("/api/log?m={m}"))];
+    for (n, _) in counts.iter().take(12) {
+        u_opts.push((n.clone(), format!("/api/log?u={n}&m={m}")));
+    }
+    let u_ref: Vec<(&str, String)> = u_opts.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
+
+    let levels = ["", "warning", "err", "crit"];
+    let m_opts: Vec<(String, String)> = levels
+        .iter()
+        .map(|lv| {
+            (
+                if *lv == "warning" { "▲warning+".to_string() } else if lv.is_empty() { String::new() } else { format!("{}", lv) },
+                if lv.is_empty() { format!("/api/log?u={u}") } else { format!("/api/log?u={u}&m={lv}") },
+            )
+        })
+        .collect();
+    let m_ref: Vec<(&str, String)> = m_opts.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
+
     let body = format!(
         "<div class=\"card\"><h2>日志</h2>\
-         <p class=\"muted\">{SYSLOG} 最后 {LOG_LINES} 行。\
-         ⚠️ **不分服务** —— 哪个服务刷屏，这一屏就全是它。</p>\
+         <p class=\"muted\">{SYSLOG} 最后 {LOG_LINES} 行 · 每几秒刷一次。\
+         ⭐ 按【模块】和【级别】分着看 —— 拆不出格式的行（内核的 / 老格式）只在「全部」里出现。</p>\
+         <p>{}</p><p>{}</p>\
          {}</div>",
-        render_log_fragment()
+        log_filter_row("模块", &u_ref, |n| {
+            if n.is_empty() { format!("/log?m={m}") } else { format!("/log?u={n}&m={m}") }
+        }),
+        log_filter_row("级别", &m_ref, |n| {
+            let lv = if n == "▲warning+" { "warning" } else { n };
+            if lv.is_empty() { format!("/log?u={u}") } else { format!("/log?u={u}&m={lv}") }
+        }),
+        render_log_fragment_f(u, m)
     );
     page_shell(Mode::Log, &body)
 }
 
+/// 读日志并**按模块/级别过滤** —— `u`=模块（空=全部）· `m`=最低级别（空=全部）。
+///
+/// ⭐ 过滤靠 `core::logline` 拆字段 ✓ —— **不是拿正则去猜** ✓
+/// ⚠️ **拆不出来的行**（内核的 / 换模板之前的老行）：
+///    选了过滤条件时**不显示**（因为判不出它属于谁）✓；**不选**时**照原样显示** ✓
+///    —— ⭐ 不选过滤就什么都不该少 ✓（"没显示"和"没有"是两件事）
+pub(crate) fn log_lines(u: &str, m: &str) -> Vec<String> {
+    let min = robot_core::logline::Level::parse(m);
+    let all = tail(SYSLOG, LOG_LINES);
+    if u.is_empty() && min.is_none() {
+        return all.lines().map(|s| s.to_string()).collect();
+    }
+    all.lines()
+        .filter(|l| match robot_core::logline::parse(l) {
+            Some(p) => {
+                (u.is_empty() || p.unit == u) && min.map(|x| p.level.rank() >= x.rank()).unwrap_or(true)
+            }
+            None => false,
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
 pub(crate) fn render_log_fragment() -> String {
-    format!("<pre class=\"log\">{}</pre>", html_escape(&tail(SYSLOG, LOG_LINES)))
+    render_log_fragment_f("", "")
+}
+
+pub(crate) fn render_log_fragment_f(u: &str, m: &str) -> String {
+    let body = log_lines(u, m).join("\n");
+    format!("<pre class=\"log\">{}</pre>", html_escape(&body))
 }

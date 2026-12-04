@@ -434,7 +434,37 @@ for u in "$MNT"/etc/systemd/system/*.service; do
 done
 echo "    ✅ 每个 unit 的 ExecStart 都能在镜像里找到"
 
-step "10/11  OTA 工具 + 凭据 + 版本戳"
+step "10/11  OTA 工具 + 日志 + 凭据 + 版本戳"
+# ⭐⭐ **日志默认【不写 SD 卡】**（2026-12-04 用户定的：低功耗 + SD 寿命）——
+#    活的那份放 `/run/log/syslog`（tmpfs ✓），网页读它 ✓。
+#    ⚠️⚠️ **写 SD 的不止 journal** —— `systemd-journald` 写 `/var/log/journal` ✓
+#        **而 rsyslog 又写一份 `/var/log/syslog`** ✓ —— **两处都要处理**才是真的不写 SD ✗
+LOG_STORAGE="$(conf_get log.storage)"
+[ -n "$LOG_STORAGE" ] || LOG_STORAGE=volatile
+# ① rsyslog：换成我们的模板（**带优先级** → 网页才能按"多严重"过滤 ✓）→ 写 /run/log/
+install -d -m 755 "$MNT/etc/rsyslog.d"
+install -m 644 "$ROOT/board/logging/50-radxa.conf" "$MNT/etc/rsyslog.d/50-radxa.conf"
+# ⚠️⚠️ **必须把 Debian 默认那份挪走** —— rsyslog 的配置是**叠加**的，
+#    光加我们的没用：默认那条 `*.* -/var/log/syslog` 照样在写 SD 卡 ✗
+if [ -f "$MNT/etc/rsyslog.d/50-default.conf" ]; then
+    mv "$MNT/etc/rsyslog.d/50-default.conf" "$MNT/etc/rsyslog.d/50-default.conf.off"
+    echo "    rsyslog：装了 50-radxa.conf · 默认的 50-default.conf 挪成 .off（不然它还在写 SD ✗）"
+fi
+# `/run/log/` 要有人建（tmpfs，重启就没）—— 用 tmpfiles.d，属组给 adm（webd 在那个组 ✓）
+install -d -m 755 "$MNT/etc/tmpfiles.d"
+printf '# 日志放内存（不写 SD）—— 由 tools/make-image.sh 写\n d /run/log 0755 root adm -\n' \
+    | sed 's/^ //' > "$MNT/etc/tmpfiles.d/radxa-log.conf"
+# ② journald：默认只进内存；要留到 SD 得显式开（`log.storage = persistent`）
+install -d -m 755 "$MNT/etc/systemd/journald.conf.d"
+{ echo "# 由 tools/make-image.sh 写（来源：board/machine.conf 的 log.storage）"
+  echo "[Journal]"
+  echo "Storage=$LOG_STORAGE"
+} > "$MNT/etc/systemd/journald.conf.d/10-storage.conf"
+echo "    日志：rsyslog → /run/log/syslog（内存 ✓ 带优先级 ✓）· journald Storage=$LOG_STORAGE"
+if [ "$LOG_STORAGE" = persistent ]; then
+    echo "    ⚠️ log.storage=persistent → journal **会**写 SD（这是你显式打开的 ✓）"
+fi
+
 # ⭐⭐ **应用场景包的工具装在【基础镜像】里，不在场景包里** —— 这一条是有意的：
 #    🔁 MCU 类比：**bootloader 不在 app 区里**。
 #    如果 applier 由它自己要应用的那个包来更新，那么**一个坏掉的 applier

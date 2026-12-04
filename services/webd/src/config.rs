@@ -8,7 +8,10 @@ use crate::*;
 // ── 配置 ────────────────────────────────────────────────────────
 pub(crate) const BIND: &str = "0.0.0.0:8080";
 pub(crate) const AUTH_FILE: &str = "/etc/webd.auth"; // 一行：user:password
-pub(crate) const SYSLOG: &str = "/var/log/syslog";
+// ⭐ **内存里那份**（`/run/log/syslog`）—— 日志默认不写 SD 卡（低功耗 + SD 寿命）。
+//    ⚠️ 路径**固定**：`log.storage` 那个开关只影响 journal 要不要【额外】落盘，
+//       不影响这一份 → **关掉 SD 也能照常看日志** ✓
+pub(crate) const SYSLOG: &str = "/run/log/syslog";
 pub(crate) const LOG_LINES: usize = 200;
 pub(crate) const REFRESH_SECS: u32 = 5;
 

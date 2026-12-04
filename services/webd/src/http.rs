@@ -108,11 +108,13 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         // ⭐ **日志页**：`/log` 给**整页**、`/api/log` 给**片段**（`Mode::Log` 拿它刷 `#live`）。
         //    ⚠️ 两者**必须是两条路由** —— 一条路由既当页又当片段会打架 ✗
         "/log" => {
-            let body = render_log_page();
+            let (lu, lm) = query_pairs(&query, "u", "m");
+            let body = render_log_page(&lu, &lm);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         "/api/log" => {
-            let body = render_log_fragment();
+            let (lu, lm) = query_pairs(&query, "u", "m");
+            let body = render_log_fragment_f(&lu, &lm);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         // ⭐ **在浏览器里验 WebSocket** 的那一页。
@@ -149,6 +151,51 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         "/cam.bmp" => serve_cam_bmp(&mut s),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
     }
+}
+
+/// 从查询串里取两个键（⭐ 值要 **URL 解码**：模块名里有 `-` 之类没事，
+/// 但级别/模块是**日志里的原词**，涨上来的可能是 `%2D` 之类 → 解一下更稳妥）
+fn query_pairs(q: &str, k1: &str, k2: &str) -> (String, String) {
+    let get = |k: &str| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(url_decode)
+            .unwrap_or_default()
+    };
+    (get(k1), get(k2))
+}
+
+/// 极简 URL 解码（`%XX` 和 `+`）—— std 里没有，够用就行。
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let h = |c: u8| (c as char).to_digit(16);
+                match (h(b[i + 1]), h(b[i + 2])) {
+                    (Some(x), Some(y)) => {
+                        out.push((x * 16 + y) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 pub(crate) fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) -> std::io::Result<()> {

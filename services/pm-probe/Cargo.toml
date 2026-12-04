@@ -1,0 +1,10 @@
+[package]
+name = "pm-probe"
+version = "0.1.0"
+edition = "2021"
+description = "电源管理实验台：睡眠态 / 空闲 / 调频（给 PPK 量功耗用）"
+
+# ⚠️ 零外部依赖 —— 同 webd / servoprobe 的取舍：**不为一个探针去引一个生态**。
+#    读 /sys 用 std::fs 就够；解析那半在 robot-core::pm（**能在宿主机单测**）。
+[dependencies]
+robot-core = { path = "../../core" }

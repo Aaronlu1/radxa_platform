@@ -19,6 +19,7 @@
 pub mod control;
 pub mod judge;
 pub mod panel;
+pub mod pm;
 pub mod ws;
 
 /// 面板/模块的状态 —— **契约里的公共词汇**。

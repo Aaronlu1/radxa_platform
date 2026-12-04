@@ -25,6 +25,7 @@ members = [
     "services/robotd",      # ⭐ 总线守护（唯一碰 /dev/ttyS2 的进程）
     "services/servoprobe",  # 总线调试工具（CLI）
     "services/webd",        # 网页控制台
+    "services/pm-probe",    # ⭐ 电源管理实验台（睡眠态 / 调频；给 PPK 量功耗）
 ]
 
 # ⚠️ 产物统一落在**根目录的 `target/`**（各成员不再有各自的 target/）——

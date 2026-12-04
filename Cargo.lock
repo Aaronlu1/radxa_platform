@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "pm-probe"
+version = "0.1.0"
+dependencies = [
+ "robot-core",
+]
+
+[[package]]
 name = "robot-core"
 version = "0.1.0"
 

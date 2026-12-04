@@ -136,7 +136,15 @@ while :; do
     if has_req; then run_request; continue; fi
 
     # ① ⭐ 录【一小段】—— 有限时长，**不是连着跑**
-    if arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw -d "$ON" 2>/dev/null > "$RAW"; then
+    # ⚠️⚠️ **`arecord -d` 只认【整数秒】** —— 写 `-d 0.2` 它直接报
+    #    `invalid duration argument 0.2` 然后**每秒失败一次** ✗
+    #    🧪 2026-12-04 抓到：这条从"加占空比"那次起就**从来没生效过** ✗
+    #    ⚠️ 而日志里那句「arecord 起不来（声卡不在？）」把原因**归到了声卡上** ——
+    #       实际声卡好好的（手工 `arecord` 一次就成）。**报错把人带偏**，这条线第 4 次了。
+    #    ✅ 用 `timeout` 拿小数时长（它收小数 ✓）；⚠️ 它超时会返回 **124**，那**不是失败** ✓
+    timeout "$ON" arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw 2>/dev/null > "$RAW"
+    rc=$?
+    if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
         line="$(level_of "$RAW")"
         set -- $line
         if [ "$4" != 0 ]; then

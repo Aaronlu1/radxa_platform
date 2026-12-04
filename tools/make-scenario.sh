@@ -119,7 +119,11 @@ for _role in $(scen_get kernel_modules); do
     [ -n "$_m" ] || { echo "❌ 场景 $NAME 要模块角色「$_role」，但 machine.conf 里没有 kernel.module.$_role" >&2
                       echo "   → ⛔ 不去猜它是什么型号。要么改场景，要么在 machine.conf 里加一行映射。" >&2
                       exit 1; }
-    MODULES="$MODULES $_m"
+    # ⚠️ 别写成 `MODULES="$MODULES $_m"` —— 从空串起步会**留下一个前导空格**，
+    #    于是元数据那行变成 `modules=,snd-…`（**第一个是空的**）。🧪 2026-12-04 抓到，
+    #    ⚠️ 而且它**从做出场景包那天起就这样**（`6882703` 那张也有）—— 纯观感问题
+    #    （applier 不看这行，它直接从包里找 `*.ko`），但看包的人会以为少了一个。
+    MODULES="${MODULES:+$MODULES }$_m"
 done
 KVER="$(mach_get kernel.version)"
 [ -n "$KVER" ] || { echo "❌ machine.conf 里没有 kernel.version" >&2; exit 2; }

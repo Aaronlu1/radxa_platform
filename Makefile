@@ -107,7 +107,11 @@ image:  ## 出卡：make image [S=场景] [OUT=目录]（默认场景 full · �
 scenarios:  ## 列出所有场景（board/scenarios/*.conf）
 	@sh tools/make-scenario.sh --list
 
-scenario:  ## 打一个场景包：make scenario S=servo-bus [OUT=目录]（默认 cache/scenarios/）
+scenario: prebuilt  ## 打一个场景包：make scenario S=servo-bus [OUT=目录]（默认 cache/scenarios/）
+# ⚠️ **`prebuilt` 这个前置不能省**（和 `image` 那条同一个道理，同样一句话）：
+#    `make-scenario.sh` 是**从 `cache/prebuilt/` 取二进制**的 →
+#    不先刷新，打出来的包里会是**上一轮的二进制**（"新功能没进去，而且不报错"）。
+#    🧪 2026-12-04：为了让 OTA 包带上**刚编好的**改动，必须先把 `prebuilt` 刷新一遍。
 	@[ -n "$(S)" ] || { echo "用法：make scenario S=<场景名>  （现有场景见 make scenarios）" >&2; exit 2; }
 	@sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
 

@@ -107,6 +107,13 @@ pub(crate) enum Mode {
     ///    🔁 同 [08-界面与面板] 那条规矩：**动作/工具不能挂在自刷新的页上**。
     ///    表现：`#live` 不带 `data-api`，而 JS 那边**没有 data-api 就不起定时器**。
     Static,
+    /// ⭐ **日志页**（`/log`）—— 和 `Static` 相反：它**要**自刷新（看日志就是要看它动）。
+    ///    `#live` 的 api 指到 `/api/log` ✓
+    ///
+    /// 🧪 2026-12-04：用户说「网页日志好像没有了」——
+    ///    块其实**还在**（`/debug` 上那个折叠块 ✓），但**没有任何入口指向它** ✗
+    ///    （`/log` 那条路由**没人链接**）→ 等于看不见 ✓
+    Log,
 }
 
 /// 页面上那段 JS。
@@ -197,7 +204,8 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     let (w_on, d_on, api) = match mode {
         Mode::Work => (" class=\"on\"", "", "/api/work"),
         Mode::Debug => ("", " class=\"on\"", "/api/debug"),
-        Mode::Static => ("", " class=\"on\"", ""), // 页签仍高亮"调试"（它是调试工具），但不刷新
+        Mode::Static => ("", " class=\"on\"", ""), // 页签仍高亮"调试"，但不刷新
+        Mode::Log => ("", " class=\"on\"", "/api/log"), // ⭐ 日志页：自己刷自己
     };
     let api_attr = if api.is_empty() {
         String::new()
@@ -329,7 +337,10 @@ pub(crate) fn render_debug(g: Group) -> String {
     // ⭐ 一个入口：WebSocket 链路测试页（`ws://` 不能在地址栏敲，得有这一页）
     let ws_link = "<p class=\"muted\">链路测试：<a href=\"/ws-test\">WebSocket 探针</a> \
                    —— 连上看 <code>carrier=</code>（wifi/usb）和每次心跳的 RTT。</p>";
-    page_shell(Mode::Debug, &format!("{}\n{ws_link}\n{log}", render_debug_cards(g)))
+    // ⭐ 那个折叠块**默认展开**：日志本来就该一眼看见（原来折叠着 → 用户以为"没有了"）
+    let log = log.replace("<details>", "<details open>");
+    let log_link = "<p class=\"muted\">日志：<a href=\"/log\">单独一页看</a>（会自己刷新）—— 下面也有一份。</p>";
+    page_shell(Mode::Debug, &format!("{}\n{ws_link}\n{log_link}\n{log}", render_debug_cards(g)))
 }
 
 /// 调试模式那一组卡片的**片段**（不含日志）。
@@ -418,6 +429,19 @@ pub(crate) fn render_debug_cards(g: Group) -> String {
     //      `/api/debug` 每次返回**整页**，而 JS 把整页塞进 #live ——
     //      页面上就出现了两个页头。**"片段"和"整页"必须泾渭分明。**）
     format!("{tabs}\n<div class=\"grid\">\n{cards}</div>")
+}
+
+/// ⭐ **单独的日志页**（`/log`）—— `Mode::Log` 把 `#live` 的 api 指到 `/api/log`，
+/// 所以它**自己刷自己** ✓（看日志就是要看它动）。
+pub(crate) fn render_log_page() -> String {
+    let body = format!(
+        "<div class=\"card\"><h2>日志</h2>\
+         <p class=\"muted\">{SYSLOG} 最后 {LOG_LINES} 行。\
+         ⚠️ **不分服务** —— 哪个服务刷屏，这一屏就全是它。</p>\
+         {}</div>",
+        render_log_fragment()
+    );
+    page_shell(Mode::Log, &body)
 }
 
 pub(crate) fn render_log_fragment() -> String {

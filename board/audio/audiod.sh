@@ -142,7 +142,12 @@ while :; do
     #    ⚠️ 而日志里那句「arecord 起不来（声卡不在？）」把原因**归到了声卡上** ——
     #       实际声卡好好的（手工 `arecord` 一次就成）。**报错把人带偏**，这条线第 4 次了。
     #    ✅ 用 `timeout` 拿小数时长（它收小数 ✓）；⚠️ 它超时会返回 **124**，那**不是失败** ✓
-    timeout "$ON" arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw 2>/dev/null > "$RAW"
+    # ⚠️⚠️ **把 arecord 的原话留下来** —— 别 `2>/dev/null` 扔掉它再**猜**一个原因 ✗
+    #    🧪 2026-12-04：原来写的是「arecord 起不来（**声卡不在？**）」——
+    #       而真因是**它自己的参数非法**（`-d 0.2`）✗，声卡好好的。
+    #    ⭐ **报错只许说【知道的事实】**：返回码 + 工具自己那句原话。
+    #       猜一个原因 → 把看日志的人带到另一个方向去（这条线第 4 次栽在同一形状上）。
+    AERR=$(timeout "$ON" arecord -D "$DEV" -f S16_LE -r "$RATE" -c 2 -t raw 2>&1 > "$RAW")
     rc=$?
     if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
         line="$(level_of "$RAW")"
@@ -153,12 +158,13 @@ while :; do
             # ⭐ **一个样本都没读到** → **不写电平**。
             #    宁可让页面说「未接入」，也不写一个**编出来的静默读数**（-99 dBFS 看着像真的）。
             #    🧪 这条是 2026-12-02 抓空转时顺带修的（原来每轮都往 level.txt 写 n=0）。
-            echo "arecord 没出数据（声卡不在？）"
+            echo "arecord 跑了但一个样本都没出（rc=$rc）—— 不写电平（宁可说没有，也不编一个静默读数）"
             status "state=idle ok=0 error=no-samples"
         fi
         rm -f "$RAW"
     else
-        echo "arecord 起不来（声卡不在？）"
+        echo "arecord 返回 rc=$rc：${AERR:-（它没说话）}"
+        echo "  命令行：arecord -D $DEV -f S16_LE -r $RATE -c 2 -t raw  （时长 ${ON}s 由 timeout 给）"
         status "state=idle ok=0 error=arecord-failed"
     fi
 

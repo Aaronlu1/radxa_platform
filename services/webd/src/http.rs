@@ -105,7 +105,13 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_debug_cards(group);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
+        // ⭐ **日志页**：`/log` 给**整页**、`/api/log` 给**片段**（`Mode::Log` 拿它刷 `#live`）。
+        //    ⚠️ 两者**必须是两条路由** —— 一条路由既当页又当片段会打架 ✗
         "/log" => {
+            let body = render_log_page();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
+        "/api/log" => {
             let body = render_log_fragment();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }

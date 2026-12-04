@@ -108,13 +108,13 @@ write_dropin() { # $1=目标文件  $2=来源说明（写进文件头）  $3=环
 
 DESC="$(scen_get desc)"
 SERVICES="$(scen_get services)"
-BINS="$(scen_get bins)"
+BINS="$(scen_get tools)"
 # ⭐⭐ 场景写的是 **角色名**（`modules = audio head-imu`），
 #    这里把它**展开成型号** —— `角色 → 型号` 的表在 machine.conf（`kernel.module.<角色>`）。
 #    ⚠️ 为什么要这层：场景**不该知道型号**（型号属这台机器，见 board/README 〇）；
 #       而"全都加载"也不行（最小卡会白带 .ko ✗ 低功耗）。
 MODULES=""
-for _role in $(scen_get modules); do
+for _role in $(scen_get kernel_modules); do
     _m="$(mach_get "kernel.module.$_role")"
     [ -n "$_m" ] || { echo "❌ 场景 $NAME 要模块角色「$_role」，但 machine.conf 里没有 kernel.module.$_role" >&2
                       echo "   → ⛔ 不去猜它是什么型号。要么改场景，要么在 machine.conf 里加一行映射。" >&2

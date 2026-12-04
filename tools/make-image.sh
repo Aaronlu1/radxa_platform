@@ -17,7 +17,7 @@
 #   ⚠️ 这些【都不能在宿主机上编】：
 #      servoprobe / webd           → 宿主机交叉编译（本脚本不编，自己去编）
 #      snd-soc-tlv320aic3x.ko      → 只能在板上编（要板上的内核头文件）
-#      tofd / tof-demo        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
+#      tofd / tof-probe        → 只能在板上编（要 ST 的 ULD + 板上的 gcc）
 #   对应的构建脚本：board/audio/build-codec.sh · board/tof/deploy.sh ·
 #                   ( cd services/webd && cargo zigbuild … ) · ( cd services/servoprobe && … )
 
@@ -122,7 +122,7 @@ command -v dtc >/dev/null 2>&1 || { echo "❌ 缺 dtc（sudo apt install device-
 for f in snd-soc-tlv320aic3x.ko tofd webd servoprobe robotd; do
     [ -f "$PREBUILT/$f" ] || {
         echo "⚠️  $PREBUILT 里缺 $f" >&2
-        echo "    snd-soc-tlv320aic3x.ko / tofd / tof-demo  只能在板上编：" >&2
+        echo "    snd-soc-tlv320aic3x.ko / tofd / tof-probe  只能在板上编：" >&2
         echo "        sh board/audio/build-codec.sh <板子IP>" >&2
         echo "        sh board/tof/deploy.sh <板子IP>" >&2
         echo "    servoprobe / webd                                宿主机交叉编译：" >&2

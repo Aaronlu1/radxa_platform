@@ -46,13 +46,13 @@ set -e
 cd /tmp/tofbuild
 CFLAGS="-O2 -I. -DTOF_PLATFORM=VL53L5CX_Platform"
 gcc \$CFLAGS vl53l5cx_api.c platform.c shim.c tofd.c -o tofd
-gcc \$CFLAGS vl53l5cx_api.c platform.c shim.c demo.c -o tof-demo
-ls -la tofd tof-demo | sed 's/^/    /'
+gcc \$CFLAGS vl53l5cx_api.c platform.c shim.c demo.c -o tof-probe
+ls -la tofd tof-probe | sed 's/^/    /'
 
 echo
 echo "    --- 装 ---"
 sudo install -m 755 tofd /usr/local/sbin/tofd
-sudo install -m 755 tof-demo /usr/local/bin/tof-demo
+sudo install -m 755 tof-probe /usr/local/bin/tof-probe
 
 # 专用用户（进 i2c 组，够读 /dev/i2c-*）
 if ! id tofd >/dev/null 2>&1; then
@@ -131,13 +131,13 @@ echo "==> 3/4  ⭐ 把编好的二进制取回宿主机"
 #    取回 cache/prebuilt/，make-image.sh 会把它们装进镜像。
 DEST="$(cd "$HERE/../.." && pwd)/cache/prebuilt"
 mkdir -p "$DEST"
-for b in tofd tof-demo; do
-    src="/usr/local/sbin/$b"; [ "$b" = "tof-demo" ] && src="/usr/local/bin/$b"
+for b in tofd tof-probe; do
+    src="/usr/local/sbin/$b"; [ "$b" = "tof-probe" ] && src="/usr/local/bin/$b"
     scp -q -o BatchMode=yes "$USER@$IP:$src" "$DEST/" \
       && printf '    ✅ %s → cache/prebuilt/\n' "$b" \
       || printf '    ❌ %s 取回失败\n' "$b"
 done
-ls -la "$DEST"/tofd "$DEST"/tof-demo 2>/dev/null | awk '{printf "       %-20s %s 字节\n", $9, $5}'
+ls -la "$DEST"/tofd "$DEST"/tof-probe 2>/dev/null | awk '{printf "       %-20s %s 字节\n", $9, $5}'
 
 echo
 echo "==> 4/4  完"

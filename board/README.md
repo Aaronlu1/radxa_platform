@@ -160,12 +160,27 @@ services/<工具>/          ⭐ Cargo 项目（Rust）—— **不在这层**
 `board/scenarios/<名字>.conf`，**五个键**（值按空格分隔）：
 
 ```
-desc       = 一句话（写进包的元数据）
-services   = board/machine.conf 里的**服务名**
-bins       = cache/prebuilt/ 里的**额外可执行文件**（不是服务的那些）
-modules    = 要加载的内核模块
-env.<服务> = ⭐ 本场景对这条服务的**覆盖**（格式同 machine.conf：`K=V K2=V2`）
+desc           = 一句话（写进包的元数据）
+services       = board/machine.conf 里的**systemd 服务名**
+kernel_modules = ⭐ **内核模块的【角色】名**（型号在 machine.conf 的 `kernel.module.<角色>`）
+tools          = cache/prebuilt/ 里的**命令行工具**（不是服务的那些：探针、调试工具）
+env.<服务>     = ⭐ 本场景对这条服务的**覆盖**（格式同 machine.conf：`K=V K2=V2`）
 ```
+
+### ⭐⭐ 名字的判据（**一个不知道这仓库的人，只看名字能不能说出「它是什么」**）
+
+🧪 2026-12-04 用户连着撞了三次，才把它逼出来：
+
+| ⛔ 坏名字 | 坏在哪 | ✅ 改成 |
+|---|---|---|
+| `bus-only` | **减法**：说的是"**少了什么**" | `servo-bus`（哪条总线） |
+| `bins` | **黑话**：不说是什么东西 | `tools`（命令行工具） |
+| `tof-demo` | **说用途不说是什么** —— "demo" 可以是任何东西 | `tof-probe`（探针） |
+| `aic3104-mixer` | **型号**：换颗芯片名字就撒谎 | `audio-mixer`（角色） |
+| `modules` | 和 `services` **会混**（都是"模块/服务"这种笼统词） | `kernel_modules`（**内核**模块） |
+
+⭐ 同一条规矩在 **〇** 已经写过一遍了（**目录名 = 角色，不是型号**）——
+这里只是把它推广到**所有名字**上：**变量名 · 键名 · 场景名 · 服务名 · 二进制名**。
 
 ⭐ `env.<服务>` 写成 `<服务>.service.d/20-scenario.conf`，**盖住**机器那一层（`10-machine.conf`）——
 **看一眼目录就知道谁盖谁**：
@@ -310,7 +325,7 @@ make apply S=servo-bus PRUNE=1         # 真删
 
 | 改什么 | 备注 |
 |---|---|
-| 我们的**二进制**（robotd / webd / servoprobe / tofd / tof-demo …） | 换版本、修 bug |
+| 我们的**二进制**（robotd / webd / servoprobe / tofd / tof-probe …） | 换版本、修 bug |
 | 我们的**脚本**（audiod.sh / camd.sh / audio-mixer.sh） | 同上 |
 | **systemd unit + drop-in + enable** | ⭐ 所以"**加一个新服务**"可以 OTA —— unit/二进制/环境变量/用户声明/udev 规则**全在白名单里** |
 | **内核模块 `.ko`** | ⚠️ **前提：内核版本没变**。变内核 = 要重烧 |

@@ -79,10 +79,26 @@ if [ -z "$IMG" ]; then
     #    当成了漂移，其实那只是"我后来修了 depmod"）。
     BOARD_ID=$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$U@$IP" \
         "sed -n 's/^BUILD_ID=\"\(.*\)\"/\1/p' /etc/radxa-platform-release 2>/dev/null" || true)
-    if [ -n "$BOARD_ID" ]; then
+    # ⚠️⚠️ **光按 commit 挑不够，还得按【场景】挑** —— 🧪 2026-12-04：
+    #    这里原来是 `ls -t …*-${BOARD_ID}*.img | head -1`，
+    #    而 **`full` 和 `servo-bus` 经常是同一个 commit** 组出来的 →
+    #    `ls -t` 拿到的是**最新那张**（这次正好是 servo-bus）
+    #    → 拿"只有 robotd 的最小卡"去比"六服务的完整卡"，
+    #      报出 **21 条"只在板上有"的假漂移**（那些东西本来就**不该**在那张卡里）。
+    #    ⛔ 而"假漂移"比没漂移更糟：它会让人去追一个不存在的问题（同"验的东西不对"那条）。
+    #    场景名从**卡上的场景包元数据**读（`scenario=full`），和文件名里那个词是同一个来源。
+    SCEN=$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$U@$IP" \
+        "sed -n 's/^scenario=//p' /etc/radxa-platform/scenario 2>/dev/null" || true)
+    if [ -n "$BOARD_ID" ] && [ -n "$SCEN" ]; then
+        # shellcheck disable=SC2012
+        IMG=$(ls -t "cache/radxa-zero3w-provisioned-${SCEN}-"*"-${BOARD_ID}"*.img 2>/dev/null | head -1 || true)
+        [ -n "$IMG" ] && echo "（板上那张卡自报 场景=$SCEN commit=$BOARD_ID → 拿它对应的镜像来比）"
+    fi
+    if [ -z "$IMG" ] && [ -n "$BOARD_ID" ]; then
         # shellcheck disable=SC2012
         IMG=$(ls -t "cache/radxa-zero3w-provisioned-"*"-${BOARD_ID}"*.img 2>/dev/null | head -1 || true)
-        [ -n "$IMG" ] && echo "（板上那张卡自报 commit=$BOARD_ID → 拿它对应的镜像来比）"
+        [ -n "$IMG" ] && echo "（⚠️ 认不出板上是哪个【场景】$SCEN → 只按 commit=$BOARD_ID 挑，" \
+            "差异里可能混进「那张卡本来就不带这些」）"
     fi
     if [ -z "$IMG" ]; then
         echo "（⚠️ 认不出板上是哪张卡 —— 退而用 cache/ 里最新那张，差异里可能混进"卡比镜像旧"）"

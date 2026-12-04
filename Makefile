@@ -61,6 +61,7 @@ check:  ## 全部检查（九段）：工具链 · 测试 · 脚本语法 · 可
 	@bad=0; for f in $$(git ls-files '*.sh' '*.c' 2>/dev/null | grep -v '\.c$$'); do \
 	   if head -1 "$$f" | grep -q '^#!.*bash'; then bash -n "$$f" || bad=1; else sh -n "$$f" || bad=1; fi; \
 	 done; [ $$bad = 0 ] && echo "  全部语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
+	@sh tools/check-shell.sh || exit 1
 	@echo
 	@echo "== 可移植性体检（事实【可不可覆盖】）=="
 	@out=$$(sh tools/check-portability.sh 2>&1); rc=$$?; printf %s\n "$$out" | tail -12; exit $$rc
@@ -123,10 +124,17 @@ prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会�
 	@echo "  （清单从 workspace 成员反推 —— 加一个应用不用回来改这里）"
 
 drift:  ## ⭐ 漂移检查：**板上有什么是镜像里没有的**（⚠️ 刚烧完、没动过时跑最准）
-	@sh tools/drift.sh $(IMG)
+# ⚠️⚠️ **`bash` 不是 `sh`** —— 🧪 2026-12-04：这里原来写的是 `sh tools/drift.sh`，
+#    而这个脚本头一行是 `#!/bin/bash`（里面用了 `<(...)` 进程替换）→
+#    **dash 解析到那个 `(` 就报 `Syntax error: "(" unexpected`** → `make drift` 根本跑不起来。
+#    ⭐ 而"脚本语法"那段判据**抓不到**：它是**按 shebang 分派**的（声明 bash 就用 `bash -n`）
+#      → 两件事各自都合法，**合起来是坏的**。⇒ 新增 `tools/check-shell.sh` 专盯这个。
+	@bash tools/drift.sh $(IMG)
 
 check-image:  ## 核一张组好的镜像（sha256 + 挂起来看里面有什么）
-	@sh tools/check-image.sh $(IMG)
+# ⚠️ 同上：这个脚本也是 `#!/bin/bash`（现在是靠"没用上 bash 独有的东西"侥幸跑得动）——
+#    **别等它哪天用到 `<( )` 再炸**，直接按 shebang 用 bash。
+	@bash tools/check-image.sh $(IMG)
 
 deploy: deploy-robotd deploy-webd deploy-camd deploy-audio verify  ## 部署全部并核验
 	@echo "✅ 全部部署完（tofd 只能在板上编，见 board/tof/deploy.sh）"

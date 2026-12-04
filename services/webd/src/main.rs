@@ -13,7 +13,10 @@ use std::fs;
 // ⭐ **模型和判据都在 `robot-core` 里** —— 这一层只负责"取文件 + 渲染"。
 //    ⚠️ 契约的**产出**和**解析**现在住在一起（`robot_core::panel`），
 //       所以不可能再出现"产出侧和解析侧悄悄漂开"。
-use robot_core::judge::{accel_verdict, camera_verdict, gyro_verdict, tof_cell_valid, CAM_FLAT_VAR};
+// ⚠️ `camera_verdict` 从这一串里**去掉了**：摄像头的判据现在住在 `body.rs::cam_verdict`
+//    （它要报"哪一步失败 + 多大的方差"，比 core 里那个通用版多几档）——
+//    ⭐ 常量 `CAM_FLAT_VAR` 仍然从 core 来（**阈值只有一处定义** ✓），死的只是那个函数名。
+use robot_core::judge::{accel_verdict, gyro_verdict, tof_cell_valid, CAM_FLAT_VAR};
 use robot_core::panel::{group_state, parse as contract_parse, Action, Body, Group, Panel, Row};
 use robot_core::{ImuReading, State};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};

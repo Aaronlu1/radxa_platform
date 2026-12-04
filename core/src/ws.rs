@@ -90,9 +90,9 @@ impl Frame {
             }
         }
     }
-    fn is_control(&self) -> bool {
-        matches!(self, Frame::Close(..) | Frame::Ping(_) | Frame::Pong(_))
-    }
+    // ⚠️ 这里原来有个 `fn is_control(&self)`（判 Close/Ping/Pong）—— **2026-12-04 删了**：
+    //    **一次都没被调用过**（解码那边判的是 `opcode & 0x08`，见下面的 `Decoder`）。
+    //    ⛔ 一个没人用的"判据"比没有更坏：它看着像在管事，其实什么都没管。
 }
 
 /// **服务端 → 客户端**：编码一个帧。⚠️ **不带掩码**（RFC：服务端不许加掩码）。

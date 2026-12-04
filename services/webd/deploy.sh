@@ -33,7 +33,7 @@ UNIT=/tmp/webd.service
 echo "==> 1/5  装二进制 → /usr/local/bin/webd"
 sudo install -m 755 "$BIN" /usr/local/bin/webd
 
-echo "==> 2/5  建专用用户 webd（进 adm 组，够读 /var/log/syslog）"
+echo "==> 2/5  建专用用户 webd（进 adm 组，够读 /run/log/syslog）"
 if ! id webd >/dev/null 2>&1; then
     sudo useradd --system --no-create-home --shell /usr/sbin/nologin webd
 fi

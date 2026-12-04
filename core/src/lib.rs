@@ -18,6 +18,7 @@
 
 pub mod control;
 pub mod judge;
+pub mod links;
 pub mod logline;
 pub mod panel;
 pub mod pm;

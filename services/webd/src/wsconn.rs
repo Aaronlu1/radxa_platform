@@ -49,16 +49,21 @@ pub(crate) fn serve(mut s: TcpStream, key: &str) -> std::io::Result<()> {
     s.set_read_timeout(Some(READ_TICK))?;
 
     // ⭐ `carrier` 报的是**这条连接从哪个网卡进来的** ——
-    //    将来 WiFi 和 USB gadget 两张网卡并存时，一眼能看出走的是哪条。
+    //    WiFi 和 USB gadget 两张网卡并存时，一眼能看出走的是哪条。
+    //
+    // ⭐ 判定靠**传输层清单**（`WEBD_LINKS` → `core::links::which`）：
+    //    连接的本端地址 == 清单里某条链路的地址 ⟺ 就是从那张网卡进来的 ✓
+    //    🧪 原来这里写死 `addr.starts_with("10.55.0.")` —— **机器事实住在服务层**
+    //       （换个网段就判错，而判错的症状是"报告一条根本没走过的链路"，最误导）。
+    // ⚠️ 清单里没有这条地址 → 报 `?`（**如实说"不知道"**）。
+    //    ⛔ 不就近猜一个 —— 同日志准则 ③：只许说知道的事实。
+    //    （真的地址紧跟在后面的 `addr=` 里，要查有的是线索 ✓）
     let (laddr, _) = (s.local_addr(), ());
-    let addr = laddr
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "?".into());
-    let carrier = if addr.starts_with("10.55.0.") {
-        "usb" // ⚠️ 这个网段是 USB gadget 那个（约定，见 board/ota/… 和 04-实测数字）
-    } else {
-        "wifi"
-    };
+    let addr = laddr.map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
+    let ls = links();
+    let carrier = robot_core::links::which(&ls, &addr)
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| "?".into());
     write_frame(&mut s, &Frame::Text(format!(
         "hello v=1 carrier={carrier} addr={addr}"
     )))?;

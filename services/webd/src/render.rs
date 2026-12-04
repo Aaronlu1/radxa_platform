@@ -8,26 +8,60 @@ use crate::*;
 // ── 渲染器 ──────────────────────────────────────────────────────
 /// ⚠️ CSS 用 const + push_str 拼，**不用 format!** —— CSS 里 `{}` 太多，
 ///    走 format! 就得把每个大括号写成 `{{ }}`，改一次错一次。
+/// ⭐ **平台上的硬件主控**（板子）—— 现在只有一块；以后加更多就往上加。
+///    指示灯标出**当前正在跑的这一块** ✓（"当前用的是它"，而不是再写一句"正常"）
+pub(crate) struct Board {
+    pub name: &'static str,
+    pub active: bool,
+}
+pub(crate) const BOARDS: &[Board] = &[Board { name: "Radxa Zero 3w", active: true }];
+
+/// ⭐ **Logo**：内联 SVG —— ⛔ **不引外部资源**（这个页面永远是"一个 HTML ✓"，
+///    而且板子上不一定有网）。画的是一块**带引脚的板子**：一眼看出"这是硬件平台"。
+pub(crate) const LOGO: &str = r##"<svg class="logo" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" stroke="#3ddc84" stroke-width="1.6"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="#3ddc84" opacity=".85"/><g stroke="#98a2b3" stroke-width="1.3" stroke-linecap="round"><path d="M9 2.6v2M12 2.6v2M15 2.6v2M9 19.4v2M12 19.4v2M15 19.4v2M2.6 9h2M2.6 12h2M2.6 15h2M19.4 9h2M19.4 12h2M19.4 15h2"/></g></svg>"##;
+
 pub(crate) const CSS: &str = r#"
 :root{color-scheme:dark;
- --plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
+ --plane:#0a0c10;--surface:#161a21;--ink:#eef1f5;--ink2:#98a2b3;
  --border:rgba(255,255,255,.10);
- --good:#0aac23;--warning:#fbb315;--serious:#f18a59;--critical:#dc3c3d;}
+ --good:#3ddc84;--warning:#fbb315;--serious:#f18a59;--critical:#ef4b4b;}
 *{box-sizing:border-box}
-body{margin:0;background:var(--plane);color:var(--ink);
+body{margin:0;color:var(--ink);
+ /* ⭐ 背景不再是一块死黑：两团很淡的光晕，看得出"这是块板子的控制台" */
+ background:
+   radial-gradient(1100px 520px at 12% -12%, #16202e 0%, transparent 62%),
+   radial-gradient(900px 460px at 92% -6%, #1d1a2c 0%, transparent 58%),
+   var(--plane);
+ background-attachment:fixed;
  font:13px/1.45 system-ui,-apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif;}
-.wrap{max-width:1180px;margin:0 auto;padding:14px 14px 30px}
-header{display:flex;align-items:baseline;gap:10px;margin-bottom:12px;flex-wrap:wrap}
-h1{font-size:14px;margin:0;font-weight:600}
+.wrap{max-width:1180px;margin:0 auto;padding:14px 14px 34px}
+/* ⭐ 品牌区：Logo + 主名（**主名是这个平台**，不是某块板子） */
+header{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:9px}
+.logo{width:24px;height:24px;flex:none;display:block}
+h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
+/* ⭐ 副标题 = **硬件主控**（以后会有更多块）—— ⭐ 指示灯标出**当前正在跑的那块** */
+.boards{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.boards .b{display:flex;align-items:center;gap:6px;color:var(--ink2);font-size:11.5px}
+.boards .b.on{color:var(--ink)}
+.live{width:7px;height:7px;border-radius:50%;background:#4a5568;flex:none}
+.live.on{background:var(--good);box-shadow:0 0 7px var(--good)}
 .sub{color:var(--ink2);font-size:11px}
 .spacer{flex:1}
+/* ⭐ 传输层那一排（`/ws-test`）—— 形状同调试子菜单：**选中的那条亮着** */
+.links a.lk{display:inline-block;margin-right:4px;padding:3px 9px;font-size:11.5px;
+ border:1px solid var(--border);border-radius:7px;background:var(--surface);
+ color:var(--ink2);text-decoration:none}
+.links a.lk:hover{border-color:#519ced}
+.links a.lk.on{color:var(--ink);border-color:#519ced}
 .tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
 .tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
 .tabs a.on{background:var(--surface);color:var(--ink)}
 .rate{color:var(--ink2);font-size:11px}
 .rate select{background:var(--surface);color:var(--ink);border:1px solid var(--border);
  border-radius:6px;padding:3px 5px;font-size:11px;font-family:inherit}
-/* 状态：色 + 图标 + 文字，三重编码 */
+/* 状态：色 + 图标 + 文字（⚠️ **好状态那个字不印出来** —— 见 `state_word`）。
+   `.wstate` 那一列**留着宽度**：坏状态的字一出现，位置才不跳。 */
 .dot{display:inline-flex;justify-content:center;width:13px;font-size:12px}
 .good{color:var(--good)}.warning{color:var(--warning)}
 .serious{color:var(--serious)}.critical{color:var(--critical)}
@@ -42,8 +76,8 @@ h1{font-size:14px;margin:0;font-weight:600}
 .wstate{font-size:11px}
 .wval{text-align:right;font-variant-numeric:tabular-nums}
 /* ── 调试模式的子菜单 ──
-   ⭐ 每组带一个状态点 + 文字：**只看得到选中那组时，别组的问题必须还能看见**，
-      否则"更清晰"就变成了"看不见"。 */
+   ⭐ 每组带一个状态点（+ 出问题时那个词）：**只看得到选中那组时，
+      别组的问题必须还能看见**，否则"更清晰"就变成了"看不见"。 */
 .subtabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px}
 .subtabs a{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;
  border:1px solid var(--border);border-radius:8px;background:var(--surface);
@@ -199,6 +233,19 @@ pub(crate) const JS: &str = r#"
 pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     let host = html_escape(&read_trim("/etc/hostname"));
     let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
+    // ⭐ **副标题 = 硬件主控**：以后会有更多块 —— 加一块就往上加一行 ✓
+    //    指示灯标出**当前正在跑的这一块** ✓（"当前用的是它"，而不是再写一句"正常"）
+    let boards: String = BOARDS
+        .iter()
+        .map(|b| {
+            format!(
+                "<span class=\"b{on}\"><span class=\"live{on}\"></span>{name}</span>",
+                on = if b.active { " on" } else { "" },
+                name = html_escape(b.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
     // ⚠️ `Static` 的 api 是**空串** —— 下面会**整个省掉 `data-api` 属性**
     //    （不能写成 `data-api=""`：那是个"有值但为空"的属性，JS 那边判不出来）。
     let (w_on, d_on, api) = match mode {
@@ -216,8 +263,11 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     h.push_str("<!doctype html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\n");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
     // ⚠️ 这里【故意没有】meta refresh —— 整页刷新已经换掉了，见 JS 那段注释
+    // ⭐ 标签页/收藏夹那一栏也换成**平台名**（那是"这个网页叫什么"最显眼的一处）——
+    //    ⚠️ 后面仍跟着 hostname：**多块板子各开一个标签时，得能分得清谁是谁**。
     h.push_str(&format!(
-        "<title>webd · {host}</title>\n<style>{CSS}</style></head><body><div class=\"wrap\">\n"
+        "<title>Linux Develop Platform · {host}</title>\n\
+         <style>{CSS}</style></head><body><div class=\"wrap\">\n"
     ));
     // ⚠️ "刷新"那个下拉在**不自刷新的页上要藏掉** —— 一个点了没用的控件比没有更糟
     //    （和 `08-界面与面板` 那条同源：**忙时按钮变灰，不隐藏；但一个永远无效的控件不该在**）。
@@ -231,9 +281,13 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
             .to_string()
     };
     h.push_str(&format!(
-        "<header><h1>webd</h1><span class=\"sub\">{host} · {kern}</span>\
-         <span class=\"spacer\"></span>{rate_ctl}\
-         <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav></header>\n"
+        "<header>\
+           <span class=\"brand\">{LOGO}<h1>Linux Develop Platform</h1></span>\
+           <span class=\"boards\">{boards}</span>\
+           <span class=\"sub\">{kern}</span>\
+           <span class=\"spacer\"></span>{rate_ctl}\
+           <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav>\
+         </header>\n"
     ));
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
     //    （`Static` 模式下连 `data-api` 都没有 → 这一块**谁都不动它**）
@@ -254,6 +308,23 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     h
 }
 
+/// ⭐ **状态词的呈现** —— **好状态不写字**。
+///
+/// 用户 2026-12-04：*"有了指示灯，就不要有正常这样的字样，避免重复，要保持页面精简"*。
+///    → 好状态是"**没什么可报的**"：指示灯（图标 + 颜色）本身就是那个字 ✓
+/// ⚠️ **但坏状态照写** —— 那会儿字是**信息**（"注意/异常/故障"是三件不同的事），
+///    不是重复；而且**字一出现本身就是警报**（一整列干净的行里冒出一个红字，
+///    眼睛自己会停在那儿 —— 这比每行都印个字更好用）。
+/// ⛔ **词一个字都没丢：始终进 `title=`** —— 悬停看得到、屏幕阅读器读得到 ✓
+///    （三重编码里"文字"那一重从"印在脸上"改成"随叫随到"；
+///      **色盲那一重本来就不靠文字，靠图标形状**：● / ▲ / ■ 三个形状就不同 ✓）
+///    ⚠️ 唯一的代价：**打印出来**只剩形状和颜色（悬停没了）。
+fn state_word(st: State) -> (String, &'static str) {
+    let w = st.text();
+    let shown = if st == State::Good { "" } else { w };
+    (format!(" title=\"{w}\""), shown)
+}
+
 /// **工作模式**：每模块一行，一屏看完 —— 只回答"这台机器现在正不正常"。
 pub(crate) fn render_work() -> String {
     page_shell(Mode::Work, &render_work_rows())
@@ -264,19 +335,19 @@ pub(crate) fn render_work_rows() -> String {
     let panels = build_panels();
     let mut rows = String::new();
     for p in &panels {
+        let (s_title, s_word) = state_word(p.state);
         rows.push_str(&format!(
             "<div class=\"wrow\">\
                <span class=\"dot {cls}\">{ic}</span>\
                <span class=\"wname\">{title}</span>\
                <span class=\"wbus\">{bus}</span>\
-               <span class=\"wstate {cls}\">{stext}</span>\
+               <span class=\"wstate {cls}\"{s_title}>{s_word}</span>\
                <span class=\"wval\">{val}</span>\
              </div>",
             cls = p.state.cls(),
             ic = p.state.icon(),
             title = html_escape(&p.title),
             bus = p.bus,
-            stext = p.state.text(),
             val = html_escape(&p.summary),
         ));
     }
@@ -297,6 +368,7 @@ pub(crate) fn render_subtabs(panels: &[Panel], cur: Group) -> String {
     for g in Group::ALL {
         let st = group_state(panels, g);
         let on = if g == cur { " class=\"on\"" } else { "" };
+        let (s_title, s_word) = state_word(st);
         // 这一组下面出现过哪些总线（去重、保持出现顺序）
         let mut buses: Vec<&str> = Vec::new();
         for p in panels.iter().filter(|p| p.group == g) {
@@ -312,12 +384,11 @@ pub(crate) fn render_subtabs(panels: &[Panel], cur: Group) -> String {
         s.push_str(&format!(
             "<a{on} href=\"/debug?g={key}\" data-api=\"/api/debug?g={key}\" onclick=\"return tab(this)\">\
              <span class=\"dot {cls}\">{ic}</span>{title}\
-             <span class=\"sstate {cls}\">{stext}</span></a>",
+             <span class=\"sstate {cls}\"{s_title}>{s_word}</span></a>",
             key = g.key(),
             cls = st.cls(),
             ic = st.icon(),
             title = title,
-            stext = st.text(),
         ));
     }
     s.push_str("</nav>");
@@ -327,8 +398,11 @@ pub(crate) fn render_subtabs(panels: &[Panel], cur: Group) -> String {
 /// **调试模式**：卡片 + 原始值 + 判据 + 动作 —— 独立测任何一个模块。
 /// `g` 是当前选中的子菜单：**只渲染那一组**（也意味着别组的数据不刷新）。
 pub(crate) fn render_debug(g: Group) -> String {
+    // ⚠️ 这里原来印的是 `/var/log/syslog` —— **路径改名（内存那份）之后漏改的**：
+    //    2026-12-04 起活的那份在 `/run/log/syslog`（默认不写 SD，见 `machine.conf`）。
+    //    ⭐ 用常量 `SYSLOG` 拼，**别手抄路径** —— 抄一次就有一处会过期。
     let log = format!(
-        "<details><summary>日志 · /var/log/syslog 最后 {LOG_LINES} 行（点开）</summary>\
+        "<details><summary>日志 · {SYSLOG} 最后 {LOG_LINES} 行（点开）</summary>\
          <pre>{}</pre></details>",
         html_escape(&log_lines("", "").join("\n"))
     );
@@ -408,12 +482,13 @@ pub(crate) fn render_debug_cards(g: Group) -> String {
             Some(n) => format!("<p class=\"cnote\">{}</p>", html_escape(n)),
             None => String::new(),
         };
+        let (s_title, s_word) = state_word(p.state);
         cards.push_str(&format!(
             "<section class=\"card\">\
                <div class=\"chead\">\
                  <span class=\"dot {cls}\">{ic}</span><b>{title}</b>\
                  <span class=\"chip\">{bus}</span>\
-                 <span class=\"cstate {cls}\">{stext}</span>\
+                 <span class=\"cstate {cls}\"{s_title}>{s_word}</span>\
                </div>\
                <div class=\"rows\">{rows}</div>{body}{acts}{note}\
              </section>\n",
@@ -421,7 +496,6 @@ pub(crate) fn render_debug_cards(g: Group) -> String {
             ic = p.state.icon(),
             title = html_escape(&p.title),
             bus = p.bus,
-            stext = p.state.text(),
         ));
     }
     // ⚠️ 这里**只返回卡片**，不套 page_shell —— 它是给局部刷新用的片段。
@@ -520,10 +594,9 @@ pub(crate) fn log_lines(u: &str, m: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn render_log_fragment() -> String {
-    render_log_fragment_f("", "")
-}
-
+/// 日志页那一块（`/api/log` 换的就是它）。
+/// ⚠️ 只有这一个入口 —— 原来还有个不带参数的 `render_log_fragment()`，
+///    **一次都没被调用过**（路由那条一直走的是带 `u`/`m` 的）→ 2026-12-04 删了。
 pub(crate) fn render_log_fragment_f(u: &str, m: &str) -> String {
     let body = log_lines(u, m).join("\n");
     format!("<pre class=\"log\">{}</pre>", html_escape(&body))

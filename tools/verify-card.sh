@@ -31,9 +31,32 @@ if [ -f /etc/radxa-platform-release ]; then
     kv "commit" "${BUILD_ID:-?}$( [ "${BUILD_DIRTY:-}" = yes ] && echo ' ⚠️ 脏 —— 这张卡不可复现')"
     kv "构建于" "${BUILD_DATE:-?}"
     kv "基镜像" "${BASE_IMAGE:-?}"
+    # ⚠️⚠️ 那三行 `BIN_*` 记的是【组镜像那一刻】的账 —— **而 OTA 会换掉这些二进制**
+    #     （场景包不在白名单里含版本戳 → 戳**不会**跟着变）。
+    #     🧪 2026-12-04 真撞上：卡上 `webd` 早就是 `6dbcbde4…`（OTA 换过），
+    #        戳里还写着 `56756ee0…` —— **照戳读会以为这张卡还是老的**，
+    #        而那正是这个戳当初被做出来**要防**的那类误解。
+    #  ⇒ 判据跟上真相优先级（同 cmemory/00）：**实时系统 > 配置文件** ——
+    #     盘上那个文件在，就**现算一遍**跟戳对一眼；不一样也是**如实说**，不算错。
     for b in robotd servoprobe webd; do
-        var="BIN_$b"; v="${!var}"
-        [ -n "$v" ] && kv "$b" "$v"
+        var="BIN_$b"; rec=$(printf '%s' "${!var}" | cut -d' ' -f1)
+        p="/usr/local/bin/$b"; [ -f "$p" ] || p="/usr/local/sbin/$b"
+        if [ ! -f "$p" ]; then
+            [ -n "$rec" ] && kv "$b" "$rec  ⚠️ **文件不在**（戳里有、盘上没有）"
+            continue
+        fi
+        # ⚠️ 戳里记的是**前 12 位**，所以要**按它的长度截**再比 ——
+        #    🧪 我第一版拿现算的 16 位去比戳里的 12 位 → **永远"不一样"**
+        #      （而打印出来两边**看着一模一样**，只有人会看出不对）。
+        full=$(sha256sum "$p" 2>/dev/null | cut -d' ' -f1)
+        short=$(printf '%s' "$full" | cut -c1-16)
+        if [ -z "$rec" ]; then
+            kv "$b" "$short   （戳里没记 —— 现算的）"
+        elif [ "$(printf '%s' "$full" | cut -c1-${#rec})" = "$rec" ]; then
+            kv "$b" "$rec   ✓ 和戳一致"
+        else
+            kv "$b" "$short   ⚠️ **和戳不一样** → 这台被 **OTA** 换过（戳记的仍是 $rec）"
+        fi
     done
     [ "${BUILD_DIRTY:-}" = yes ] && no "这张卡是【脏工作区】编出来的 —— 同一个 commit 编不出它"
 else

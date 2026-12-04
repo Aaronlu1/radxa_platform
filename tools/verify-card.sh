@@ -56,7 +56,25 @@ hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
 #   不能就**用效果反证**：数据在动 ⇒ 确实有人在读；再加上 `Bus::open` 那把**独占锁**
 #   （机制，不是约定），主人只可能有一个。
 if sudo -n true 2>/dev/null; then
-    users=$(sudo fuser -v /dev/ttyS2 2>/dev/null | awk 'NR>1{print $1}' | sort -u | tr '\n' ' ')
+    # ⚠️⚠️ **两个坑叠在一起，这条判据原来是"永远报错"的**（🧪 2026-12-04 抓到）：
+    #   ① `fuser -v` 的**那张表是打到 `stderr` 的**（psmisc 的约定）——
+    #      原文写 `2>/dev/null`，等于**把要解析的东西自己扔了** → 永远走到"没人占"那一支。
+    #      （另外两处调用 —— `deploy-robotd.sh` / `deploy-servoprobe.sh` —— 写的都是 `2>&1`，
+    #       只有这里漏了。）
+    #   ② 表里**设备名只在第一行出现**，持有者不在固定那一列：
+    #        <表头>            USER     PID ACCESS COMMAND
+    #        /dev/ttyS2:       robotd   50422 F.... robotd      ← 第 1 列是设备名，名字在**第 2 列**
+    #                          k        5678  F.... other       ← 续行第 1 列是空的，名字在**第 1 列**
+    #      原文取 `$1` → 拿到 `/dev/ttyS2:` → 就算不扔 stderr，也会走到"不止一个"那一支。
+    #    ⇒ 症状：同一份输出里第 2 节说"没人占"、第 3 节说"ts 在走" —— **自相矛盾**，
+    #      而脚本自己的注释里就写着"一条自相矛盾的判据，比没有判据更糟"。
+    # ⭐ 所以按**行首是不是设备名**分两种取法（这样"多个人持有"时也拿得到**用户名**，
+    #    而那一支正是这条判据存在的理由）。
+    users=$(sudo fuser -v /dev/ttyS2 2>&1 | awk '
+        NR == 1        { next }              # 表头
+        /^\/dev\//     { print $2; next }   # 第一行：设备名占了第 1 列
+        NF             { print $1 }         # 续行：第 1 列就是持有者
+    ' | sort -u | tr '\n' ' ')
     case "$users" in
         "robotd ") ok "/dev/ttyS2 上只有 robotd 一个（sudo fuser）" ;;
         "")        no "/dev/ttyS2 没人占 —— 总线守护没在跑？（页面会全空）" ;;

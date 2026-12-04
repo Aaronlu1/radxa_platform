@@ -118,7 +118,7 @@ sudo head -c 120 /run/tofd/frame.txt 2>/dev/null | sed 's/^/    /' || echo "    
 echo
 echo "    --- ⭐ webd 那个用户读得到吗（它要读这个文件画热图）---"
 sudo -u webd head -c 40 /run/tofd/frame.txt >/dev/null 2>&1 \
-  && echo "    ✅ webd 能读" || echo "    ⚠️ webd 读不到（权限）"
+  && echo "    ✅ webd 能读" || echo "    ⚠️ webd 读不到 —— 本脚本不知道原因（权限？文件在不在？），只报告这个事实"
 echo
 echo "    --- tofd 日志 ---"
 sudo journalctl -u tofd -n 8 --no-pager 2>/dev/null | sed 's/^/    /'

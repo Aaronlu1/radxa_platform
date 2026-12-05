@@ -104,6 +104,11 @@ image:  ## 出卡：make image [S=场景] [OUT=目录]（默认场景 full · �
 	@echo "⭐ 场景：$(if $(S),$(S),full)（现有场景见 make scenarios）"
 	@sudo sh tools/make-image.sh "$(S)" "$(OUT)"
 
+loop:  ## ⭐ 闭环：静态 → 出包 → OTA(先干跑) → 真机 → 时序判据（make loop [S=场景] [SPEC=判据]）
+# ⚠️ 它**不建镜像**（那要 20 分钟）；OTA 走的是**场景包**（秒级）⇒ 一会儿就能跑完一圈
+# ⭐ **第一个失败就停**，退出码 = 那一步的 —— 这是给 AI/CI 用的入口（见 docs/闭环流程-方案.md）
+	@sh tools/loop.sh $(if $(S),$(S),full) $(SPEC)
+
 scenarios:  ## 列出所有场景（board/scenarios/*.conf）
 	@sh tools/make-scenario.sh --list
 

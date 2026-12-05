@@ -22,6 +22,7 @@ import html
 import io
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -92,6 +93,30 @@ def ws(msgs, want_binary=False):
     finally:
         c.close()
     return texts, bytes(blob)
+
+
+def bind_addr(what):
+    """⭐ 该绑到哪张网卡上。
+
+    ⚠️ **默认不能只绑 `127.0.0.1`**：面板跑在 **WSL 里**，而 WSL2 的
+    "localhost 转发"对**只监听环回**的服务**不一定管用** ⇒ 你在 Windows 浏览器里
+    会打不开 ✗（🧪 2026-12-05 就是这个症状）。
+
+    ⇒ 默认绑**本机那张非环回的网卡**（WSL 的 eth0）：
+      · ✅ Windows 侧能用 `http://<这个 IP>:8099/` 打开
+      · ✅ 局域网里的别人**打不到**（WSL2 在 NAT 后面）—— 这正是我们要的暴露面
+    """
+    if what != "auto":
+        return what
+    try:
+        # ⚠️ 不发包：只是让内核**选一条路由**，然后问"我这条用的哪个源地址"
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "0.0.0.0"
 
 
 def to_win_path(p):
@@ -259,6 +284,8 @@ def main():
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, default=8080, help="板子上 webd 的端口")
     ap.add_argument("--listen", type=int, default=8099, help="本机面板的端口")
+    ap.add_argument("--bind", default="auto",
+                    help="绑到哪张网卡（默认 auto = 本机非环回那张 ⇒ Windows 侧能开、局域网打不到）")
     ap.add_argument("--dir", default=os.path.expanduser("~/traces"))
     ap.add_argument("--timeout", type=int, default=10)
     ap.add_argument("--spec", default="", help="判据文件（给了就顺手断言）")
@@ -271,9 +298,10 @@ def main():
     ap.add_argument("--no-open", action="store_true", help="取回后别自动打开波形")
     a = ap.parse_args()
     globals()["CFG"].__dict__.update(vars(a), log=[])
-    print(f"  trace-view 起来了：http://127.0.0.1:{a.listen}/   （板子 {a.host}）", flush=True)
-    print(f"  输出目录 {a.dir} · 只监听本机 · Ctrl-C 退出", flush=True)
-    HTTPServer(("127.0.0.1", a.listen), H).serve_forever()
+    ip = bind_addr(a.bind)
+    print(f"  trace-view 起来了：http://{ip}:{a.listen}/   （板子 {a.host}）", flush=True)
+    print(f"  输出目录 {a.dir} · 绑在 {ip}（Windows 侧能开 · 局域网打不到）", flush=True)
+    HTTPServer((ip, a.listen), H).serve_forever()
 
 
 if __name__ == "__main__":

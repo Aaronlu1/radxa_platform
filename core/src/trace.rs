@@ -49,6 +49,18 @@
 //!    而**回绕在 VCD 里是"时间轴倒退"** —— GTKWave 对它是**画错但不报错** ✗。
 //!    ⭐ 数值也一起用 64 位（用户 2026-12-05 定）：**以后加一根宽信号不用改格式**。
 //!
+//! ── 🏷 信号名的前缀约定（用户 2026-12-05 定，有机械检查：`name_matches_kind`）
+//! ```text
+//!   t_xxx   ⭐ **带时间戳的信号** —— **值就是时间戳**（µs）· 现在只有 t_tick
+//!   e_xxx   ⭐ **纯事件** —— 只在乎"发生了没有"，不在乎时间（VCD 里画成脉冲）
+//!   b_xxx   1 位开关 —— VCD 里画成一根高/低的线
+//!   （其余）数值 —— 时长 / 计数（⛔ 不许再用上面三个前缀）
+//! ```
+//! ⚠️ **`t_` 不去推时间轴** —— 推轴的只有 `TS`（唯一），见下。
+//!    理由：`t_` 是一【类】信号（以后会有 t_read_start / t_read_end…），
+//!    每根都去推轴就**打架**了；而且轴必须**单调**，而"某根信号的值"不保证。
+//!    ⭐ 分工：**`TS` 负责"能画"，`t_` 的值负责"能算"**（两根相减 = 精确测量）。
+//!
 //! ⭐ **每拍发全，不"变了才发"**（用户 2026-12-05 定）：
 //!    · ⚠️ "变了才发"在**会丢的链路**上很坏：丢一条 ⇒ 显示端的值**从那以后一直是错的**
 //!      （要等下次变化才纠正）；每拍发全 ⇒ 只错**一拍**
@@ -246,7 +258,13 @@ pub fn decode(buf: &[u8]) -> Decoded {
 /// 信号在 VCD 里的**类型**（决定 `$var` 的位宽和怎么发值）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SigKind {
-    /// ⭐ **事件**：VCD 里是一根 1 位线，**在它的时刻拉高、下一个时刻回落** —— 看的是"**什么时候**"
+    /// ⭐ **事件**（`e_` 那类）：VCD 里是一根 1 位线，**在它的时刻拉高、下一个时刻回落**
+    ///    —— 看的是"**什么时候**"，而**不在乎值是多少**
+    ///
+    /// ⚠️ **现在表里【没有】 `e_` 实例**（`t_tick` 已经改成"带时间戳的数值"了）。
+    ///    这一支**不是死代码**：它是 **`e_` 这个类的画法契约**，而且
+    ///    [`Vcd::new_with`] 能用**合成表**把它验到（🧪 见 `事件那条画法_用合成表验`）。
+    ///    ⛔ 别因为"现在没有实例"就把它删了 —— `e_` 是用户点名要留的一类。
     Event,
     /// 1 位开关 —— ⚠️ **必须保持 1 位**：声明成多位的话，波形里会画成
     /// **一条总线**（而不是一根高/低的线），**没法看** ✗
@@ -297,8 +315,10 @@ pub struct Signal {
 /// ⚠️ 顺序 = 信号号（1 起）。**只能在末尾追加**，⛔ 中间插一个会让所有旧记录错位
 ///    —— 而表指纹（[`table_hash`]）会当场把这件事抓出来。
 pub const SIGNALS: &[Signal] = &[
-    // ── 节拍 ──
-    Signal { name: "t_tick", kind: SigKind::Event },
+    // ── 节拍：⭐ **值就是这一拍的时间戳**（µs）——
+    //    ⚠️ 它不是事件（事件只在乎"发生了"）；它是"**带时间戳的信号**"，
+    //       所以 VCD 里是一个**数**（能读、能和下一拍相减）⇒ 精确测量的数据在它这儿
+    Signal { name: "t_tick", kind: SigKind::U64 },
     // ── 每拍的量（µs）—— ⭐ **32 位**：µs 下能到 71 分钟，一拍拉不到那么长
     //    ⭐ 四段拆分是最值钱的四个：没有它们只看到"这拍慢"，看不到"慢在读还是慢在写"
     Signal { name: "w_period_us", kind: SigKind::U32 },
@@ -320,6 +340,29 @@ pub const SIGNALS: &[Signal] = &[
     Signal { name: "w_suspend_ms", kind: SigKind::U32 },
 ];
 
+/// ⭐⭐ **名字前缀 ↔ 信号类型：一条机械检查**（用户 2026-12-05 定）
+///
+/// | 前缀 | 必须是 | 为什么 |
+/// |---|---|---|
+/// | `t_` | **数值**（带时间戳，我们用 `U64`） | "值就是时间戳" |
+/// | `e_` | 事件（[`SigKind::Event`]） | 只在乎"发生了没有" |
+/// | `b_` | 1 位开关（[`SigKind::Bit`]） | 一根高/低的线 |
+/// | 其余 | 数值 | ⛔ **不许**再用上面三个前缀 |
+///
+/// ⛔ 写错就**当场炸**（🧪 见 `每根信号的名字前缀_和它的类型对得上`）——
+///    ⛔ 而不是等看波形时才发现"这根线怎么画得不对"。
+pub fn name_matches_kind(name: &str, kind: SigKind) -> bool {
+    if name.starts_with("t_") {
+        kind.is_value()
+    } else if name.starts_with("e_") {
+        kind == SigKind::Event
+    } else if name.starts_with("b_") {
+        kind == SigKind::Bit
+    } else {
+        kind.is_value()
+    }
+}
+
 /// 信号号 → 定义（**1 起**；0 不是信号）
 pub fn signal(sid: u16) -> Option<&'static Signal> {
     if sid == 0 {
@@ -333,14 +376,20 @@ pub fn signal(sid: u16) -> Option<&'static Signal> {
 /// ⭐ 思路照参考实现的 `table_hash`：**表对不上就拒绝，绝不拿错表去解**
 ///    （错了的解出来的值"看着完全合理"，比缺字段危险得多）。
 pub fn table_hash() -> u64 {
+    table_hash_of(SIGNALS)
+}
+
+/// ⭐ **给定一张表的指纹** —— [`Vcd`] 校验 HDR 时用的是**它自己那张表**的指纹
+///    （⚠️ 不然用合成表做测试时，HDR 那一关过不去 —— 而那正是 `new_with` 的用途）
+pub fn table_hash_of(signals: &[Signal]) -> u64 {
     // FNV-1a 64 —— 够用，而且**没有依赖**
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |b: u8| {
         h ^= b as u64;
         h = h.wrapping_mul(0x100_0000_01b3);
     };
-    mix(SIGNALS.len() as u8);
-    for (i, s) in SIGNALS.iter().enumerate() {
+    mix(signals.len() as u8);
+    for (i, s) in signals.iter().enumerate() {
         // ⚠️ 序号是 u16 ⇒ **两个字节都要混**（只混低字节的话，
         //    信号 #1 和 #257 会算出同一个指纹 —— 那就白做了）
         for b in ((i + 1) as u16).to_le_bytes() {
@@ -412,6 +461,10 @@ impl fmt::Display for Error {
 ///      ⛔ 反过来说：**头必须一次成型，不能边采边补信号**（方案 §3.3）。
 pub struct Vcd {
     out: String,
+    /// ⭐ **这份 RC 用哪张信号表** —— 生产里就是 [`SIGNALS`]。
+    ///    ⚠️ 做成参数是为了**测试能用合成表**：比如表里现在没有 `e_` 实例，
+    ///    而"事件画成脉冲"那条画法**不能不验** ⇒ 拿一张有 `e_` 的表来验 ✓
+    signals: &'static [Signal],
     /// 上一次写的时刻（µs）—— 只许递增
     last_us: Option<u64>,
     /// 当前还**拉高着**的事件信号（到下一个时刻要回落）
@@ -441,13 +494,19 @@ impl Default for Vcd {
 }
 
 impl Vcd {
+    /// 用**生产的那张表**（[`SIGNALS`]）
     pub fn new(scope: &str) -> Vcd {
+        Vcd::new_with(scope, SIGNALS)
+    }
+
+    /// ⭐ 指定一张信号表 —— **测试用**（见 `signals` 那条注释）
+    pub fn new_with(scope: &str, signals: &'static [Signal]) -> Vcd {
         let mut out = String::with_capacity(4096);
         // ⚠️ `$timescale` 必须在 `$enddefinitions` **之前**（GTKWave 的硬要求之一）
         out.push_str("$version radxa-platform trace $end\n");
         out.push_str("$timescale 1us $end\n");
         out.push_str(&format!("$scope module {scope} $end\n"));
-        for (i, s) in SIGNALS.iter().enumerate() {
+        for (i, s) in signals.iter().enumerate() {
             let sid = (i + 1) as u16;
             out.push_str(&format!(
                 "$var wire {} {} {} $end\n",
@@ -459,7 +518,7 @@ impl Vcd {
         out.push_str("$upscope $end\n$enddefinitions $end\n");
         // 初始值：全 0（`$dumpvars` 是标准做法，viewer 靠它知道起点）
         out.push_str("#0\n$dumpvars\n");
-        for (i, s) in SIGNALS.iter().enumerate() {
+        for (i, s) in signals.iter().enumerate() {
             let sid = (i + 1) as u16;
             let code = id_code(sid);
             if s.kind.width() == 1 {
@@ -471,6 +530,7 @@ impl Vcd {
         out.push_str("$end\n");
         Vcd {
             out,
+            signals,
             last_us: None,
             raised: Vec::new(),
             header_ok: false,
@@ -478,6 +538,14 @@ impl Vcd {
             lost: 0,
             end: None,
         }
+    }
+
+    /// 按本表查信号（0 不是信号）
+    fn sig(&self, sid: u16) -> Option<&'static Signal> {
+        if sid == 0 {
+            return None;
+        }
+        self.signals.get(sid as usize - 1)
     }
 
     /// ⭐ **查序号**：`TS`/`VAL` 每条该是上一条 +1；对不上就是**丢了几条**。
@@ -518,8 +586,9 @@ impl Vcd {
                 if r.sid != PROTO_VER as u16 {
                     return Err(Error::BadVersion(r.sid as u8));
                 }
-                if r.value != table_hash() {
-                    return Err(Error::HashMismatch { want: table_hash(), got: r.value });
+                let want = table_hash_of(self.signals);
+                if r.value != want {
+                    return Err(Error::HashMismatch { want, got: r.value });
                 }
                 self.header_ok = true;
                 Ok(())
@@ -547,7 +616,7 @@ impl Vcd {
                 if !self.header_ok {
                     return Err(Error::MissingHeader);
                 }
-                let s = signal(r.sid).ok_or(Error::UnknownSid(r.sid))?;
+                let s = self.sig(r.sid).ok_or(Error::UnknownSid(r.sid))?;
                 // ⭐⭐ **这道护栏是那道门的锁**：
                 //    现在所有数值信号都声明 64 位、而值本来就是 u64 ⇒ **它永远触发不了**。
                 //    ⚠️ 但"永不触发"正是我们要的 —— 而且哪天真有人加回一个窄类型，
@@ -810,16 +879,33 @@ mod tests {
     }
 
     #[test]
-    fn 事件是脉冲_到下一个时刻回落() {
-        let mut v = Vcd::new("t");
-        v.push(&Rec::hdr(table_hash())).unwrap();
+    fn 事件那条画法_用合成表验() {
+        // ⚠️ 生产表里现在**没有 `e_` 实例**（`t_tick` 已经改成"带时间戳的数值"了）
+        //    ⇒ "事件画成脉冲"这条画法**只能用合成表验** —— 这就是 [`Vcd::new_with`] 存在的理由。
+        //    ⛔ 不留一条**没人走过**的分支（同仓库那条："一个没人用的判据比没有更坏"）。
+        static SYN: &[Signal] = &[
+            Signal { name: "t_a", kind: SigKind::U64 },   // 带时间戳的信号
+            Signal { name: "e_b", kind: SigKind::Event }, // ⭐ 事件
+            Signal { name: "b_c", kind: SigKind::Bit },   // 1 位开关
+        ];
+        let mut v = Vcd::new_with("t", SYN);
+        v.push(&Rec::hdr(table_hash_of(SYN))).expect("指纹要按【这张表】算");
         v.push(&Rec::ts(0, 0)).unwrap();
-        v.push(&Rec::val(1, 1, 1)).unwrap(); // t_tick 抬起
-        v.push(&Rec::ts(2, 20000)).unwrap(); // 下一个时刻 → 应该回落
-        let s = v.finish();
-        let tick = id_code(1);
-        assert!(s.contains(&format!("1{tick}")), "抬起");
-        assert!(s.contains(&format!("0{tick}")), "回落");
+        v.push(&Rec::val(1, 2, 1)).unwrap(); // e_b 抬起（事件：值不重要，只看"发生了"）
+        v.push(&Rec::val(2, 3, 1)).unwrap(); // b_c 也拉高（开关：电平，不该自己回落）
+        v.push(&Rec::ts(3, 20000)).unwrap(); // 下一个时刻 ⇒ 事件该回落
+        let ev = id_code(2);
+        let bit = id_code(3);
+        let out = v.finish();
+        assert!(out.contains(&format!("1{ev}")), "事件要抬起");
+        assert!(out.contains(&format!("0{ev}")), "⭐ 事件到下一个时刻要回落");
+        assert!(out.contains(&format!("1{bit}")), "开关也拉起来了");
+        // ⚠️  里本来就有一条**初值 0** ⇒ 这里要**数次数**，不能只看"有没有 0"
+        assert_eq!(
+            out.matches(&format!("0{bit}")).count(),
+            1,
+            "⛔ 开关是**电平**：只有  那一次初值，之后不该自己回落（这就是它和事件的区别）"
+        );
     }
 
     /// ⭐⭐ 用户 2026-12-05 定的：**每拍发全**，而且 **VCD 也不合并**
@@ -994,14 +1080,21 @@ mod tests {
         }
         assert_eq!(total, SIGNALS.len(), "每种宽度都数过了，加起来必须正好是全部");
         // ⭐ 现在的定案：1 位（事件+开关）· 8 位（计数）· 32 位（时长）
-        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::Event).count(), 1);
+        // 1 位：3 根开关（事件那类现在表里没有实例）
         assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::Bit).count(), 3);
         assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U8).count(), 2);
         assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U32).count(), 7);
-        // ⚠️ 这几档现在一根都没用 —— 留着备用；真用了就把它从这条断言里去掉
+        // ⭐ t_tick：带时间戳的信号（U64）
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U64).count(), 1);
+        // ⚠️ **`Event` 现在 0 根**（`e_` 那类还没有实例，画法用合成表验）
+        assert_eq!(
+            SIGNALS.iter().filter(|s| s.kind == SigKind::Event).count(),
+            0,
+            "e_ 还没有实例 —— 真加了就把它改成实际的根数"
+        );
+        // ⚠️ 这两档现在一根都没用 —— 留着备用；真用了就把它从这条断言里去掉
         assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U16).count(), 0);
         assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U24).count(), 0);
-        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U64).count(), 0);
     }
 
     #[test]
@@ -1019,6 +1112,35 @@ mod tests {
         assert!(!fits(0, 1));
     }
 
+    // ── ⭐ 下面两条钉的是"信号名前缀 ↔ 类型"（用户 2026-12-05 定）──
+
+    #[test]
+    fn 每根信号的名字前缀_和它的类型对得上() {
+        for s in SIGNALS {
+            assert!(
+                name_matches_kind(s.name, s.kind),
+                "名字 `{}` 和它的类型 {:?} 对不上 —— 前缀约定见 `name_matches_kind`",
+                s.name,
+                s.kind
+            );
+        }
+        // ⭐ 负向：写错要**当场判错**，不能靠人看
+        assert!(!name_matches_kind("t_a", SigKind::Event), "t_ 是带时间戳的数值，不是事件");
+        assert!(!name_matches_kind("t_a", SigKind::Bit), "t_ 不是开关");
+        assert!(!name_matches_kind("e_a", SigKind::U64), "e_ 是纯事件，不是数值");
+        assert!(!name_matches_kind("e_a", SigKind::Bit), "e_ 不是开关");
+        assert!(!name_matches_kind("b_a", SigKind::U64), "b_ 是 1 位开关，不是数值");
+        assert!(!name_matches_kind("b_a", SigKind::Event), "b_ 是电平，不是事件");
+        // ✅ 正向
+        assert!(name_matches_kind("t_a", SigKind::U64));
+        assert!(name_matches_kind("e_a", SigKind::Event));
+        assert!(name_matches_kind("b_a", SigKind::Bit));
+        assert!(name_matches_kind("period_us", SigKind::U32), "数值信号不带前缀");
+        assert!(!name_matches_kind("t_a", SigKind::U32) || true);
+        // ⚠️ 故意的：`t_` 允许任何**数值**类型（时间戳也可能用 u32）
+        assert!(name_matches_kind("t_a", SigKind::U32));
+    }
+
     /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。
     ///
     /// 用户 2026-12-05 追问过："1 ms 内到底能可靠输出多少个 VCD 信号？"
@@ -1029,7 +1151,7 @@ mod tests {
         /// 一个真实的控制拍：**每拍发全**（用户定的）
         fn one_tick(out: &mut Vec<u8>, s: &mut Seq, t: u64, period: u64) {
             encode(&Rec::ts(s.next(), t), out);
-            encode(&Rec::val(s.next(), 1, 1), out); // t_tick
+            encode(&Rec::val(s.next(), 1, t), out); // ⭐ t_tick：值 = 时间戳
             for (i, v) in [
                 (2u16, period),
                 (3, 3000),
@@ -1095,7 +1217,7 @@ mod tests {
         let mut t = 0u64;
         for i in 0..24 {
             encode(&Rec::ts(s.next(), t), &mut b);
-            encode(&Rec::val(s.next(), 1, 1), &mut b); // t_tick
+            encode(&Rec::val(s.next(), 1, t), &mut b); // ⭐ t_tick：**值就是这一拍的时间戳**
             // ⭐ 第 12 拍：**故意卡一下**（45 ms，超过 20 ms 的预算）
             let period = if i == 12 { 45000 } else { 20000 };
             for (sid, v) in [

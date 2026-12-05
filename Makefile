@@ -50,17 +50,22 @@ help:  ## 显示所有命令
 	@echo "  板子地址：默认从 $(ENVFILE) 取，临时换用 BOARD=<ip>"
 	@echo "  起点：docs/从0到1-构建文档.md"
 
-check:  ## 全部检查（九段）：工具链 · 测试 · 脚本语法 · 可移植性 · 分层 · 文档 · 引号 · 型号 · 跨节指代（CI 跑的就是这个）
+check:  ## 全部检查（九段）：工具链 · 测试 · 脚本语法（shell+python+面板） · 可移植性 · 分层 · 文档 · 引号 · 型号 · 跨节指代（CI 跑的就是这个）
 	@echo "== 工具链自检 =="
 	@sh tools/selfcheck.sh
 	@echo
 	@echo "== Rust 测试（宿主机，不上板）=="
 	@$(MAKE) --no-print-directory test
 	@echo
-	@echo "== shell 脚本语法 =="
+	@echo "== 脚本语法（shell + python）=="
 	@bad=0; for f in $$(git ls-files '*.sh' '*.c' 2>/dev/null | grep -v '\.c$$'); do \
 	   if head -1 "$$f" | grep -q '^#!.*bash'; then bash -n "$$f" || bad=1; else sh -n "$$f" || bad=1; fi; \
 	 done; [ $$bad = 0 ] && echo "  全部语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
+	@echo "  ── python（工具与仿真那批 .py）──"
+	@python3 -m py_compile $$(git ls-files '*.py'); rc=$$?; rm -rf __pycache__ tools/__pycache__ sim/__pycache__; \
+	 [ $$rc = 0 ] && echo "  语法 OK" || { echo "  ⚠️ 有语法错误"; exit 1; }
+	@echo "  ── 面板那行状态（六种回话各走一遍，脱机）──"
+	@python3 tools/test-trace-view.py || exit 1
 	@sh tools/check-shell.sh || exit 1
 	@echo
 	@echo "== 可移植性体检（事实【可不可覆盖】）=="

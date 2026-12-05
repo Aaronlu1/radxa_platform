@@ -115,7 +115,7 @@ image:  ## 出卡：make image [S=场景] [OUT=目录]（默认场景 full · �
 	@echo "⭐ 场景：$(if $(S),$(S),full)（现有场景见 make scenarios）"
 	@sudo sh tools/make-image.sh "$(S)" "$(OUT)"
 
-loop:  ## ⭐ 闭环：静态 → 出包 → OTA(先干跑) → 真机 → 时序判据（make loop [S=场景] [SPEC=判据]）
+loop:  ## ⭐ 闭环：静态 → 出包 → OTA(先干跑) → 真机 → 时序判据 → 日志（make loop [S=场景] [SPEC=判据]）
 # ⚠️ 它**不建镜像**（那要 20 分钟）；OTA 走的是**场景包**（秒级）⇒ 一会儿就能跑完一圈
 # ⭐ **第一个失败就停**，退出码 = 那一步的 —— 这是给 AI/CI 用的入口（见 docs/闭环流程-方案.md）
 	@sh tools/loop.sh $(if $(S),$(S),full) $(SPEC)
@@ -123,7 +123,7 @@ loop:  ## ⭐ 闭环：静态 → 出包 → OTA(先干跑) → 真机 → 时�
 scenarios:  ## 列出所有场景（board/scenarios/*.conf）
 	@sh tools/make-scenario.sh --list
 
-scenario: prebuilt  ## 打一个场景包：make scenario S=servo-bus [OUT=目录]（默认 cache/scenarios/）
+scenario: prebuilt  ## 打一个场景包：make scenario S=servo-bus [OUT=目录] [JSON=1]（默认 cache/scenarios/）
 # ⚠️ **`prebuilt` 这个前置不能省**（和 `image` 那条同一个道理，同样一句话）：
 #    `make-scenario.sh` 是**从 `cache/prebuilt/` 取二进制**的 →
 #    不先刷新，打出来的包里会是**上一轮的二进制**（"新功能没进去，而且不报错"）。
@@ -131,7 +131,7 @@ scenario: prebuilt  ## 打一个场景包：make scenario S=servo-bus [OUT=目�
 	@[ -n "$(S)" ] || { echo "用法：make scenario S=<场景名>  （现有场景见 make scenarios）" >&2; exit 2; }
 	@JSON="$(JSON)" sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
 
-apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=servo-bus [DRY=1] [PRUNE=1]
+apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=servo-bus [DRY=1] [PRUNE=1] [JSON=1]
 	@[ -n "$(S)" ] || { echo "用法：make apply S=<场景名> [DRY=1] [PRUNE=1]  （现有场景见 make scenarios）" >&2; exit 2; }
 	@JSON="$(JSON)" sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,) $(if $(PRUNE),--prune,)
 
@@ -194,7 +194,7 @@ deploy-tof:  ## 部署 ToF 守护（⚠️ 二进制只能在板上编）
 	@. ./$(ENVFILE) 2>/dev/null; IP="$(BOARD)"; IP=$${IP:-$$STATIC_IP}; \
 	 sh board/tof/deploy.sh $$IP
 
-verify:  ## 上板逐项核验：**这张卡**（版本/服务/所有权/数据在动）+ **硬件事实**（附录 B.2）
+verify:  ## 上板逐项核验：**这张卡** + **硬件事实**（make verify [JSON=1]）· 逐条判据带名字
 # ⚠️ 那两段**都在板上跑** —— 道理和踩过的坑，写在 `tools/verify.sh` 的文件头里
 #    （🧪 这里原来写的是 `sh tools/verify-board.sh $$IP` = **在宿主机上跑**：
 #     验的是 WSL 的 sshd / 端口 / os-release，而输出**看着很像回事** ✗）

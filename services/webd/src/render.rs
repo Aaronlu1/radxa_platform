@@ -248,11 +248,11 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
         .join("");
     // ⚠️ `Static` 的 api 是**空串** —— 下面会**整个省掉 `data-api` 属性**
     //    （不能写成 `data-api=""`：那是个"有值但为空"的属性，JS 那边判不出来）。
-    let (w_on, d_on, api) = match mode {
-        Mode::Work => (" class=\"on\"", "", "/api/work"),
-        Mode::Debug => ("", " class=\"on\"", "/api/debug"),
-        Mode::Static => ("", " class=\"on\"", ""), // 页签仍高亮"调试"，但不刷新
-        Mode::Log => ("", " class=\"on\"", "/api/log"), // ⭐ 日志页：自己刷自己
+    let (w_on, d_on, l_on, api) = match mode {
+        Mode::Work => (" class=\"on\"", "", "", "/api/work"),
+        Mode::Debug => ("", " class=\"on\"", "", "/api/debug"),
+        Mode::Static => ("", " class=\"on\"", "", ""), // 页签仍高亮"调试"，但不刷新
+        Mode::Log => ("", "", " class=\"on\"", "/api/log"), // ⭐ 日志页：自己刷自己
     };
     let api_attr = if api.is_empty() {
         String::new()
@@ -286,7 +286,7 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
            <span class=\"boards\">{boards}</span>\
            <span class=\"sub\">{kern}</span>\
            <span class=\"spacer\"></span>{rate_ctl}\
-           <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a></nav>\
+           <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a><a{l_on} href=\"/log\">日志</a></nav>\
          </header>\n"
     ));
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
@@ -527,6 +527,18 @@ fn log_filter_row(label: &str, opts: &[(&str, String)], href: impl Fn(&str) -> S
 }
 
 pub(crate) fn render_log_page(u: &str, m: &str) -> String {
+    page_shell(Mode::Log, &log_card(u, m))
+}
+
+/// ⭐ **日志那张卡片**（标题 + 说明 + 过滤按钮 + 日志本身）。
+///
+/// ⚠️⚠️ **`/log`（整页）和 `/api/log`（局部刷新）必须回【同一个形状】**——
+///    `#live` 里装的就是**这张卡片**，而 JS 每几秒拿 `innerHTML = 响应` 换掉它。
+///    🧪 2026-12-05 用户报「日志我一打开会**一闪而过**」：那会儿 `/api/log` 只回
+///      `<pre>` 那一块 ⇒ 页面加载 **200 ms 后**第一次轮询就把**标题、说明、过滤按钮**
+///      全抹掉了（只剩日志正文）—— 你刚打开页面，家具就没了。
+///    ⭐ 规矩（和 `/api/work` `/api/debug` 一致）：**`#live` 里装什么，那个 api 就回什么**。
+pub(crate) fn log_card(u: &str, m: &str) -> String {
     // ⭐ 模块清单**从日志里现读**（不写死 ✓）—— 见过谁就列谁，按出现多少排
     let mut counts: Vec<(String, usize)> = Vec::new();
     for l in tail(SYSLOG, 500).lines() {
@@ -556,7 +568,7 @@ pub(crate) fn render_log_page(u: &str, m: &str) -> String {
         .collect();
     let m_ref: Vec<(&str, String)> = m_opts.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
 
-    let body = format!(
+    format!(
         "<div class=\"card\"><h2>日志</h2>\
          <p class=\"muted\">{SYSLOG} 最后 {LOG_LINES} 行 · 每几秒刷一次。\
          ⭐ 按【模块】和【级别】分着看 —— 拆不出格式的行（内核的 / 老格式）只在「全部」里出现。</p>\
@@ -570,8 +582,7 @@ pub(crate) fn render_log_page(u: &str, m: &str) -> String {
             if lv.is_empty() { format!("/log?u={u}") } else { format!("/log?u={u}&m={lv}") }
         }),
         render_log_fragment_f(u, m)
-    );
-    page_shell(Mode::Log, &body)
+    )
 }
 
 /// 读日志并**按模块/级别过滤** —— `u`=模块（空=全部）· `m`=最低级别（空=全部）。

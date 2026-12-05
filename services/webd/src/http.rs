@@ -105,8 +105,12 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_debug_cards(group);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
-        // ⭐ **日志页**：`/log` 给**整页**、`/api/log` 给**片段**（`Mode::Log` 拿它刷 `#live`）。
+        // ⭐ **日志页**：`/log` 给**整页**、`/api/log` 给**那一块卡片**（`Mode::Log` 拿它刷 `#live`）。
         //    ⚠️ 两者**必须是两条路由** —— 一条路由既当页又当片段会打架 ✗
+        //    ⚠️⚠️ 而 `/api/log` **不能只回 `<pre>`**：`#live` 里装的是**整张卡片**（标题 +
+        //       说明 + 过滤按钮 + 日志），只回 `<pre>` 的话，页面一加载（200 ms 后第一次轮询）
+        //       标题和过滤按钮就**被抹掉**了 —— 🧪 2026-12-05 用户报的"一闪而过"就是它。
+        //       ⭐ 规矩：**`#live` 里装什么，那个 api 就回什么**（和 `/api/work` `/api/debug` 一致）。
         "/log" => {
             let (lu, lm) = query_pairs(&query, "u", "m");
             let body = render_log_page(&lu, &lm);
@@ -114,7 +118,7 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         }
         "/api/log" => {
             let (lu, lm) = query_pairs(&query, "u", "m");
-            let body = render_log_fragment_f(&lu, &lm);
+            let body = render::log_card(&lu, &lm);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
         // ⭐ **在浏览器里验 WebSocket** 的那一页。

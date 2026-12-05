@@ -10,9 +10,9 @@
 //!
 //! ── 📦 线上格式：**定长 12 字节**
 //! ```text
-//!   [0]      bit0-2 = kind（3 位：1=HDR 2=TS 3=VAL 4=END）
-//!            bit3-7 = **sid 的高 5 位**
-//!   [1]      sid 的低 8 位                ⇒ sid 一共 13 位 = 8192 根
+//!   [0]      bit0-3 = kind（4 位：1=HDR 2=TS 3=VAL 4=END）
+//!            bit4-7 = **sid 的高 4 位**
+//!   [1]      sid 的低 8 位                ⇒ sid 一共 12 位 = 4096 根
 //!   [2..4]   aux   u16 LE   ⭐ TS/VAL = **记录序号** · HDR=信号个数 · END=丢弃条数
 //!   [4..12]  value u64 LE   ⭐ **时间戳 / 数值都是 64 位**
 //! ```
@@ -25,16 +25,13 @@
 //!      **按 kind 取长度**，于是"长度读错 ⇒ 整条流错位"这类失败模式就回来了。
 //!      见方案 §3.6。）
 //!
-//! ⭐⭐ **`kind` 只占 3 位，省下的 5 位给了 `sid`**（用户 2026-12-05 定的）：
+//! ⭐⭐ **`kind` 占 4 位，省下的 4 位给了 `sid`**（用户 2026-12-05 定的）：
 //!    · 记录**还是 12 字节**（⛔ 不为了加宽 sid 去长一个字节）
-//!    · `sid` 从 8 位涨到 **13 位（8192 根）** —— 现在才 13 根，够 55 倍余量
-//!    · ⚠️ **代价 ①**：`kind` 只剩 **8 种**（现在用 4 种）。
-//!      真超了**不会静默出错** —— 协议版本 + 表指纹会当场拒绝。
-//!    · ⚠️⚠️ **代价 ②（这条最要紧，别忘）**：**"不认识的类型"这道防线变弱了** ——
-//!      原来 kind 有 8 位（256 种里只有 4 种合法）⇒ 乱码 **98% 会被挡在门口**；
-//!      现在只有 3 位（8 种里 4 种合法）⇒ 只剩 **50%**。
-//!      ⇒ 剩下那一半要靠**别的防线**抓：`sid` 不在表里 · 序号跳了 · 表指纹不对（都有 ✓），
-//!        **但不再是"一眼就挡在门口"**。
+//!    · `sid` 从 8 位涨到 **12 位（4096 根）** —— 现在才 13 根，够 27 倍余量
+//!    · `kind` 有 **16 种**（现在用 4 种）⇒ 加记录类型有余量
+//!    · ⚠️ **"不认识的类型"这道防线**（乱码被挡在门口的比例）：
+//!      8 位时 256 种里 4 种合法（**98%**）→ 3 位时 8 种里 4 种（50%）
+//!      → ⭐ **现在 4 位：16 种里 4 种合法（75%）** —— kind 加这一位顺手把防线也修强了 ✓
 //!
 //! ⭐⭐ **`aux` 是【记录序号】，不是"备用"**（2026-12-05 改）：
 //!    · `TS` / `VAL` 每条 +1（`wrapping`，16 位够：65536 条 ≈ 90 秒 @700 条/s）
@@ -163,10 +160,10 @@ fn seq_forward(from: u16, to: u16) -> bool {
 /// ⭐ 定长。改它 = 改协议。
 pub const REC_LEN: usize = 12;
 
-/// ⭐ **sid 只用 13 位**（高 5 位塞在 `kind` 那个字节里）⇒ 上限 8191 根信号。
+/// ⭐ **sid 只用 12 位**（高 4 位塞在 `kind` 那个字节里）⇒ 上限 4095 根信号。
 /// ⚠️ 超了会**静默截断**，所以 [`encode`] 里有 `debug_assert`，
 ///    而 [`Vcd::push`] 会把它当 `UnknownSid` 挡下来（表里根本没有那么大的号）。
-pub const MAX_SID: u16 = 0x1FFF;
+pub const MAX_SID: u16 = 0x0FFF;
 
 /// 线上协议版本。⚠️ 不兼容的改动要**加这个数**，让上位机能明确说"这个版本我不认识"。
 pub const PROTO_VER: u8 = 1;
@@ -197,9 +194,9 @@ impl Rec {
 
 /// 写一条记录（**唯一**的编码处）
 pub fn encode(r: &Rec, out: &mut Vec<u8>) {
-    debug_assert!(r.sid <= MAX_SID, "sid {} 超过 13 位 —— 会静默截断", r.sid);
-    // [0] = kind（低 3 位）+ sid 的高 5 位
-    out.push((r.kind as u8 & 0x07) | (((r.sid >> 8) as u8 & 0x1F) << 3));
+    debug_assert!(r.sid <= MAX_SID, "sid {} 超过 12 位 —— 会静默截断", r.sid);
+    // [0] = kind（低 4 位）+ sid 的高 4 位
+    out.push((r.kind as u8 & 0x0F) | (((r.sid >> 8) as u8 & 0x0F) << 4));
     // [1] = sid 的低 8 位
     out.push((r.sid & 0xFF) as u8);
     out.extend_from_slice(&r.aux.to_le_bytes());
@@ -225,14 +222,14 @@ pub fn decode(buf: &[u8]) -> Decoded {
     let mut i = 0;
     while i + REC_LEN <= buf.len() {
         let b = &buf[i..i + REC_LEN];
-        // ⚠️ kind 只在**低 3 位**（高 5 位是 sid 的）
-        let Some(kind) = Kind::from_u8(b[0] & 0x07) else {
+        // ⚠️ kind 只在**低 4 位**（高 4 位是 sid 的）
+        let Some(kind) = Kind::from_u8(b[0] & 0x0F) else {
             break; // ⛔ 不认识 → 就此打住，别硬解
         };
         d.recs.push(Rec {
             kind,
-            // sid = 高 5 位（在 b[0] 里）+ 低 8 位（b[1]）
-            sid: (((b[0] >> 3) as u16) << 8) | b[1] as u16,
+            // sid = 高 4 位（在 b[0] 里）+ 低 8 位（b[1]）
+            sid: (((b[0] >> 4) as u16) << 8) | b[1] as u16,
             aux: u16::from_le_bytes([b[2], b[3]]),
             value: u64::from_le_bytes([
                 b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
@@ -251,26 +248,32 @@ pub fn decode(buf: &[u8]) -> Decoded {
 pub enum SigKind {
     /// ⭐ **事件**：VCD 里是一根 1 位线，**在它的时刻拉高、下一个时刻回落** —— 看的是"**什么时候**"
     Event,
-    /// 1 位开关 —— ⚠️ **必须保持 1 位**：声明成 64 位的话，波形里会画成
-    /// **一条 64 位总线**（而不是一根高/低的线），**没法看** ✗
+    /// 1 位开关 —— ⚠️ **必须保持 1 位**：声明成多位的话，波形里会画成
+    /// **一条总线**（而不是一根高/低的线），**没法看** ✗
     Bit,
-    /// ⭐⭐ **所有数值都是 64 位** —— 和线上那个 `value` 字段**同宽**（用户 2026-12-05 定）。
-    ///
-    /// ⭐ 这样换来的是一件很值的事：**`$var` 那句"承诺"永远不会被违反**
-    ///    （值本来就是 u64）⇒ 「某一拍超了 24 位、而声明还写着 24 位」这类
-    ///    **静默写坏**的可能性**从根上没有了**。
-    /// ⚠️ 原来分 `U16` / `U24` 是按"够用"省的 —— 那是**把一件容易错的事
-    ///    （声明必须 ≥ 实际值）留在了代码里**，而省下的只是表头几个字符。
+    U8,
+    U16,
+    U24,
+    U32,
     U64,
 }
 
 impl SigKind {
-    /// `$var` 的位宽
+    /// `$var` 的位宽 —— ⭐ **"8 的倍数"由这个枚举保证**（写不出 7 位、写不出 40 位）
     pub fn width(self) -> u32 {
         match self {
+            // ⚠️ 事件和开关都是**一根线**：1 位
             SigKind::Event | SigKind::Bit => 1,
+            SigKind::U8 => 8,
+            SigKind::U16 => 16,
+            SigKind::U24 => 24,
+            SigKind::U32 => 32,
             SigKind::U64 => 64,
         }
+    }
+    /// 是不是"数值"（事件 / 开关之外的）
+    pub fn is_value(self) -> bool {
+        !matches!(self, SigKind::Event | SigKind::Bit)
     }
 }
 
@@ -296,24 +299,25 @@ pub struct Signal {
 pub const SIGNALS: &[Signal] = &[
     // ── 节拍 ──
     Signal { name: "t_tick", kind: SigKind::Event },
-    // ── 每拍的量（µs）——
+    // ── 每拍的量（µs）—— ⭐ **32 位**：µs 下能到 71 分钟，一拍拉不到那么长
     //    ⭐ 四段拆分是最值钱的四个：没有它们只看到"这拍慢"，看不到"慢在读还是慢在写"
-    Signal { name: "w_period_us", kind: SigKind::U64 },
-    Signal { name: "w_work_us", kind: SigKind::U64 },
-    Signal { name: "w_read_us", kind: SigKind::U64 },
-    Signal { name: "w_calc_us", kind: SigKind::U64 },
-    Signal { name: "w_write_us", kind: SigKind::U64 },
-    // ⚠️ 名字别和下面的 `w_suspend_us` 混：这个循环**自己**的空闲段，那个是**系统睡眠**
-    Signal { name: "w_idle_us", kind: SigKind::U64 },
+    Signal { name: "w_period_us", kind: SigKind::U32 },
+    Signal { name: "w_work_us", kind: SigKind::U32 },
+    Signal { name: "w_read_us", kind: SigKind::U32 },
+    Signal { name: "w_calc_us", kind: SigKind::U32 },
+    Signal { name: "w_write_us", kind: SigKind::U32 },
+    // ⚠️ 名字别和下面的 `w_suspend_ms` 混：这个循环**自己**的空闲段，那个是**系统睡眠**
+    Signal { name: "w_idle_us", kind: SigKind::U32 },
     // ── 状态位（⚠️ 1 位，见 `SigKind::Bit` 那条注释）──
     Signal { name: "b_all_missing", kind: SigKind::Bit },
     Signal { name: "b_release", kind: SigKind::Bit },
     Signal { name: "b_suspended", kind: SigKind::Bit },
-    // ── 计数 ──
-    Signal { name: "s_missed", kind: SigKind::U64 },
-    Signal { name: "s_writes", kind: SigKind::U64 },
-    // ── 睡眠：这次睡了多久（从 CLOCK_BOOTTIME 差值算）──
-    Signal { name: "w_suspend_us", kind: SigKind::U64 },
+    // ── 计数：数的是**舵机台次**（现在 ≤15）⇒ 8 位到 255 都够 ──
+    Signal { name: "s_missed", kind: SigKind::U8 },
+    Signal { name: "s_writes", kind: SigKind::U8 },
+    // ── 睡眠时长：⭐ **毫秒**（32 位 = 49.7 天）——
+    //    ⚠️ 原来用 µs 存的 32 位只到 **71 分钟**，**睡一觉就超了**；睡眠也不需要 µs 精度
+    Signal { name: "w_suspend_ms", kind: SigKind::U32 },
 ];
 
 /// 信号号 → 定义（**1 起**；0 不是信号）
@@ -878,7 +882,7 @@ mod tests {
     fn 信号号0不是信号() {
         assert!(signal(0).is_none());
         assert_eq!(signal(1).unwrap().name, "t_tick");
-        assert_eq!(signal(SIGNALS.len() as u16).unwrap().name, "w_suspend_us");
+        assert_eq!(signal(SIGNALS.len() as u16).unwrap().name, "w_suspend_ms");
         assert!(signal(SIGNALS.len() as u16 + 1).is_none());
     }
 
@@ -896,16 +900,16 @@ mod tests {
     // ── ⭐ 下面四条钉的是"kind 3 位 / sid 13 位"那套布局（用户 2026-12-05 定）──
 
     #[test]
-    fn sid取满13位_不许挤掉kind那三位() {
+    fn sid取满12位_不许挤掉kind那四位() {
         for k in [Kind::Hdr, Kind::Ts, Kind::Val, Kind::End] {
             let r = Rec { kind: k, sid: MAX_SID, aux: 0xABCD, value: 0x0123_4567_89AB_CDEF };
             let mut b = Vec::new();
             encode(&r, &mut b);
             assert_eq!(b.len(), REC_LEN, "还是 12 字节");
-            assert_eq!(b[0] & 0x07, k as u8, "kind 必须还是它自己（没被 sid 的高位挤掉）");
-            assert_eq!(b[0] >> 3, 0x1F, "sid 的高 5 位该是满的");
+            assert_eq!(b[0] & 0x0F, k as u8, "kind 必须还是它自己（没被 sid 的高位挤掉）");
+            assert_eq!(b[0] >> 4, 0x0F, "sid 的高 4 位该是满的");
             assert_eq!(b[1], 0xFF, "sid 的低 8 位该是满的");
-            assert_eq!(decode(&b).recs[0], r, "13 位取满也要原样回来");
+            assert_eq!(decode(&b).recs[0], r, "12 位取满也要原样回来");
         }
     }
 
@@ -913,7 +917,7 @@ mod tests {
     fn 四种kind乘上几个边界sid_都要往返一致() {
         // ⚠️ 这条防的是"把 sid 的高位写进了 kind 的位里"那类错
         for k in [Kind::Hdr, Kind::Ts, Kind::Val, Kind::End] {
-            for sid in [0u16, 1, 255, 256, 8191] {
+            for sid in [0u16, 1, 255, 256, 4095] {
                 let r = Rec { kind: k, sid, aux: 7, value: 9 };
                 let mut b = Vec::new();
                 encode(&r, &mut b);
@@ -923,20 +927,20 @@ mod tests {
     }
 
     #[test]
-    fn kind只剩三位_乱码不再总是被挡在门口() {
-        // ⚠️⚠️ 这是"kind 从 8 位缩到 3 位"的**真实代价**，别忘：
-        //    256 种里 4 种合法（98% 挡得住）→ 8 种里 4 种合法（**只剩 50%**）
-        // ⭐ 但 0 / 5 / 6 / 7 仍然不是我们的 kind ⇒ 那几种照样一眼挡住
-        for bad in [0u8, 5, 6, 7, 0x08] {
+    fn kind四位_乱码七成半被挡在门口() {
+        // ⚠️ 这是"kind 只占 4 位"的**真实代价**，别忘：
+        //    256 种里 4 种合法（98% 挡得住）→ **16 种里 4 种合法（75%）**
+        // ⭐ 4 位比 3 位好在这一处：3 位时只剩 50%
+        for bad in [0u8, 5, 6, 7, 8, 15] {
             let mut b = vec![0u8; REC_LEN];
             b[0] = bad;
             let d = decode(&b);
-            assert!(d.recs.is_empty(), "kind 低 3 位 = {} 不该被认出来", bad & 7);
+            assert!(d.recs.is_empty(), "kind 低 4 位 = {} 不该被认出来", bad & 0x0F);
             assert_eq!(d.tail, REC_LEN);
         }
-        // ⭐ 而"低 3 位恰好撞上合法 kind"的乱码，会**过了 decode**、但**挡在 push**（版本/指纹）
+        // ⭐ 而"低 4 位恰好撞上合法 kind"的乱码，会**过了 decode**、但**挡在 push**（版本/指纹）
         let mut b = vec![0u8; REC_LEN];
-        b[0] = 0x08 | Kind::Hdr as u8; // 低 3 位 = 1 ⇒ 看着像 HDR
+        b[0] = 0x10 | Kind::Hdr as u8; // 低 4 位 = 1 ⇒ 看着像 HDR（高 4 位当 sid）
         let d = decode(&b);
         assert_eq!(d.recs.len(), 1, "这一步它混过去了");
         let mut v = Vcd::new("t");
@@ -970,7 +974,7 @@ mod tests {
     // ── ⭐ 下面两条钉的是"数值信号一律 64 位"（用户 2026-12-05 定）──
 
     #[test]
-    fn 数值信号声明64位_而开关还是1位() {
+    fn 每根信号声明的宽度_和表里写的一致() {
         let v = Vcd::new("t");
         let head = v.text();
         // ⭐ 逐根查一遍（别只看"有没有 64" —— 那是漏查），再数一遍总数
@@ -979,15 +983,25 @@ mod tests {
             let line = format!("$var wire {} {} {} $end", sig.kind.width(), id_code(sid), sig.name);
             assert!(head.contains(&line), "表里少了这一行：{line}");
         }
-        // ⭐ 数出来：1 位的几根、64 位的几根
-        let n1 = head.matches("$var wire 1 ").count();
-        let n64 = head.matches("$var wire 64 ").count();
-        let want1 = SIGNALS.iter().filter(|s| s.kind.width() == 1).count();
-        let want64 = SIGNALS.iter().filter(|s| s.kind.width() == 64).count();
-        assert_eq!(n1, want1, "1 位的信号（事件+开关）该是 {want1} 根");
-        assert_eq!(n64, want64, "64 位的信号（所有数值）该是 {want64} 根");
-        assert!(n64 >= 8, "数值信号至少 8 根（8 个量 + 计数）");
-        assert_eq!(n1 + n64, SIGNALS.len(), "没有第三种宽度了（U16/U24 已删）");
+        // ⭐ 再数一遍：**每种宽度各几根**，加起来必须正好是表的长度
+        //    （防"加了一根信号却忘了声明宽度"这类漏）
+        let mut total = 0;
+        for w in [1u32, 8, 16, 24, 32, 64] {
+            let got = head.matches(&format!("$var wire {w} ")).count();
+            let want = SIGNALS.iter().filter(|s| s.kind.width() == w).count();
+            assert_eq!(got, want, "{w} 位的信号数对不上");
+            total += got;
+        }
+        assert_eq!(total, SIGNALS.len(), "每种宽度都数过了，加起来必须正好是全部");
+        // ⭐ 现在的定案：1 位（事件+开关）· 8 位（计数）· 32 位（时长）
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::Event).count(), 1);
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::Bit).count(), 3);
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U8).count(), 2);
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U32).count(), 7);
+        // ⚠️ 这几档现在一根都没用 —— 留着备用；真用了就把它从这条断言里去掉
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U16).count(), 0);
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U24).count(), 0);
+        assert_eq!(SIGNALS.iter().filter(|s| s.kind == SigKind::U64).count(), 0);
     }
 
     #[test]
@@ -999,6 +1013,8 @@ mod tests {
         assert!(!fits(1, 2), "1 位装不下 2");
         assert!(fits(24, (1 << 24) - 1));
         assert!(!fits(24, 1 << 24));
+        assert!(fits(8, 255) && !fits(8, 256), "8 位");
+        assert!(fits(32, u32::MAX as u64) && !fits(32, 1u64 << 32), "32 位");
         assert!(fits(0, 0), "0 位只装得下 0（边界，别 panic）");
         assert!(!fits(0, 1));
     }

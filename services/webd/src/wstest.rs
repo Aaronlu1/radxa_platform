@@ -170,5 +170,6 @@ pub(crate) fn render() -> String {
             .replace("__LINKS__", &chips)
             .replace("__LINKS_JS__", &js)
             .replace("__TOKEN__", &token),
+        "",   // ⭐ 工具页是 `Static`（不自刷新）⇒ 没有"刷新区之外"要照顾的东西
     )
 }

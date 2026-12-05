@@ -56,7 +56,11 @@ h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
 .links a.lk.on{color:var(--ink);border-color:#519ced}
 .tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
 .tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
-.tabs a.on{background:var(--surface);color:var(--ink)}
+.tabs a:hover{background:var(--surface);color:var(--ink)}
+/* ⚠️ 选中态原来是 `background:var(--surface)` —— 和没选中的底色**几乎一样**，
+   🧪 2026-12-05 用户："页面的标签，选择之后，很不明显，完全看不出来"。
+   ⇒ 改成**实色块**（和 hover/选中那条链路同一个 accent 色）—— 截图、投影、色弱下都分得开 */
+.tabs a.on{background:#519ced;color:#0a0c10;font-weight:650}
 .rate{color:var(--ink2);font-size:11px}
 .rate select{background:var(--surface);color:var(--ink);border:1px solid var(--border);
  border-radius:6px;padding:3px 5px;font-size:11px;font-family:inherit}
@@ -120,6 +124,11 @@ h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
 .cam{display:block;width:100%;max-width:296px;height:auto;margin:9px 0 2px;
  border:1px solid var(--border);border-radius:8px;background:var(--plane)}
 details{margin-top:12px;border:1px solid var(--border);border-radius:10px;background:var(--surface)}
+/* ⭐ 日志那条 `pre.log`（日志页那块）—— **必须有滚动框**：
+   ⚠️ 原来**一条 `pre` 规则都没有** ⇒ 200 行把整页撑得老长，还不能滚
+   （而调试页那个折叠块有 `details pre{max-height:50vh;overflow:auto}` —— 两边不一致）
+   🧪 2026-12-05 用户："会超出页面布局，没有像 trace-view 那样可以左右上下拖动" */
+pre.log{margin:0;max-height:60vh;overflow:auto;white-space:pre;font-size:11px;line-height:1.5}
 summary{cursor:pointer;padding:8px 12px;font-size:11px;color:var(--ink2)}
 details pre{margin:0;padding:0 12px 12px;max-height:50vh;overflow:auto;font-size:11px;
  line-height:1.5;white-space:pre-wrap;word-break:break-all;
@@ -181,8 +190,36 @@ pub(crate) const JS: &str = r#"
     var api = el.dataset.api;
     fetch(api, { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.text() : null; })
-      .then(function (t) { if (t !== null) el.innerHTML = t; })
+      .then(function (t) { if (t !== null) swap(t); })
       .catch(function () { /* 板子忙/断线：这一拍不更新，下一拍再来 */ });
+  }
+
+  // ⭐⭐ **换内容之前先把"有状态的 DOM"记下来，换完再放回去**（2026-12-05 加）
+  //    ⚠️ 不记的话，`innerHTML = t` 会把**滚动位置**和 **`<details>` 的开合**一起冲掉：
+  //       🧪 用户报的"调试界面仍然会有一闪而过的日志"、"日志滚着滚着回顶"都是它。
+  //    ⭐ 按下标对（前后结构一样）—— 这正是 D-030 那条"`#live` 里装什么、api 就回什么"
+  //       保证的；形状一旦对不上，这里就只是"尽力而为"，不会报错。
+  function snap() {
+    var s = [], n = el.querySelectorAll('*'), i;
+    for (i = 0; i < n.length; i++) {
+      s.push([n[i].scrollTop || 0, n[i].scrollLeft || 0, n[i].open ? 1 : 0,
+              n[i].tagName === 'DETAILS' ? 1 : 0]);
+    }
+    return s;
+  }
+  function fix(s) {
+    if (!s) return;
+    var n = el.querySelectorAll('*'), i;
+    for (i = 0; i < n.length && i < s.length; i++) {
+      if (s[i][0]) n[i].scrollTop = s[i][0];
+      if (s[i][1]) n[i].scrollLeft = s[i][1];
+      if (s[i][3]) n[i].open = !!s[i][2];   // ⚠️ 只对 `<details>` 动 `open`
+    }
+  }
+  function swap(t) {
+    var s = snap();
+    el.innerHTML = t;
+    fix(s);
   }
 
   function schedule() {
@@ -210,7 +247,7 @@ pub(crate) const JS: &str = r#"
       .then(function (r) { return r.ok ? r.text() : null; })
       .then(function (t) {
         if (t !== null) {
-          el.innerHTML = t;
+          swap(t);
           el.dataset.api = api;      // ⭐ 之后每拍只刷这一组
         }
       });
@@ -230,7 +267,17 @@ pub(crate) const JS: &str = r#"
 })();
 "#;
 
-pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
+/// ⭐ `extra` 是**刷新区之外**（`#live` 后面）那一块 —— 给"不该被自动刷新动到"的东西用。
+///
+/// ⚠️⚠️ 为什么要有这个槽（🧪 2026-12-05 用户报"调试界面仍然会有一闪而过的日志"）：
+///   调试页原来把日志块 + 两个链接**拼在 `inner` 里**（= 塞进 `#live`），
+///   而 `/api/debug` 回的是 `render_debug_cards()` —— **不含**日志块
+///   ⇒ 页面加载后第一次轮询（5 秒）**就把日志块整个抹掉**（不是"闪"，是**没了**）。
+///   ⇒ 要么让 api 也回日志（每 5 秒白传 200 行 ✗ 那是当初特意避开的），
+///     要么**把它放到刷新区外面** ← 选了这条（日志本来也不需要自己刷）。
+///   🔁 同 [D-030](../../cmemory/10-决策日志.md)：**`#live` 里装什么，那个 api 就回什么**；
+///      而"有状态的 DOM"（折叠块、滚动位置）**最好根本不在刷新区里**。
+pub(crate) fn page_shell(mode: Mode, inner: &str, extra: &str) -> String {
     let host = html_escape(&read_trim("/etc/hostname"));
     let kern = html_escape(&read_trim("/proc/sys/kernel/osrelease"));
     // ⭐ **副标题 = 硬件主控**：以后会有更多块 —— 加一块就往上加一行 ✓
@@ -292,6 +339,8 @@ pub(crate) fn page_shell(mode: Mode, inner: &str) -> String {
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
     //    （`Static` 模式下连 `data-api` 都没有 → 这一块**谁都不动它**）
     h.push_str(&format!("<div id=\"live\"{api_attr}>\n{inner}\n</div>\n"));
+    // ⭐ 刷新区**之外**那一块（见函数头的 `extra` 说明）—— 自动刷新永远不碰它
+    h.push_str(extra);
     // ⭐ 页脚带上**这张卡的版本** —— "手里这张是哪次构建"必须能一眼看到。
     //    🧪 已经吃过一次亏：烧出来的卡少两个服务，**老卡上完全看不出来**。
     let ver = card_version()
@@ -330,7 +379,7 @@ fn state_word(st: State) -> (String, &'static str) {
 
 /// **工作模式**：每模块一行，一屏看完 —— 只回答"这台机器现在正不正常"。
 pub(crate) fn render_work() -> String {
-    page_shell(Mode::Work, &render_work_rows())
+    page_shell(Mode::Work, &render_work_rows(), "")
 }
 
 /// 工作模式那几行的**片段**（局部刷新换的就是这一块）。
@@ -404,10 +453,12 @@ pub(crate) fn render_debug(g: Group) -> String {
     // ⚠️ 这里原来印的是 `/var/log/syslog` —— **路径改名（内存那份）之后漏改的**：
     //    2026-12-04 起活的那份在 `/run/log/syslog`（默认不写 SD，见 `machine.conf`）。
     //    ⭐ 用常量 `SYSLOG` 拼，**别手抄路径** —— 抄一次就有一处会过期。
+    let (log_ls, log_src) = log_lines("", "");
     let log = format!(
-        "<details><summary>日志 · {SYSLOG} 最后 {LOG_LINES} 行（点开）</summary>\
-         <pre>{}</pre></details>",
-        html_escape(&log_lines("", "").join("\n"))
+        "<details><summary>日志 · {} 最后 {LOG_LINES} 行（点开；⛔ 这一块**不跟着自动刷新**）\
+         </summary>{}</details>",
+        log_src.label(),
+        log_pre(&log_ls)
     );
     // ⚠️ 日志**不参与自动刷新**（200 行每一次都传一遍太浪费，而且会打断阅读）——
     //    它只在打开页面时抓一次，要看新的就手动刷。
@@ -417,7 +468,10 @@ pub(crate) fn render_debug(g: Group) -> String {
     // ⭐ 那个折叠块**默认展开**：日志本来就该一眼看见（原来折叠着 → 用户以为"没有了"）
     let log = log.replace("<details>", "<details open>");
     let log_link = "<p class=\"muted\">日志：<a href=\"/log\">单独一页看</a>（会自己刷新）—— 下面也有一份。</p>";
-    page_shell(Mode::Debug, &format!("{}\n{ws_link}\n{log_link}\n{log}", render_debug_cards(g)))
+    // ⭐ 日志块 + 那两个链接**放到 `#live` 外面**（第三个参数）——
+    //    ⛔ 放进 `inner` 的话，5 秒后 `/api/debug` 一回来它们就**整个没了**（见 `page_shell` 头）
+    page_shell(Mode::Debug, &render_debug_cards(g),
+               &format!("{ws_link}\n{log_link}\n{log}"))
 }
 
 /// 调试模式那一组卡片的**片段**（不含日志）。
@@ -513,21 +567,21 @@ pub(crate) fn render_debug_cards(g: Group) -> String {
 /// ⭐ **过滤行**：一排链接，**复用调试子菜单那套**（`tab()` ✓ 零新 JS）。
 /// ⚠️ 链接里**两个条件都带着**（换模块时级别不丢 ✓）；
 ///    而且 `href` 是**真的 URL** ✓ —— 没 JS 时它就是普通跳转，照样能用 ✓
-fn log_filter_row(label: &str, opts: &[(&str, String)], href: impl Fn(&str) -> String) -> String {
+fn log_filter_row(label: &str, opts: &[(String, String, String)], href: impl Fn(&str) -> String) -> String {
     let mut h = format!("<span class=\"muted\">{label}：</span>");
-    for (name, api) in opts {
+    for (text, val, api) in opts {
         h.push_str(&format!(
             "<a class=\"chip\" href=\"{}\" data-api=\"{}\" onclick=\"return tab(this)\">{}</a> ",
-            href(name),
+            href(val),
             api,
-            if name.is_empty() { "全部".to_string() } else { name.to_string() }
+            html_escape(text)
         ));
     }
     h
 }
 
 pub(crate) fn render_log_page(u: &str, m: &str) -> String {
-    page_shell(Mode::Log, &log_card(u, m))
+    page_shell(Mode::Log, &log_card(u, m), "")
 }
 
 /// ⭐ **日志那张卡片**（标题 + 说明 + 过滤按钮 + 日志本身）。
@@ -539,59 +593,155 @@ pub(crate) fn render_log_page(u: &str, m: &str) -> String {
 ///      全抹掉了（只剩日志正文）—— 你刚打开页面，家具就没了。
 ///    ⭐ 规矩（和 `/api/work` `/api/debug` 一致）：**`#live` 里装什么，那个 api 就回什么**。
 pub(crate) fn log_card(u: &str, m: &str) -> String {
-    // ⭐ 模块清单**从日志里现读**（不写死 ✓）—— 见过谁就列谁，按出现多少排
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for l in tail(SYSLOG, 500).lines() {
-        if let Some(p) = robot_core::logline::parse(l) {
-            match counts.iter_mut().find(|(n, _)| n == p.unit) {
-                Some((_, c)) => *c += 1,
-                None => counts.push((p.unit.to_string(), 1)),
-            }
-        }
+    // ⭐ 单元清单：**这个场景装了哪些服务**（从 `/etc/radxa-platform/scenario` 读）+ 内核 + 全部
+    //    ⛔ 不"从日志里见过谁列谁"了 —— 那在 syslog 上列的是**程序名**（`audiod.sh`），
+    //       和单元名对不上（🧪 用户点 `audiod` 筛出 0 行，见 [D-031]）
+    let mut u_opts: Vec<(String, String, String)> = vec![
+        ("全部".to_string(), String::new(), format!("/api/log?m={m}")),
+        (
+            "⭐ 我们的服务".to_string(),
+            U_OURS.to_string(),
+            format!("/api/log?u={U_OURS}&m={m}"),
+        ),
+    ];
+    for s in scenario_services() {
+        u_opts.push((s.clone(), s.clone(), format!("/api/log?u={s}&m={m}")));
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut u_opts: Vec<(String, String)> = vec![(String::new(), format!("/api/log?m={m}"))];
-    for (n, _) in counts.iter().take(12) {
-        u_opts.push((n.clone(), format!("/api/log?u={n}&m={m}")));
-    }
-    let u_ref: Vec<(&str, String)> = u_opts.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
+    u_opts.push((
+        "内核".to_string(),
+        U_KERNEL.to_string(),
+        format!("/api/log?u={U_KERNEL}&m={m}"),
+    ));
 
     let levels = ["", "warning", "err", "crit"];
-    let m_opts: Vec<(String, String)> = levels
+    let m_opts: Vec<(String, String, String)> = levels
         .iter()
         .map(|lv| {
             (
-                if *lv == "warning" { "▲warning+".to_string() } else if lv.is_empty() { String::new() } else { format!("{}", lv) },
+                if *lv == "warning" { "▲warning+".to_string() } else if lv.is_empty() { "全部".to_string() } else { format!("{}", lv) },
+                lv.to_string(),
                 if lv.is_empty() { format!("/api/log?u={u}") } else { format!("/api/log?u={u}&m={lv}") },
             )
         })
         .collect();
-    let m_ref: Vec<(&str, String)> = m_opts.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
+
+    let (lines, src) = log_lines(u, m);
+    // ⚠️ **退路了就明说**（⛔ 不静默降级）—— 两个来源的能力**不一样**
+    let note = match src {
+        LogSrc::Journal => format!(
+            "源：{} · 最后 {LOG_LINES} 行 · 每几秒刷一次。\
+             ⭐ 过滤是在**源头**做的（`journalctl -u`）—— 所以「某个服务」给的是**它自己的**最后 {LOG_LINES} 行。",
+            src.label()
+        ),
+        LogSrc::Syslog => format!(
+            "⚠️ 源：{}（**读不到 journald** —— 少 `journalctl` 还是没权限？）· 最后 {LOG_LINES} 行。\
+             ⚠️ 这份只能 <b>先取最后 {LOG_LINES} 行再筛</b> ⇒ 上面按单元筛**常常一条都筛不到**（那不是「没有问题」）。",
+            src.label()
+        ),
+    };
 
     format!(
         "<div class=\"card\"><h2>日志</h2>\
-         <p class=\"muted\">{SYSLOG} 最后 {LOG_LINES} 行 · 每几秒刷一次。\
-         ⭐ 按【模块】和【级别】分着看 —— 拆不出格式的行（内核的 / 老格式）只在「全部」里出现。</p>\
+         <p class=\"muted\">{note}</p>\
          <p>{}</p><p>{}</p>\
          {}</div>",
-        log_filter_row("模块", &u_ref, |n| {
-            if n.is_empty() { format!("/log?m={m}") } else { format!("/log?u={n}&m={m}") }
+        log_filter_row("单元", &u_opts, |v| {
+            if v.is_empty() { format!("/log?m={m}") } else { format!("/log?u={v}&m={m}") }
         }),
-        log_filter_row("级别", &m_ref, |n| {
-            let lv = if n == "▲warning+" { "warning" } else { n };
-            if lv.is_empty() { format!("/log?u={u}") } else { format!("/log?u={u}&m={lv}") }
+        log_filter_row("级别", &m_opts, |v| {
+            if v.is_empty() { format!("/log?u={u}") } else { format!("/log?u={u}&m={v}") }
         }),
-        render_log_fragment_f(u, m)
+        log_pre(&lines)
     )
 }
 
-/// 读日志并**按模块/级别过滤** —— `u`=模块（空=全部）· `m`=最低级别（空=全部）。
+/// ⭐ **我们自己的服务**在 URL 里怎么表示（`u=` 的那个值）。
+/// ⚠️ 用 `__` 打头：**单元名不可能长这样**，所以不会和真单元撞；而且是 URL 安全的
+/// （⛔ 不用 `@`：那要被百分号编码，而板子那侧的解码路径不值得为它冒险）。
+pub(crate) const U_OURS: &str = "__ours";
+/// 内核日志（= `journalctl -k`）
+pub(crate) const U_KERNEL: &str = "__kernel";
+
+/// 这个场景装了哪些服务 —— ⭐ 从 `/etc/radxa-platform/scenario` 读（场景包写的，权威）
+/// ⚠️ 别从日志里"见过谁列谁"：那在 syslog 上列的是**程序名**（`audiod.sh`），
+///    和单元名对不上（🧪 用户点 `audiod` 筛出 0 行就是这个，见 [D-031]）。
+fn scenario_services() -> Vec<String> {
+    fs::read_to_string("/etc/radxa-platform/scenario")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("services=").map(|v| v.to_string()))
+        })
+        .map(|v| v.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// ⭐ 日志是从哪儿读来的 —— **要如实标在页面上**（退路了就说退路了）
+#[derive(PartialEq, Clone, Copy)]
+pub(crate) enum LogSrc {
+    /// journald（首选）
+    Journal,
+    /// `/run/log/syslog`（退路）
+    Syslog,
+}
+
+impl LogSrc {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LogSrc::Journal => "journald（systemd 的日志）",
+            LogSrc::Syslog => "/run/log/syslog（rsyslog 那份）",
+        }
+    }
+}
+
+/// ⭐⭐ **首选 journald** —— ⚠️ 只有它能在**源头**按单元/级别过滤。
 ///
-/// ⭐ 过滤靠 `core::logline` 拆字段 ✓ —— **不是拿正则去猜** ✓
-/// ⚠️ **拆不出来的行**（内核的 / 换模板之前的老行）：
-///    选了过滤条件时**不显示**（因为判不出它属于谁）✓；**不选**时**照原样显示** ✓
-///    —— ⭐ 不选过滤就什么都不该少 ✓（"没显示"和"没有"是两件事）
-pub(crate) fn log_lines(u: &str, m: &str) -> Vec<String> {
+/// 🧪 为什么非它不可（[D-031]）：syslog 那条路是"**先 tail 最后 200 行、再筛**"，
+///    而最后 200 行**永远被 systemd/ssh/sudo 占满** ⇒ `u=robotd` **一条都筛不出来**。
+///    journald 是 `-u robotd -n 200` = **robotd 自己的最后 200 行** ✓
+///
+/// 返回 `None` 表示"这条路走不通"（**没装 journalctl / 读不到**）——
+/// ⚠️ 那时调用方**退回 syslog 并在页面上说明**，⛔ 不是静默地少一行。
+fn journal_lines(u: &str, m: &str) -> Option<Vec<String>> {
+    let mut c = std::process::Command::new("journalctl");
+    c.args(["--no-pager", "--output=short-iso", "-n", &LOG_LINES.to_string()]);
+    match u {
+        "" => {}
+        U_OURS => {
+            // ⭐ "我们的服务" = 这个场景装的每个单元**并集**（`-u a -u b` = 或）
+            for s in scenario_services() {
+                c.args(["-u", &s]);
+            }
+        }
+        U_KERNEL => {
+            c.arg("-k");
+        }
+        _ => {
+            c.args(["-u", u]);
+        }
+    }
+    if let Some(lv) = robot_core::logline::Level::parse(m) {
+        // ⚠️ 用 `core` 那份名字（`err` 而不是 `error`）—— 两边只有一处定义
+        c.args(["-p", lv.name()]);
+    }
+    let out = c.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    // ⚠️ 一条都没匹配上时，journalctl 会印一行 `-- No entries --` —— 那不是日志
+    v.retain(|l| !l.starts_with("-- No entries"));
+    Some(v)
+}
+
+/// 退路：`/run/log/syslog`（rsyslog 那份）—— ⚠️ **只能 tail 全部再筛**（见 `journal_lines`）
+/// ⭐ 不过滤时照原样返回全部 ✓；过滤时靠 `core::logline` 拆字段（**不是拿正则猜** ✓）
+/// ⚠️ 拆不出来的行（内核的 / 换模板之前的老行）：选了过滤条件时**不显示**
+/// （判不出它属于谁）；**不选**时**照原样显示** ✓ —— "没显示"和"没有"是两件事
+fn syslog_lines(u: &str, m: &str) -> Vec<String> {
     let min = robot_core::logline::Level::parse(m);
     let all = tail(SYSLOG, LOG_LINES);
     if u.is_empty() && min.is_none() {
@@ -608,10 +758,17 @@ pub(crate) fn log_lines(u: &str, m: &str) -> Vec<String> {
         .collect()
 }
 
-/// 日志页那一块（`/api/log` 换的就是它）。
-/// ⚠️ 只有这一个入口 —— 原来还有个不带参数的 `render_log_fragment()`，
-///    **一次都没被调用过**（路由那条一直走的是带 `u`/`m` 的）→ 2026-12-04 删了。
-pub(crate) fn render_log_fragment_f(u: &str, m: &str) -> String {
-    let body = log_lines(u, m).join("\n");
-    format!("<pre class=\"log\">{}</pre>", html_escape(&body))
+/// 读日志并**按单元/级别过滤** —— `u`=单元（空=全部，另有 `U_OURS`/`U_KERNEL`）·
+/// `m`=最低级别（空=全部）。返回 `(行, 来源)` —— **来源要显示出来**（退路了得说）
+pub(crate) fn log_lines(u: &str, m: &str) -> (Vec<String>, LogSrc) {
+    match journal_lines(u, m) {
+        Some(v) => (v, LogSrc::Journal),
+        None => (syslog_lines(u, m), LogSrc::Syslog),
+    }
+}
+
+/// 日志正文那一块（`<pre class="log">`）—— ⭐ **包壳只此一处**
+/// （日志页和调试页那个折叠块都用它 ⇒ 两边的样式/转义**不会各写各的**）
+pub(crate) fn log_pre(lines: &[String]) -> String {
+    format!("<pre class=\"log\">{}</pre>", html_escape(&lines.join("\n")))
 }

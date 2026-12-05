@@ -332,12 +332,22 @@ class H(BaseHTTPRequestHandler):
                 #    （⛔ 不说的话，你看着 212 条会**以为那是全部** —— 同"陈旧的 0"那类误解）
                 warn = " ⚠️ 有信号顶到上限（该加宽）" if kv.get("saturated") == "yes" else ""
                 state = f"✅ 录完了（{why}）· {n} 条 / {b} 字节 —— 点「⬇ 取回」{warn}"
+                # ⭐⭐ **补一行"结束"进日志块** —— 用户 2026-12-05：
+                #    "日志窗口不会显示停止信息，每次采集都只有开始，而板子的 /log 里是有的"
+                #    ⚠️ 根因：这个日志块**只记你按过的键**（`do()` 里 `▶ 开始` / `■ 停止`），
+                #       而**超时自停是板子上发生的** —— 面板从没去过问 ⇒ 只有开始 ✗
+                #    ⭐ 所以：**看见 `recording → done` 这个转折就补一条**（一次，不是每拍）
+                #       （录着的时候页面每秒自刷 ✓，所以这个转折一定看得见）
+                if getattr(CFG, "last_state", "") == "recording":
+                    log(f"■ 录完了（{why}）· {n} 条 / {b} 字节 —— **板子那边自己停的**（超时到点）")
             elif st == "idle":
                 state = "还没开始"
             else:
                 state = f"（板子说：{last or '没回话'}）"
+            CFG.last_state = st          # ⚠️ 记下来——下一拍要靠它认"recording → done"那个转折
         except Exception as e:  # noqa: BLE001
             state = f"（问不到 —— 板子在吗？ {type(e).__name__}）"
+            CFG.last_state = ""          # 问不到就当"不知道上一拍是什么"（⛔ 不假装还在录）
         body = (
             PAGE.replace("%HOST%", html.escape(CFG.host))
             .replace("%STATE%", html.escape(state))

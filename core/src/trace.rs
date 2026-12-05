@@ -49,17 +49,34 @@
 //!    而**回绕在 VCD 里是"时间轴倒退"** —— GTKWave 对它是**画错但不报错** ✗。
 //!    ⭐ 数值也一起用 64 位（用户 2026-12-05 定）：**以后加一根宽信号不用改格式**。
 //!
-//! ── 🏷 信号名的前缀约定（用户 2026-12-05 定，有机械检查：`name_matches_kind`）
+//! ── 🏷 **两层 scope**：`归属` / `类`（用户 2026-12-05 定，有机械检查）
 //! ```text
-//!   t_xxx   ⭐ **带时间戳的信号** —— **值就是时间戳**（µs）· 现在只有 t_tick
-//!   e_xxx   ⭐ **纯事件** —— 只在乎"发生了没有"，不在乎时间（VCD 里画成脉冲）
-//!   b_xxx   1 位开关 —— VCD 里画成一根高/低的线
-//!   （其余）数值 —— 时长 / 计数（⛔ 不许再用上面三个前缀）
+//!   robotd.<归属>.<类>.<名字>          例：robotd.loop.dur.period_us
+//!             ↑        ↑
+//!          "这是谁的事"  "我在看它的什么"
 //! ```
-//! ⚠️ **`t_` 不去推时间轴** —— 推轴的只有 `TS`（唯一），见下。
-//!    理由：`t_` 是一【类】信号（以后会有 t_read_start / t_read_end…），
-//!    每根都去推轴就**打架**了；而且轴必须**单调**，而"某根信号的值"不保证。
-//!    ⭐ 分工：**`TS` 负责"能画"，`t_` 的值负责"能算"**（两根相减 = 精确测量）。
+//! ⭐⭐ **规则（第一性原理）**：**一层 scope = 一个【正交维度】；
+//!    每一层的名字要能独立回答一个问题。**
+//!    判据：**同一个"类"会出现在多个"归属"下面**（`loop/dur` 和 `sys/dur` 都在）
+//!    ⇒ 第 1 层推不出第 2 层 ⇒ **两层都在真干活** ✓
+//!    ⛔ 反例：只分一层（`dur.period_us`）就只是"给前缀换个地方"，一个信息都没多。
+//!
+//! ⭐ **类的取值 ↔ 信号类型**（有机械检查 [`scope_matches_kind`]）：
+//! ```text
+//!   ts      ⭐ 带时间戳的信号（值就是 µs）
+//!   dur     时长 · counts 计数   ⇒ 都是数值
+//!   flags   1 位开关（VCD 里一根高/低的线）
+//!   ev      ⭐ 纯事件（VCD 里是脉冲）—— ⚠️ 现在表里【没有】实例
+//! ```
+//! ⚠️ **"带时间戳的信号"不去推时间轴** —— 推轴的只有 `TS`（唯一）。三条理由：
+//!    ① 它是一【类】信号（以后会有 read_start/read_end…）⇒ 每根都推轴就**打架**
+//!    ② 轴必须**单调**，而"某根信号的值"不保证（时钟回拨/重新锚定）
+//!    ③ ⭐ 最要紧：**它的价值恰恰在于"不依赖时间轴"**
+//!       ⇒ 分工：**`TS` 负责"能画"，时间戳的值负责"能算"**（两根相减 = 精确测量）
+//!
+//! ⭐ **还能更多层**：VCD 支持任意嵌套；**加一层的判据是同一条**（这一层能独立回答一个新问题）。
+//!    ⚠️ 别预判着加（预判出来的层往往是空的）；等某个簇真的出现再往下分
+//!    （例：以后每台舵机一根 ⇒ `bus.servo.20.pos`，第 3 层 = 哪一台）。
 //!
 //! ⭐ **每拍发全，不"变了才发"**（用户 2026-12-05 定）：
 //!    · ⚠️ "变了才发"在**会丢的链路**上很坏：丢一条 ⇒ 显示端的值**从那以后一直是错的**
@@ -305,7 +322,14 @@ fn fits(w: u32, v: u64) -> bool {
 /// 一根信号。
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
+    /// ⚠️ **叶名不带前缀**（类由 `scope` 说，⛔ 别在名字里再说一遍）
     pub name: &'static str,
+    /// ⭐ **scope 路径**：`"loop/dur"` ⇒ VCD 里是 `$scope module loop` + `$scope module dur`
+    ///
+    /// ⚠️ **表必须按 scope 有序**（同一个 scope 的信号必须连着）——
+    ///    🧪 有测试钉着（`表必须按scope有序`）。这样写出侧只要顺着走一遍，
+    ///    **不用做任何分组逻辑** ✓
+    pub scope: &'static str,
     pub kind: SigKind,
 }
 
@@ -315,52 +339,66 @@ pub struct Signal {
 /// ⚠️ 顺序 = 信号号（1 起）。**只能在末尾追加**，⛔ 中间插一个会让所有旧记录错位
 ///    —— 而表指纹（[`table_hash`]）会当场把这件事抓出来。
 pub const SIGNALS: &[Signal] = &[
-    // ── 节拍：⭐ **值就是这一拍的时间戳**（µs）——
-    //    ⚠️ 它不是事件（事件只在乎"发生了"）；它是"**带时间戳的信号**"，
-    //       所以 VCD 里是一个**数**（能读、能和下一拍相减）⇒ 精确测量的数据在它这儿
-    Signal { name: "t_tick", kind: SigKind::U64 },
-    // ── 每拍的量（µs）—— ⭐ **32 位**：µs 下能到 71 分钟，一拍拉不到那么长
+    // ── 控制环 · 时间戳（⭐ 值就是这一拍的时刻，µs）──
+    Signal { name: "tick", scope: "loop/ts", kind: SigKind::U64 },
+    // ── 控制环 · 时长（µs；32 位 ⇒ 71 分钟，一拍拉不到那么长）──
     //    ⭐ 四段拆分是最值钱的四个：没有它们只看到"这拍慢"，看不到"慢在读还是慢在写"
-    Signal { name: "w_period_us", kind: SigKind::U32 },
-    Signal { name: "w_work_us", kind: SigKind::U32 },
-    Signal { name: "w_read_us", kind: SigKind::U32 },
-    Signal { name: "w_calc_us", kind: SigKind::U32 },
-    Signal { name: "w_write_us", kind: SigKind::U32 },
-    // ⚠️ 名字别和下面的 `w_suspend_ms` 混：这个循环**自己**的空闲段，那个是**系统睡眠**
-    Signal { name: "w_idle_us", kind: SigKind::U32 },
-    // ── 状态位（⚠️ 1 位，见 `SigKind::Bit` 那条注释）──
-    Signal { name: "b_all_missing", kind: SigKind::Bit },
-    Signal { name: "b_release", kind: SigKind::Bit },
-    Signal { name: "b_suspended", kind: SigKind::Bit },
-    // ── 计数：数的是**舵机台次**（现在 ≤15）⇒ 8 位到 255 都够 ──
-    Signal { name: "s_missed", kind: SigKind::U8 },
-    Signal { name: "s_writes", kind: SigKind::U8 },
-    // ── 睡眠时长：⭐ **毫秒**（32 位 = 49.7 天）——
-    //    ⚠️ 原来用 µs 存的 32 位只到 **71 分钟**，**睡一觉就超了**；睡眠也不需要 µs 精度
-    Signal { name: "w_suspend_ms", kind: SigKind::U32 },
+    Signal { name: "period_us", scope: "loop/dur", kind: SigKind::U32 },
+    Signal { name: "work_us", scope: "loop/dur", kind: SigKind::U32 },
+    Signal { name: "read_us", scope: "loop/dur", kind: SigKind::U32 },
+    Signal { name: "calc_us", scope: "loop/dur", kind: SigKind::U32 },
+    Signal { name: "write_us", scope: "loop/dur", kind: SigKind::U32 },
+    Signal { name: "idle_us", scope: "loop/dur", kind: SigKind::U32 },
+    // ── 控制环 · 开关（⚠️ 1 位：VCD 里是一根高/低的线）──
+    Signal { name: "all_missing", scope: "loop/flags", kind: SigKind::Bit },
+    Signal { name: "release", scope: "loop/flags", kind: SigKind::Bit },
+    // ── 控制环 · 计数（⭐ 这是【环的动作】：我下发了几台）──
+    Signal { name: "writes", scope: "loop/counts", kind: SigKind::U8 },
+    // ── 舵机总线 · 计数（⭐ 这是【那条线的事】：有几台没应答）──
+    //    ⚠️ 现在只有一根 —— 但**留着这一层**：它讲的是总线，不是环（以后会加超时/重试/每台）
+    Signal { name: "missed", scope: "bus/counts", kind: SigKind::U8 },
+    // ── 系统 · 开关（讲的是这台机器，不是环）──
+    Signal { name: "suspended", scope: "sys/flags", kind: SigKind::Bit },
+    // ── 系统 · 时长（⭐ 毫秒：32 位 = 49.7 天；用 µs 的话只到 71 分钟，睡一觉就超）──
+    Signal { name: "suspend_ms", scope: "sys/dur", kind: SigKind::U32 },
 ];
 
-/// ⭐⭐ **名字前缀 ↔ 信号类型：一条机械检查**（用户 2026-12-05 定）
+/// ⭐⭐ **`scope` 的【类】那一层 ↔ 信号类型：一条机械检查**（用户 2026-12-05 定）
 ///
-/// | 前缀 | 必须是 | 为什么 |
-/// |---|---|---|
-/// | `t_` | **数值**（带时间戳，我们用 `U64`） | "值就是时间戳" |
-/// | `e_` | 事件（[`SigKind::Event`]） | 只在乎"发生了没有" |
-/// | `b_` | 1 位开关（[`SigKind::Bit`]） | 一根高/低的线 |
-/// | 其余 | 数值 | ⛔ **不许**再用上面三个前缀 |
+/// | 类（scope 最后一层） | 必须是 |
+/// |---|---|
+/// | `ts` | 数值（带时间戳）|
+/// | `dur` · `counts` | 数值 |
+/// | `flags` | [`SigKind::Bit`]（1 位）|
+/// | `ev` | [`SigKind::Event`]（纯事件，VCD 里是脉冲）|
+/// | 别的 | ⛔ **不认识 ⇒ 判错**（加一类就得同时改这儿 —— 故意的：**逼你想一遍**）|
 ///
-/// ⛔ 写错就**当场炸**（🧪 见 `每根信号的名字前缀_和它的类型对得上`）——
+/// ⛔ 写错就**当场炸**（🧪 见 `每根信号的类_和它的类型对得上`），
 ///    ⛔ 而不是等看波形时才发现"这根线怎么画得不对"。
-pub fn name_matches_kind(name: &str, kind: SigKind) -> bool {
-    if name.starts_with("t_") {
-        kind.is_value()
-    } else if name.starts_with("e_") {
-        kind == SigKind::Event
-    } else if name.starts_with("b_") {
-        kind == SigKind::Bit
-    } else {
-        kind.is_value()
+pub fn scope_matches_kind(scope: &str, kind: SigKind) -> bool {
+    let seg: Vec<&str> = scope.split('/').filter(|x| !x.is_empty()).collect();
+    // ⚠️ **现在是两层**（归属/类）⇒ 一层的不行、三层的也还不行。
+    //    ⭐ 等真要加第 3 层时，**回来改这里** —— 这就是"逼你想一遍" ✓
+    if seg.len() != 2 {
+        return false;
     }
+    match seg[1] {
+        "ts" | "dur" | "counts" => kind.is_value(),
+        "flags" => kind == SigKind::Bit,
+        "ev" => kind == SigKind::Event,
+        _ => false,
+    }
+}
+
+/// ⭐ **按【名字】取信号号** —— 测试和示例里用它，⛔ **别手抄数字**
+///
+/// 🧪 我手抄过一次 id 码，抓错了信号还以为是数据错了
+///    （同"手抄二进制字面量"那次一个形状：**能算出来的就别抄**）。
+pub fn sid_of(name: &str) -> Option<u16> {
+    SIGNALS
+        .iter()
+        .position(|s| s.name == name)
+        .map(|i| i as u16 + 1)
 }
 
 /// 信号号 → 定义（**1 起**；0 不是信号）
@@ -395,11 +433,16 @@ pub fn table_hash_of(signals: &[Signal]) -> u64 {
         for b in ((i + 1) as u16).to_le_bytes() {
             mix(b);
         }
+        // ⭐ **scope 也进指纹** —— 它是**显示契约**的一部分（改了就换了个样子）
+        for b in s.scope.as_bytes() {
+            mix(*b);
+        }
+        mix(0);
         mix(s.kind.width() as u8);
         for b in s.name.as_bytes() {
             mix(*b);
         }
-        mix(0); // 名字之间的分隔，防"ab"+"c" 和 "a"+"bc" 撞上
+        mix(0); // 分隔，防"ab"+"c" 和 "a"+"bc" 撞上
     }
     h
 }
@@ -506,7 +549,24 @@ impl Vcd {
         out.push_str("$version radxa-platform trace $end\n");
         out.push_str("$timescale 1us $end\n");
         out.push_str(&format!("$scope module {scope} $end\n"));
+        // ⭐ **顺着表走一遍**：scope 变了就开关一次 ——
+        //    ⚠️ 因为**表必须按 scope 有序**（🧪 有测试钉着），所以**不用做任何分组逻辑** ✓
+        //    ⭐ 还能更多层：这里是最长公共前缀那套，多少层都对 ✓
+        let mut cur: Vec<&str> = Vec::new();
         for (i, s) in signals.iter().enumerate() {
+            let want: Vec<&str> = s.scope.split('/').filter(|x| !x.is_empty()).collect();
+            let mut common = 0;
+            while common < cur.len() && common < want.len() && cur[common] == want[common] {
+                common += 1;
+            }
+            while cur.len() > common {
+                out.push_str("$upscope $end\n");
+                cur.pop();
+            }
+            for lvl in &want[common..] {
+                out.push_str(&format!("$scope module {lvl} $end\n"));
+                cur.push(lvl);
+            }
             let sid = (i + 1) as u16;
             out.push_str(&format!(
                 "$var wire {} {} {} $end\n",
@@ -515,7 +575,11 @@ impl Vcd {
                 s.name
             ));
         }
-        out.push_str("$upscope $end\n$enddefinitions $end\n");
+        while !cur.is_empty() {
+            out.push_str("$upscope $end\n");
+            cur.pop();
+        }
+        out.push_str("$enddefinitions $end\n");
         // 初始值：全 0（`$dumpvars` 是标准做法，viewer 靠它知道起点）
         out.push_str("#0\n$dumpvars\n");
         for (i, s) in signals.iter().enumerate() {
@@ -704,7 +768,7 @@ mod tests {
         encode(&Rec::hdr(table_hash()), &mut b);
         // 第 1 拍
         encode(&Rec::ts(s.next(), 0), &mut b);
-        encode(&Rec::val(s.next(), 1, 1), &mut b); // t_tick
+        encode(&Rec::val(s.next(), sid_of("tick").unwrap(), 0), &mut b); // ⭐ 值 = 时间戳
         encode(&Rec::val(s.next(), 2, 20000), &mut b); // period
         encode(&Rec::val(s.next(), 3, 3000), &mut b); // work
         // 第 2 拍
@@ -884,9 +948,9 @@ mod tests {
         //    ⇒ "事件画成脉冲"这条画法**只能用合成表验** —— 这就是 [`Vcd::new_with`] 存在的理由。
         //    ⛔ 不留一条**没人走过**的分支（同仓库那条："一个没人用的判据比没有更坏"）。
         static SYN: &[Signal] = &[
-            Signal { name: "t_a", kind: SigKind::U64 },   // 带时间戳的信号
-            Signal { name: "e_b", kind: SigKind::Event }, // ⭐ 事件
-            Signal { name: "b_c", kind: SigKind::Bit },   // 1 位开关
+            Signal { name: "a", scope: "x/ts", kind: SigKind::U64 },   // 带时间戳
+            Signal { name: "b", scope: "x/ev", kind: SigKind::Event }, // ⭐ 事件
+            Signal { name: "c", scope: "x/flags", kind: SigKind::Bit }, // 1 位开关
         ];
         let mut v = Vcd::new_with("t", SYN);
         v.push(&Rec::hdr(table_hash_of(SYN))).expect("指纹要按【这张表】算");
@@ -960,15 +1024,17 @@ mod tests {
         let (vcd, d) = to_vcd(&b, "robotd").expect("这段是好的，该解出来");
         assert_eq!(d.tail, 0);
         assert!(vcd.contains("$scope module robotd $end"));
-        assert!(vcd.contains("t_tick"));
+        assert!(vcd.contains("$scope module loop $end"), "要有一层归属 scope");
+        assert!(vcd.contains("$scope module ts $end"), "要有一层类 scope");
+        assert!(vcd.contains("tick $end"), "叶名不带前缀");
         assert!(vcd.starts_with("$version"));
     }
 
     #[test]
     fn 信号号0不是信号() {
         assert!(signal(0).is_none());
-        assert_eq!(signal(1).unwrap().name, "t_tick");
-        assert_eq!(signal(SIGNALS.len() as u16).unwrap().name, "w_suspend_ms");
+        assert_eq!(signal(1).unwrap().name, "tick");
+        assert_eq!(signal(SIGNALS.len() as u16).unwrap().name, "suspend_ms");
         assert!(signal(SIGNALS.len() as u16 + 1).is_none());
     }
 
@@ -1115,30 +1181,72 @@ mod tests {
     // ── ⭐ 下面两条钉的是"信号名前缀 ↔ 类型"（用户 2026-12-05 定）──
 
     #[test]
-    fn 每根信号的名字前缀_和它的类型对得上() {
+    fn 每根信号的类_和它的类型对得上() {
         for s in SIGNALS {
             assert!(
-                name_matches_kind(s.name, s.kind),
-                "名字 `{}` 和它的类型 {:?} 对不上 —— 前缀约定见 `name_matches_kind`",
+                scope_matches_kind(s.scope, s.kind),
+                "`{}` 的 scope「{}」和它的类型 {:?} 对不上 —— 见 `scope_matches_kind`",
                 s.name,
+                s.scope,
                 s.kind
             );
         }
         // ⭐ 负向：写错要**当场判错**，不能靠人看
-        assert!(!name_matches_kind("t_a", SigKind::Event), "t_ 是带时间戳的数值，不是事件");
-        assert!(!name_matches_kind("t_a", SigKind::Bit), "t_ 不是开关");
-        assert!(!name_matches_kind("e_a", SigKind::U64), "e_ 是纯事件，不是数值");
-        assert!(!name_matches_kind("e_a", SigKind::Bit), "e_ 不是开关");
-        assert!(!name_matches_kind("b_a", SigKind::U64), "b_ 是 1 位开关，不是数值");
-        assert!(!name_matches_kind("b_a", SigKind::Event), "b_ 是电平，不是事件");
+        assert!(!scope_matches_kind("loop/flags", SigKind::U32), "flags 必须是 1 位");
+        assert!(!scope_matches_kind("loop/dur", SigKind::Bit), "dur 是数值");
+        assert!(!scope_matches_kind("loop/ev", SigKind::U64), "ev 是纯事件");
+        assert!(!scope_matches_kind("loop/ts", SigKind::Bit), "ts 是数值");
+        assert!(!scope_matches_kind("loop/whatever", SigKind::U32), "⛔ 不认识的类要判错");
+        assert!(!scope_matches_kind("dur", SigKind::U32), "⚠️ 只有一层也不行（类要单独一层）");
         // ✅ 正向
-        assert!(name_matches_kind("t_a", SigKind::U64));
-        assert!(name_matches_kind("e_a", SigKind::Event));
-        assert!(name_matches_kind("b_a", SigKind::Bit));
-        assert!(name_matches_kind("period_us", SigKind::U32), "数值信号不带前缀");
-        assert!(!name_matches_kind("t_a", SigKind::U32) || true);
-        // ⚠️ 故意的：`t_` 允许任何**数值**类型（时间戳也可能用 u32）
-        assert!(name_matches_kind("t_a", SigKind::U32));
+        assert!(scope_matches_kind("loop/dur", SigKind::U32));
+        assert!(scope_matches_kind("bus/counts", SigKind::U8));
+        assert!(scope_matches_kind("sys/flags", SigKind::Bit));
+        assert!(scope_matches_kind("x/ev", SigKind::Event));
+    }
+
+    #[test]
+    fn 表必须按scope有序() {
+        // ⭐ 写出侧靠这条**省掉了分组逻辑**（scope 一变就开关一次）
+        let mut seen: Vec<&str> = Vec::new();
+        for s in SIGNALS {
+            match seen.last() {
+                Some(last) if *last == s.scope => {}
+                _ => {
+                    assert!(
+                        !seen.contains(&s.scope),
+                        "scope「{}」被拆成了不连续的两段 —— 表没按 scope 排好",
+                        s.scope
+                    );
+                    seen.push(s.scope);
+                }
+            }
+        }
+        // ⭐ 而且**每根信号都要有 scope**（不能空着）
+        for s in SIGNALS {
+            assert!(!s.scope.is_empty(), "`{}` 没写 scope", s.name);
+            assert_eq!(
+                s.scope.split('/').count(),
+                2,
+                "`{}` 的 scope 该是两层（归属/类）—— 现在定案就是两层",
+                s.name
+            );
+        }
+    }
+
+    #[test]
+    fn 按名字能取到信号号() {
+        // ⭐ 测试和示例一律用它，⛔ 别手抄数字（我栽过一次）
+        assert_eq!(sid_of("tick"), Some(1));
+        assert_eq!(sid_of("period_us"), Some(2));
+        assert_eq!(sid_of("missed"), Some(11));
+        assert_eq!(sid_of("suspend_ms"), Some(13));
+        assert_eq!(sid_of("不存在的"), None);
+        // 表里 13 根，号从 1 连到 13
+        assert_eq!(SIGNALS.len(), 13);
+        for (i, s) in SIGNALS.iter().enumerate() {
+            assert_eq!(sid_of(s.name), Some(i as u16 + 1), "`{}` 的号对不上", s.name);
+        }
     }
 
     /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。
@@ -1151,22 +1259,23 @@ mod tests {
         /// 一个真实的控制拍：**每拍发全**（用户定的）
         fn one_tick(out: &mut Vec<u8>, s: &mut Seq, t: u64, period: u64) {
             encode(&Rec::ts(s.next(), t), out);
-            encode(&Rec::val(s.next(), 1, t), out); // ⭐ t_tick：值 = 时间戳
-            for (i, v) in [
-                (2u16, period),
-                (3, 3000),
-                (4, 1500),
-                (5, 800),
-                (6, 600),
-                (7, period - 6000),
-                (8, 0),
-                (9, 0),
-                (10, 0),
-                (11, 0),
-                (12, 10),
-                (13, 0),
+            encode(&Rec::val(s.next(), sid_of("tick").unwrap(), t), out); // ⭐ 值 = 时间戳
+            // ⚠️ **按名字取号**（和示例生成器同一个理由：⛔ 别手抄数字）
+            for (name, v) in [
+                ("period_us", period),
+                ("work_us", 3000),
+                ("read_us", 1500),
+                ("calc_us", 800),
+                ("write_us", 600),
+                ("idle_us", period - 6000),
+                ("all_missing", 0),
+                ("release", 0),
+                ("writes", 10),
+                ("missed", 0),
+                ("suspended", 0),
+                ("suspend_ms", 0),
             ] {
-                encode(&Rec::val(s.next(), i, v), out);
+                encode(&Rec::val(s.next(), sid_of(name).unwrap(), v), out);
             }
         }
 
@@ -1217,25 +1326,27 @@ mod tests {
         let mut t = 0u64;
         for i in 0..24 {
             encode(&Rec::ts(s.next(), t), &mut b);
-            encode(&Rec::val(s.next(), 1, t), &mut b); // ⭐ t_tick：**值就是这一拍的时间戳**
+            encode(&Rec::val(s.next(), sid_of("tick").unwrap(), t), &mut b); // ⭐ 值就是这一拍的时间戳
             // ⭐ 第 12 拍：**故意卡一下**（45 ms，超过 20 ms 的预算）
             let period = if i == 12 { 45000 } else { 20000 };
-            for (sid, v) in [
-                (2u16, period),
-                (3, if i == 12 { 43000 } else { 3000 }),
-                (4, 1500),
-                (5, 800),
-                (6, 600),
-                (7, period - 6000),
+            // ⚠️ **按名字取号** —— ⛔ 别手抄数字（我手抄过一次，把 10 发给了现在 1 位的开关，
+            //    被 `ValueTooWide` 当场逮住 —— 又一次印证"能算出来的就别抄"）
+            for (name, v) in [
+                ("period_us", period),
+                ("work_us", if i == 12 { 43000 } else { 3000 }),
+                ("read_us", 1500),
+                ("calc_us", 800),
+                ("write_us", 600),
+                ("idle_us", period - 6000),
                 // ⭐ 第 18 拍：**整拍一台都没读到**
-                (8, if i == 18 { 1 } else { 0 }),
-                (9, 0),
-                (10, 0),
-                (11, if i == 18 { 10 } else { 0 }),
-                (12, if i == 18 { 0 } else { 10 }),
-                (13, 0),
+                ("all_missing", if i == 18 { 1 } else { 0 }),
+                ("release", 0),
+                ("writes", if i == 18 { 0 } else { 10 }),
+                ("missed", if i == 18 { 10 } else { 0 }),
+                ("suspended", 0),
+                ("suspend_ms", 0),
             ] {
-                encode(&Rec::val(s.next(), sid, v), &mut b);
+                encode(&Rec::val(s.next(), sid_of(name).expect("示例里的名字写错了"), v), &mut b);
             }
             t += period;
         }

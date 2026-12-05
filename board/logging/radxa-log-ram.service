@@ -1,0 +1,39 @@
+# ⭐ 「**日志不许偷偷写 SD**」的落点（`board/machine.conf` 的 `log.sd = off` 时才会进场景包）
+#
+# ── 为什么是"再盖一层 tmpfs"，而不是"关掉 ramlog / logrotate" ──────────
+#   🧪 2026-12-05/06 实测：`log.storage = volatile` **只管住 journald**，往 SD 写的还有两家：
+#     · **Armbian 的 ramlog**：`armbian-ramlog stop`（关机）和 `ExecReload` 会把
+#       `/var/log` **rsync 回 `/var/log.hdd`**（🧪 它自己的日志写着 `sent 796,267 bytes`）
+#     · **logrotate**：好几条 `olddir` 直接指向 `/var/log.hdd/`
+#   ⛔ 这两家的配置（`/etc/logrotate.d/`、`/usr/lib/armbian/*`）**都不在场景包白名单里**
+#      ⇒ **OTA 根本改不动**。⇒ 只能从**目的地**下手：把那个目录盖成内存。
+#
+# ── ⚠️⚠️ 为什么是 `service` 而不是 `.mount` 单元 ─────────────────────
+#   🧪 我先写的是 `var-log.hdd.mount`（tmpfs）—— **不生效**：
+#     `systemctl start` 报成功，而 `findmnt` 里它还是 SD 上那份。原因两条：
+#      ① `/var/log.hdd` 是 **Armbian 脚本开机 `mount --bind` 出来的**（不是 fstab 条目）；
+#      ② systemd 看到**那个路径已经挂着东西**，就把这个 .mount 单元当成 **active**，
+#         **压根不去执行挂载** ✗（`systemctl status` 里显示的是那次 bind 的参数）
+#   ⇒ 换成一个普通 oneshot 服务，自己调 `mount` —— **不经过路径那套逻辑** ✓
+#
+# ── 顺序 ────────────────────────────────────────────────────────────
+#   `After=armbian-ramlog.service`：**必须是它之后** —— 它先 bind 出 `/var/log.hdd`
+#   （并往 `/var/log` 挂 zram），我们再盖一层 tmpfs 上去 ✓
+#   关机时那一层由内核收掉 ✓（**数据丢了 —— 那正是要的**：不写 SD 就没有"过重启"的日志）
+#   ⚠️ 上面那份 SD 上的旧日志**不会被删**（只是被盖住看不见）——
+#      开机时 ramlog 的"恢复"那一步是**读**它（读 SD 不算写 SD）✓
+[Unit]
+Description=/var/log.hdd 盖一层 tmpfs（日志不写 SD）
+After=armbian-ramlog.service
+ConditionPathIsDirectory=/var/log.hdd
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# ⚠️ 调**我们自己的脚本**（⛔ 不直接调 `/bin/mount`：那是基镜像的文件，
+#    而 `make-scenario.sh` 有一条判据"ExecStart 指向的文件必须进包" —— 🧪 第一版就是这么炸的）
+ExecStart=/usr/local/sbin/log-ram.sh up
+ExecStop=/usr/local/sbin/log-ram.sh down
+
+[Install]
+WantedBy=multi-user.target

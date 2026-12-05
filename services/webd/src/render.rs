@@ -140,6 +140,8 @@ details{margin-top:12px;border:1px solid var(--border);border-radius:10px;backgr
    （而调试页那个折叠块有 `details pre{max-height:50vh;overflow:auto}` —— 两边不一致）
    🧪 2026-12-05 用户："会超出页面布局，没有像 trace-view 那样可以左右上下拖动" */
 pre.log{margin:0;max-height:60vh;overflow:auto;white-space:pre;font-size:11px;line-height:1.5}
+/* ⭐ 嵌进来的时序面板（`/trace`）—— 给它一块够大的地方，别让它缩成一条缝 */
+iframe.embed{width:100%;height:74vh;border:1px solid var(--border);border-radius:10px;background:var(--plane)}
 summary{cursor:pointer;padding:8px 12px;font-size:11px;color:var(--ink2)}
 details pre{margin:0;padding:0 12px 12px;max-height:50vh;overflow:auto;font-size:11px;
  line-height:1.5;white-space:pre-wrap;word-break:break-all;
@@ -168,6 +170,11 @@ pub(crate) enum Mode {
     ///    🔁 同 [08-界面与面板] 那条规矩：**动作/工具不能挂在自刷新的页上**。
     ///    表现：`#live` 不带 `data-api`，而 JS 那边**没有 data-api 就不起定时器**。
     Link,
+    /// ⭐ **时序面板**（`/trace`）—— **把宿主机上那个面板嵌进来**（iframe）。
+    ///    ⚠️ 面板本身**跑在你电脑上**（要写你电脑的盘、调你的 VS Code），⛔ 不在板子上；
+    ///    这里只是**给它一个位子**（用户 2026-12-06："不能直接嵌入在当前网页内吗？像日志一样"）。
+    ///    ⛔ 不自刷新：里面是个活页面，刷它等于每 5 秒重载那个面板 ✗
+    Trace,
 }
 
 /// ⭐⭐ **左边那个菜单**：`(菜单要的 key, 显示名, 链接)` —— 加一项就在这儿加一行。
@@ -178,6 +185,7 @@ const MENU: &[(&str, &str, &str)] = &[
     ("debug", "调试", "/debug"),
     ("log", "日志", "/log"),
     ("link", "链路", "/ws-test"),
+    ("trace", "时序", "/trace"),
 ];
 
 /// 页面上那段 JS。
@@ -321,6 +329,7 @@ pub(crate) fn page_shell(mode: Mode, inner: &str, extra: &str) -> String {
         Mode::Debug => ("debug", "/api/debug"),
         Mode::Log => ("log", "/api/log"), // ⭐ 日志页：自己刷自己
         Mode::Link => ("link", ""),       // 链路工具页：不自刷新，菜单高亮"链路"
+        Mode::Trace => ("trace", ""),     // 时序面板：不自刷新（里面是活的 iframe）
     };
     let api_attr = if api.is_empty() {
         String::new()
@@ -354,15 +363,6 @@ pub(crate) fn page_shell(mode: Mode, inner: &str, extra: &str) -> String {
         side.push_str(&format!(
             "<a class=\"{on}\" href=\"{href}\">{label}</a>",
             on = if *key == nav { "on" } else { "" }
-        ));
-    }
-    // ⭐ **工具**那一组：宿主机上的 trace 面板（**它不在板子上**，见 config::trace_url）
-    //    ⛔ 没配就**不出现**（一个点了没用的链接比没有更糟 —— 同"刷新下拉在不自刷新的页上要藏掉"）
-    if let Some(u) = config::trace_url() {
-        side.push_str(&format!(
-            "<div class=\"sect\">工具</div>\
-             <a class=\"ext\" href=\"{}\" target=\"_blank\" rel=\"noopener\">时序面板 ↗</a>",
-            html_escape(&u)
         ));
     }
     h.push_str(&format!(
@@ -622,6 +622,43 @@ fn log_filter_row(label: &str, opts: &[(String, String, String)], href: impl Fn(
 
 pub(crate) fn render_log_page(u: &str, m: &str) -> String {
     page_shell(Mode::Log, &log_card(u, m), "")
+}
+
+/// ⭐ **时序面板那一页**（`/trace`）—— 把**宿主机上那个面板**嵌进来（iframe）。
+///
+/// ⚠️⚠️ **面板不在板子上**：`tools/trace-view.py` 跑在**你电脑**上（它要写你电脑的盘、
+///    要调你的 VS Code 打开波形）。板子这里**只是给它一个位子** ——
+///    🧪 用户 2026-12-06："*工具中时序面板，不能直接嵌入在当前网页内吗？像日志一样*"
+///    （⭐ 之前我理解成"只放一条外链"，用户当场纠正过；这次是他要嵌进来）
+///
+/// ⚠️ **地址只能配**（`WEBD_TRACE_URL`）：板子**不知道**你电脑的 IP，也**探测不到**
+///    （它俩不在一个网段）⇒ 没配就**明确说"没配"**，⛔ 不摆一个永远连不上的框。
+/// ⚠️ 配了但面板没起来，iframe 里会是浏览器的"连不上"—— 那是**如实**的（面板确实没起）。
+pub(crate) fn render_trace_page() -> String {
+    let body = match config::trace_url() {
+        Some(u) => {
+            let ue = html_escape(&u);
+            format!(
+                "<div class=\"card\"><h2>时序面板</h2>\
+                 <p class=\"muted\">面板跑在 <b>你这台电脑</b>上（<code>{ue}</code>）—— \
+                 它要写你电脑的盘、要调你的 VS Code 打开波形，所以**不在板子上**。\
+                 这一页只是把它嵌进来。<br>\
+                 ⚠️ 面板**没起来**的话，这个框里会显示连不上 —— 那就是它真的没起 \
+                 （本机跑：<code>python3 tools/trace-view.py --host &lt;板子IP&gt;</code>）。</p>\
+                 <p><a class=\"chip\" href=\"{ue}\" target=\"_blank\" rel=\"noopener\">单独窗口打开 ↗</a></p>\
+                 <iframe class=\"embed\" src=\"{ue}\" title=\"trace-view 面板\"></iframe></div>"
+            )
+        }
+        None => "<div class=\"card\"><h2>时序面板</h2>\
+                 <p class=\"muted\">⚠️ <b>这台机器没配面板地址</b>（<code>WEBD_TRACE_URL</code>）—— \
+                 所以这里没有可嵌的东西。</p>\
+                 <p class=\"muted\">配法：在 <code>board/machine.conf</code> 的 webd 那行加 \
+                 <code>WEBD_TRACE_URL=http://&lt;你电脑的IP&gt;:8099</code>，\
+                 然后 <code>make apply S=&lt;场景&gt;</code>（⭐ 不用重出镜像）。\
+                 地址就是面板启动时打印的那一行。</p></div>"
+            .to_string(),
+    };
+    page_shell(Mode::Trace, &body, "")
 }
 
 /// ⭐ **日志那张卡片**（标题 + 说明 + 过滤按钮 + 日志本身）。

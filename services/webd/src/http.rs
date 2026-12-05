@@ -116,6 +116,12 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_log_page(&lu, &lm);
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
+        // ⭐ **时序面板那一页**（把宿主机上的面板 iframe 嵌进来）——
+        //    ⚠️ 它**没有 `/api/trace`**：里面是活的，⛔ 不需要（也不许）自刷新
+        "/trace" => {
+            let body = render_trace_page();
+            respond(&mut s, 200, "text/html; charset=utf-8", &body)
+        }
         "/api/log" => {
             let (lu, lm) = query_pairs(&query, "u", "m");
             let body = render::log_card(&lu, &lm);

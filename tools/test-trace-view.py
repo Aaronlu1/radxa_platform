@@ -115,23 +115,48 @@ if bad:
 else:
     print(f"✅ {len(CASES)} 支全对（六种回话 + 认不出 + 没回话 + 连不上）")
 
-# ── ⭐ 第 10 支：**转折**（录着 → 完了，日志块里要补一行"结束"）──────────────
-#    🧪 用户 2026-12-05："日志窗口不会显示停止信息，每次采集都只有开始" ——
-#    根因是那个日志块**只记你按过的键**，而**超时自停是板子上发生的**。
-#    ⚠️ 这一支**要连着问两拍**（第一拍录着、第二拍完了）—— 单拍问不出转折来。
+# ── ⭐ 第 10 支：**结束那一行**（用户 2026-12-05："日志窗口不会显示停止信息，每次采集都只有开始"）
+#    ⚠️ 根因：日志块**只记你按过的键**，而**超时自停是板子上发生的** —— 面板从没去过问。
+#    ⚠️ 这一支**要有三步**：先按 ▶ 开始（面板才知道"这一段是我起的"），
+#       再让它看到 `done`（补"结束"那行），最后**再看一眼**（⛔ 不能记两遍）。
+#    ⭐ 判据按**序号**（`rec_seq`），⛔ 不是"上一拍是不是 recording" ——
+#       后者一旦没人轮询就永远补不上（🧪 第一版就是这么漏的）。
 t_bad = 0
+
+
+def get(path="/"):
+    return urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5).read().decode()
+
+
 try:
     cur[0] = "正在录"
-    urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read()
+    get("/go?op=start&timeout=3")            # ① 面板"自己起了一段"
+    get("/")                                 # （状态那拍：正在录）
     cur[0] = "超时自停"
-    body = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
-    if "■ 录完了" in body and "超时自停" in body:
-        print("  ✅ 转折     面板日志里补上了「■ 录完了（超时自停）…」")
+    body = get("/")                          # ② 板子自己停了
+    n1 = body.count("■ 录完了")
+    body2 = get("/")                         # ③ 再看一眼
+    n2 = body2.count("■ 录完了")
+    if n1 == 1 and n2 == 1:
+        print("  ✅ 结束行   补上了，而且**只记一次**（不是每拍都记）")
     else:
         t_bad = 1
-        print("  ❌ 转折     录完了，但面板日志块里没有「■ 录完了」那行")
+        print(f"  ❌ 结束行   第一次 {n1} 次、第二次 {n2} 次（该各 1 次）")
+
+    # ⚠️ **人按的停止**不补（`do()` 里按 ■ 时已经记过一行了 —— 别记两遍）
+    #    ⚠️ 判据看的是**增量**，⛔ 不是"整页里有没有" —— 日志块是**累积**的，
+    #       前面那一步记过的还留在上面（🧪 我第一版就这么误判了一次）
+    before = get("/").count("■ 录完了")
+    cur[0] = "人按停的"
+    get("/go?op=start&timeout=3")            # 再起一段（rec_seq +1）
+    after = get("/").count("■ 录完了")
+    if after == before:
+        print("  ✅ 人按停   没**多**记一行（按 ■ 时已经记过了，不重复）")
+    else:
+        t_bad = 1
+        print(f"  ❌ 人按停   多记了一行（{before} → {after}）—— 该由 ■ 那一步记，别记两遍")
 except Exception as e:  # noqa: BLE001
     t_bad = 1
-    print(f"  ❌ 转折     跑不起来：{type(e).__name__}: {e}")
+    print(f"  ❌ 结束行   跑不起来：{type(e).__name__}: {e}")
 
 sys.exit(1 if (bad or t_bad) else 0)

@@ -124,6 +124,49 @@ window.WS_HOST = location.host;          // ⭐ 默认 = **你现在走的这条
 ///    就是"换成用那条链路打开这一页"（那正是"用那条链路"最直白的做法）✓
 /// ⭐ 清单里**每条都列**（含你现在走的这条）—— 它是**唯一一定能用的**一条，
 ///    拿它当基准，别的连不上时你才知道"是这条链路不通"而不是"这个页面没了"。
+/// 这个地址是不是**本机**的？是的话给它那个网卡名（`10.55.0.1` → `usb0`）。
+/// ⚠️ 用 `ip -4 -o addr`（一次进程调用）而不是自己解析 `/proc/net/fib_trie` ——
+///    那个格式是内核内部结构，**不是接口**，解析它等于把实现细节当地址簿用。
+/// ⛔ 别人的地址返回 `None`（我们**看不到**别人的链路状态，不猜）。
+fn local_iface_of(host: &str) -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        // 形如： `2: usb0    inet 10.55.0.1/24 scope global usb0\  ...`
+        let mut it = line.split_whitespace();
+        let (Some(_idx), Some(ifc)) = (it.next(), it.next()) else { continue };
+        let Some(pos) = line.find("inet ") else { continue };
+        let ip = line[pos + 5..].split('/').next().unwrap_or("");
+        if ip == host {
+            return Some(ifc.trim_end_matches(':').to_string());
+        }
+    }
+    None
+}
+
+/// 那个网卡的链路状态：`("usb0", "无载波")` / `("usb0", "up")`。
+/// ⭐ `carrier` = **对面有没有东西**（0 = 电缆没接/对面没起来）；`operstate` 是系统的说法
+fn link_state(iface: &str) -> Option<(String, String)> {
+    let rd = |f: &str| {
+        std::fs::read_to_string(format!("/sys/class/net/{iface}/{f}"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let carrier = rd("carrier")?;
+    let oper = rd("operstate").unwrap_or_default();
+    let word = match carrier.as_str() {
+        "1" => "有载波 up".to_string(),
+        _ => format!("**无载波**（{oper}）—— 电缆没接/对面没起来"),
+    };
+    Some((iface.to_string(), word))
+}
+
 fn links_html(links: &[robot_core::links::Link]) -> (String, String) {
     if links.is_empty() {
         return (
@@ -135,9 +178,18 @@ fn links_html(links: &[robot_core::links::Link]) -> (String, String) {
     let mut js = String::from("{");
     for (i, l) in links.iter().enumerate() {
         let addr = l.addr();
+        // ⭐⭐ **这条链路的网卡，在板上是什么状态**（🧪 2026-12-06 用户报"USB 模式没法工作"，
+        //    而真相是**链路本身没起来**：板上 `usb0` 无载波、收发包 0 ——
+        //    这种事**板子自己知道**（读 `/sys/class/net/<网卡>/carrier`）⇒ 直接摆出来，
+        //    省得下次又去猜是"页面坏了"还是"线没接"）
+        //    ⚠️ 只对**本机地址**有意义 —— 别人的地址我们看不到它的链路（⛔ 不猜、不显示）
+        let state = local_iface_of(&l.host)
+            .and_then(|ifc| link_state(&ifc))
+            .map(|(ifc, s)| format!("<span class=\"sstate\">{ifc} {s}</span>"))
+            .unwrap_or_default();
         chips.push_str(&format!(
             "<a class=\"lk\" href=\"http://{addr}/ws-test\" data-host=\"{addr}\" \
-             onclick=\"return pickLink(this)\">{name}</a> ",
+             onclick=\"return pickLink(this)\">{name}</a>{state} ",
             name = html_escape(&l.name),
         ));
         if i > 0 {

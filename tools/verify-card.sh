@@ -114,6 +114,20 @@ else
     no "日志只有一份" "rsyslog 是 $rs_en —— 多一份内存日志（~4.7 MB）+ 每行多一遍处理（该 mask）"
 fi
 
+# ⭐ ⭐ **日志不许偷偷写 SD**（`log.sd = off`）：`/var/log.hdd` 该是 **tmpfs**
+#    ⚠️ 这一条**当初特别容易漏**：`log.storage = volatile` 只管住 journald，
+#       而 Armbian 的 ramlog（rsync）和 logrotate 的 `olddir` **还在往 SD 上写**
+#       （🧪 2026-12-05 实测：每天 ~1 MB）。判据就看那个目录挂在什么上 ✓
+# ⚠️⚠️ **别用 `findmnt` 判这个**：那个目录上**叠了两层**（Armbian bind 的 SD 那份 + 我们盖的
+#    tmpfs），`findmnt <路径>` 会**打两行** —— 🧪 我第一版按一行判 ⇒ **误报 ❌**（它读到的是
+#    底下那层 ext4，而实际生效的是上面那层）。`stat -f` 看的是**最上面**那层 ✓
+hdd_fs=$(stat -f -c %T /var/log.hdd 2>/dev/null || true)
+case "$hdd_fs" in
+    tmpfs) ok "日志不写 SD" "/var/log.hdd 最上层是 tmpfs（ramlog/轮转写它都落在内存）" ;;
+    "")    no "日志不写 SD" "/var/log.hdd 读不到类型" ;;
+    *)     no "日志不写 SD" "/var/log.hdd 最上层是 $hdd_fs（在 SD 上）—— ramlog/轮转每天会写 ~1 MB" ;;
+esac
+
 hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
 # ⚠️⚠️ `fuser` **不加 `sudo` 看不见别人家的进程**（`robotd` 跑在 `robotd` 用户下）。
 #    🧪 踩过：脚本报"没人占"，而**同一份输出的第 3 节里 IMU 的 ts 明明在走** ——

@@ -56,7 +56,7 @@ h1{font-size:15px;margin:0 0 4px}
 </style>%REFRESH%</head><body>
 <h1>trace-view <span class="st">· 板上时序 trace 的上位机</span></h1>
 <p class="st">板子 <b>%HOST%</b></p>
-<p class="phase %PHCLS%"><span class="live %ON%"></span>%STATE%</p>
+<p class="phase %PHCLS%"><span class="live %ON%"></span><b>现在：</b>%STATE%</p>
 <form method="get" action="/go">
   <input type="hidden" name="op" value="start">
   <p>输出目录 <input type="text" name="dir" value="%DIR%"> （这个进程写盘 —— 浏览器不给选，见脚本注释）</p>
@@ -69,6 +69,7 @@ h1{font-size:15px;margin:0 0 4px}
      <a class="btn" href="/go?op=view&dir=%DIRQ%">打开波形</a>
      <a class="btn" href="/">刷新</a></p>
 </form>
+<p class="st">日志（**发生过的事** —— 每一步都来自板子的真实状态；上面那行只回答"现在"）</p>
 <pre>%LOG%</pre>
 </body></html>"""
 
@@ -221,6 +222,8 @@ def do(op, q):
         CFG.timeout = secs
         t, _ = ws([f"trace op=start timeout_ms={secs * 1000}"])
         log(f"▶ 开始（上限 {secs} 秒）→ {t[-1] if t else '（没回话）'}")
+        # ⭐ 给这一段起个"号"：结束那一行靠它认"这段记过没有"（见状态那段的注释）
+        CFG.rec_seq = getattr(CFG, "rec_seq", 0) + 1
     elif op == "stop":
         t, _ = ws(["trace op=stop"])
         log(f"■ 停止 → {t[-1] if t else '（没回话）'}")
@@ -336,10 +339,13 @@ class H(BaseHTTPRequestHandler):
                 #    "日志窗口不会显示停止信息，每次采集都只有开始，而板子的 /log 里是有的"
                 #    ⚠️ 根因：这个日志块**只记你按过的键**（`do()` 里 `▶ 开始` / `■ 停止`），
                 #       而**超时自停是板子上发生的** —— 面板从没去过问 ⇒ 只有开始 ✗
-                #    ⭐ 所以：**看见 `recording → done` 这个转折就补一条**（一次，不是每拍）
-                #       （录着的时候页面每秒自刷 ✓，所以这个转折一定看得见）
-                if getattr(CFG, "last_state", "") == "recording":
-                    log(f"■ 录完了（{why}）· {n} 条 / {b} 字节 —— **板子那边自己停的**（超时到点）")
+                #    ⭐ 判"这一段的结束还没记过"用**序号**（`rec_seq` 每按一次 ▶ 开始 +1），
+                #       ⛔ **不用"上一拍是不是 recording"**：那样一旦没人轮询（比如你切到别的标签页、
+                #          或者面板刚起来）就**永远补不上** —— 🧪 第一版就是这么漏的。
+                #    ⚠️ "人按的停止"那种**不补**：`do()` 里按 ■ 时已经记过一行了（别记两遍）
+                if why != "人按的停止" and getattr(CFG, "done_logged", 0) != getattr(CFG, "rec_seq", 0):
+                    log(f"■ 录完了（{why}）· {n} 条 / {b} 字节 —— **板子那边自己停的**")
+                    CFG.done_logged = getattr(CFG, "rec_seq", 0)
             elif st == "idle":
                 state = "还没开始"
             else:

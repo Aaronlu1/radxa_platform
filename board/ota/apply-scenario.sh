@@ -298,6 +298,7 @@ for f in "$STAGE"/etc/systemd/system/*; do
         say "mask 了 $u（它本来就停着）"
     fi
 done
+
 for s in $NEWSVCS; do
     systemctl enable "$s" >/dev/null 2>&1 || true
     systemctl start "$s" 2>/dev/null && say "起了 $s" || say "⚠️ $s 起不来"

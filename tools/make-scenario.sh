@@ -117,6 +117,12 @@ write_dropin() { # $1=目标文件  $2=来源说明（写进文件头）  $3=环
 
 DESC="$(scen_get desc)"
 SERVICES="$(scen_get services)"
+# ⭐ 「日志不许偷偷写 SD」那个服务是**机器事实**（`log.sd = off` ⇒ 要它）——
+#    ⚠️ 所以**在这里自动加**，⛔ 不让每个场景的 `services` 都去写一遍
+#    （那会让"换台机器不改场景"这条规矩破功：这条**不是**"这张卡干什么"）
+if [ "$(mach_get log.sd)" = off ]; then
+    SERVICES="$SERVICES radxa-log-ram"
+fi
 BINS="$(scen_get tools)"
 # ⭐⭐ 场景写的是 **角色名**（`modules = audio head-imu`），
 #    这里把它**展开成型号** —— `角色 → 型号` 的表在 machine.conf（`kernel.module.<角色>`）。
@@ -334,6 +340,38 @@ if [ "$(mach_get log.rsyslog)" = off ]; then
     echo "    rsyslog：**mask 掉**（log.rsyslog=off）—— 那份日志和 journald 重复，已无人读它"
 else
     echo "    rsyslog：留着（log.rsyslog 不是 off）"
+fi
+
+# ── ⭐ 日志不许偷偷写 SD（`log.sd = off`，见 board/machine.conf 里那段为什么）──
+#    ⭐⭐ **一个挂载点盖住两路**：Armbian 的 ramlog 会 rsync `/var/log` 过去，
+#       logrotate 还有好几条 `olddir` 直接指到那儿 —— 把**那个目录**挂成 tmpfs，
+#       不管谁写，写到的都是内存 ✓（⛔ 不用去逐个关那些服务/规则，也**关不动**：
+#       `/etc/logrotate.d/` 和 Armbian 的脚本**都不在**场景包白名单里）
+#    ⭐ `Before=local-fs.target` + `WantedBy=local-fs.target`：开机就把 mount 建起来，
+#       于是后面跑的 `armbian-ramlog.service`（After=local-fs.target）写的是内存 ✓
+#    ⚠️ 挂载点**必须已存在**（`/var/log.hdd` 是镜像里就有的目录 ✓）；⛔ 不建、不自作主张删文件
+if [ "$(mach_get log.sd)" = off ]; then
+    # 那个 tmpfs 覆盖层由**服务表那一行**（`radxa-log-ram`）+ 上面 SERVICES 自动加进来 ✓
+    echo "    日志写 SD：**关掉**（log.sd=off）—— 装了 radxa-log-ram（给 /var/log.hdd 盖 tmpfs）"
+    # ⭐ 再补一刀：把 Armbian ramlog 的"**往 SD 同步**"那两个入口清掉
+    #    （`ExecStop` = 关机时同步、`ExecReload` = 被 logrotate 触发时同步）
+    #    ⚠️ 光靠上面那层 tmpfs 也行（它就盖在目的地），但**关机顺序不由我们定**：
+    #       万一 tmpfs 先被收掉再跑 ExecStop，就会**写回底层那个 bind**（= SD）✗
+    #    ⇒ 所以这两条**直接清空**（drop-in 的路径在场景包白名单里 ✓，而且**得写它、只能这么改**）
+    #    ⭐ 开机那一步（`armbian-ramlog start`：bind + 挂 zram + **从** SD 恢复日志）**留着** ——
+    #       它是**读** SD（不算写），而且 `/var/log` 的 zram 就靠它 ✓
+    mkdir -p "$STAGE/etc/systemd/system/armbian-ramlog.service.d"
+    cat > "$STAGE/etc/systemd/system/armbian-ramlog.service.d/10-no-sd.conf" <<'DROPIN'
+# ⭐ `log.sd = off`：**把"往 SD 同步"那两个入口清掉**（由 tools/make-scenario.sh 生成）
+#   `ExecStop` = 关机时 rsync 回 /var/log.hdd；`ExecReload` = logrotate 之后同步一次
+#   ⚠️ `ExecStart`（bind + 挂 zram + **从** SD 恢复）**留着** —— 那一步是读，不是写，
+#      而且 `/var/log` 挂内存全靠它。
+[Service]
+ExecStop=
+ExecReload=
+DROPIN
+else
+    echo "    ⚠️ 日志写 SD：**开着**（log.sd=$(mach_get log.sd)）—— logrotate/ramlog 会往 /var/log.hdd 写"
 fi
 
 # ── 元数据 + 校验 ────────────────────────────────────────────────

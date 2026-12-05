@@ -284,14 +284,17 @@ class H(BaseHTTPRequestHandler):
                 refresh = '<meta http-equiv="refresh" content="1">'   # ⭐ 看着它走完
             elif st == "done":
                 phcls = "ok"
-                why = "超时自停" if kv.get("timeout") == "yes" else "人按的停止"
-                # ⚠️ 这两个旗标**必须露出来**：`full` = 没记完（有截断）· `saturated` = 有信号顶到上限
-                #    ——⭐ 不说的话，你看着 212 条会以为是全部（同"陈旧的 0"那类误解）
-                warn = ""
-                if kv.get("full") == "yes":
-                    warn += " ⚠️ 到上限自停，没记完"
-                if kv.get("saturated") == "yes":
-                    warn += " ⚠️ 有信号顶到上限（该加宽）"
+                # ⚠️ **三种停法，顺序和 robotd 一致**（want_stop > timeout > full）——
+                #    ⛔ 漏了 `full` 那种的话，会一边说"人按的停止"一边说"到上限自停"（自相矛盾 ✗）
+                if kv.get("timeout") == "yes":
+                    why = "超时自停"
+                elif kv.get("full") == "yes":
+                    why = "到缓冲上限，没记完"
+                else:
+                    why = "人按的停止"
+                # ⭐ `saturated` 必须露出来：有信号顶到上限 ⇒ 该把那根加宽
+                #    （⛔ 不说的话，你看着 212 条会**以为那是全部** —— 同"陈旧的 0"那类误解）
+                warn = " ⚠️ 有信号顶到上限（该加宽）" if kv.get("saturated") == "yes" else ""
                 state = f"✅ 录完了（{why}）· {n} 条 / {b} 字节 —— 点「⬇ 取回」{warn}"
             elif st == "idle":
                 state = "还没开始"

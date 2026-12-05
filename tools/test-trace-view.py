@@ -45,8 +45,12 @@ CASES = [
                     "saturated=no elapsed_ms=3000 trace_us_max=18"], "人按的停止", False),
     ("超时自停",   ["trace state=done records=212 bytes=1696 timeout=yes full=no "
                     "saturated=no elapsed_ms=10000 trace_us_max=20"], "超时自停", False),
-    ("满+饱和",    ["trace state=done records=900 bytes=7200 timeout=yes full=yes "
-                    "saturated=yes elapsed_ms=4000 trace_us_max=31"], "没记完", False),
+    # ⚠️ 这两种是**真的会撞上**的形状（见 robotd：timeout 优先于 full）——
+    #    ⛔ 别把 timeout/full 同时写 yes：那一拍两个条件同时成立才可能，不是常态
+    ("到缓冲上限", ["trace state=done records=900 bytes=7200 timeout=no full=yes "
+                    "saturated=no elapsed_ms=4000 trace_us_max=31"], "没记完", False),
+    ("顶到上限",   ["trace state=done records=212 bytes=3392 timeout=yes full=no "
+                    "saturated=yes elapsed_ms=10000 trace_us_max=20"], "该加宽", False),
     ("还没开始",   [IDLE], "还没开始", False),
     ("板子乱说",   ["trace 谁能看懂这个"], "谁能看懂这个", False),
     ("没回话",     [], "没回话", False),

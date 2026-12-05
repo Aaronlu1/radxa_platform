@@ -8,15 +8,17 @@
     python3 tools/log-pull.py --json                       # stdout 只出一个 JSON 对象
 
 ── ⭐ 两个源，**别混**（🧪 2026-12-05 实测的，这是本工具存在的主要理由）──────
-  | 源 | 从哪读 | 里面有什么 |
+  | 源 | 从哪读 | 特点 |
   |---|---|---|
-  | `--src syslog`（默认）| **HTTP** `/api/log?u=&m=` —— ⭐ 和**网页那个日志页同一个** | rsyslog 的 `/run/log/syslog`。🧪 里面**没有** robotd/webd —— 它们打的是 journald |
-  | `--src journal`      | `ssh … journalctl` | ⭐ **我们自己的服务在这里**（robotd 的 `▶/■ 录` 那些）|
+  | `--src syslog`（默认）| **HTTP** `/api/log?u=&m=` —— ⭐ 和**网页那个日志页同一个** | rsyslog 的 `/run/log/syslog`。⚠️ **只能 tail 最后 200 行、再过滤** ⇒ 大噪音下**看不到我们自己的服务**；而且 tag 是**程序名**（`audiod.sh`）不是单元名 |
+  | `--src journal`      | `ssh … journalctl` | ⭐ **能在源头按单元/级别过滤**（`-u robotd -n 200` 真的给你 robotd 的最后 200 行）|
 
   ⛔ 为什么默认给 syslog：**"页面上看到的"和"命令行拿到的"要永远是同一份**（一份解析，两处用）
      —— 除非你明确要看服务自己的话。
-  ⚠️ 但**正因为两边不一样**：`--src syslog -u robotd` 会**静默 0 行**（看着像"没有错误"✗）
-     ⇒ 所以这个脚本在"0 行 + 给了 `-u`"时**会主动提示**换 `--src journal` —— 别让"没测"装成"通过"。
+  ⚠️ **两条通路其实都有我们服务的日志**（journald 配着 `ForwardToSyslog=yes`）——
+     syslog 那条"看不到"是**窗口 + tag** 两个原因，⛔ **不是"源里没有"**
+     （⚠️ 我第一版就是这么写错的：把"读不到"当成了 0，见 [D-029 → D-031]）。
+  ⭐ 所以"0 行 + 给了 `-u`"时这个脚本**会主动把这两个原因说出来**，别让"没测"装成"通过"。
 
 ── ⭐ 两条讲究 ─────────────────────────────────────────────────────
   · ⭐ 打出来的就是**逐行原文**（syslog 那条只去掉 `<pre>` 包装 + HTML 反转义）——
@@ -171,11 +173,14 @@ def main():
             return 3
 
     # ⭐⭐ **0 行 + 指定了模块** ⇒ 主动说清"为什么"，别让它看着像"没有错误"
-    #    （🧪 2026-12-05 实测：`/run/log/syslog` 里 grep robotd|webd = **0** —— 我们的服务打在 journald）
+    #    ⚠️ 这个提示第一版写错过（说"syslog 里没有我们的服务"）—— 那是**读不到被当成 0**，
+    #       见 [D-029 → D-031]。**真实原因是这两个**（都在源那一侧，不是"没记"）：
     if not lines and a.src == "syslog" and a.u:
-        print(f"⚠️ 0 行 —— 但**别当成「{a.u} 没有问题」**："
-              f"`/run/log/syslog` 里根本没有我们自己的服务（🧪 robotd/webd 打在 journald）。"
-              f"想看它的话：`--src journal -u {a.u}`", file=sys.stderr)
+        print(f"⚠️ 0 行 —— 但**别当成「{a.u} 没有问题」**。两个原因："
+              f"① 这个源只 tail **最后 200 行**，而那段窗口被 systemd/ssh/sudo 占满 "
+              f"（🧪 我们的服务一条都排不进去）；"
+              f"② 这里的 tag 是**程序名**（比如 `audiod.sh`），不是单元名 ⇒ 对不上。"
+              f"想看它的话：`--src journal -u {a.u}`（⭐ 那边能在**源头**按单元过滤）", file=sys.stderr)
 
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:

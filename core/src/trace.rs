@@ -251,10 +251,17 @@ pub fn decode(buf: &[u8]) -> Decoded {
 pub enum SigKind {
     /// ⭐ **事件**：VCD 里是一根 1 位线，**在它的时刻拉高、下一个时刻回落** —— 看的是"**什么时候**"
     Event,
-    /// 1 位开关
+    /// 1 位开关 —— ⚠️ **必须保持 1 位**：声明成 64 位的话，波形里会画成
+    /// **一条 64 位总线**（而不是一根高/低的线），**没法看** ✗
     Bit,
-    U16,
-    U24,
+    /// ⭐⭐ **所有数值都是 64 位** —— 和线上那个 `value` 字段**同宽**（用户 2026-12-05 定）。
+    ///
+    /// ⭐ 这样换来的是一件很值的事：**`$var` 那句"承诺"永远不会被违反**
+    ///    （值本来就是 u64）⇒ 「某一拍超了 24 位、而声明还写着 24 位」这类
+    ///    **静默写坏**的可能性**从根上没有了**。
+    /// ⚠️ 原来分 `U16` / `U24` 是按"够用"省的 —— 那是**把一件容易错的事
+    ///    （声明必须 ≥ 实际值）留在了代码里**，而省下的只是表头几个字符。
+    U64,
 }
 
 impl SigKind {
@@ -262,10 +269,16 @@ impl SigKind {
     pub fn width(self) -> u32 {
         match self {
             SigKind::Event | SigKind::Bit => 1,
-            SigKind::U16 => 16,
-            SigKind::U24 => 24,
+            SigKind::U64 => 64,
         }
     }
+}
+
+/// ⭐ `v` 装得进 `w` 位吗？ —— [`Vcd::push`] 的那道护栏用它。
+///
+/// ⚠️ `w == 64` 时**直接算 1<<64 会溢出**，所以要先短路 —— 这是这条判据自己容易写错的地方。
+fn fits(w: u32, v: u64) -> bool {
+    w >= 64 || v < (1u64 << w)
 }
 
 /// 一根信号。
@@ -283,24 +296,24 @@ pub struct Signal {
 pub const SIGNALS: &[Signal] = &[
     // ── 节拍 ──
     Signal { name: "t_tick", kind: SigKind::Event },
-    // ── 每拍的量（µs，24 位够：16.7 s）——
+    // ── 每拍的量（µs）——
     //    ⭐ 四段拆分是最值钱的四个：没有它们只看到"这拍慢"，看不到"慢在读还是慢在写"
-    Signal { name: "w_period_us", kind: SigKind::U24 },
-    Signal { name: "w_work_us", kind: SigKind::U24 },
-    Signal { name: "w_read_us", kind: SigKind::U24 },
-    Signal { name: "w_calc_us", kind: SigKind::U24 },
-    Signal { name: "w_write_us", kind: SigKind::U24 },
+    Signal { name: "w_period_us", kind: SigKind::U64 },
+    Signal { name: "w_work_us", kind: SigKind::U64 },
+    Signal { name: "w_read_us", kind: SigKind::U64 },
+    Signal { name: "w_calc_us", kind: SigKind::U64 },
+    Signal { name: "w_write_us", kind: SigKind::U64 },
     // ⚠️ 名字别和下面的 `w_suspend_us` 混：这个循环**自己**的空闲段，那个是**系统睡眠**
-    Signal { name: "w_idle_us", kind: SigKind::U24 },
-    // ── 状态位 ──
+    Signal { name: "w_idle_us", kind: SigKind::U64 },
+    // ── 状态位（⚠️ 1 位，见 `SigKind::Bit` 那条注释）──
     Signal { name: "b_all_missing", kind: SigKind::Bit },
     Signal { name: "b_release", kind: SigKind::Bit },
     Signal { name: "b_suspended", kind: SigKind::Bit },
     // ── 计数 ──
-    Signal { name: "s_missed", kind: SigKind::U16 },
-    Signal { name: "s_writes", kind: SigKind::U16 },
+    Signal { name: "s_missed", kind: SigKind::U64 },
+    Signal { name: "s_writes", kind: SigKind::U64 },
     // ── 睡眠：这次睡了多久（从 CLOCK_BOOTTIME 差值算）──
-    Signal { name: "w_suspend_us", kind: SigKind::U24 },
+    Signal { name: "w_suspend_us", kind: SigKind::U64 },
 ];
 
 /// 信号号 → 定义（**1 起**；0 不是信号）
@@ -356,6 +369,8 @@ pub enum Error {
     BadVersion(u8),
     /// ⚠️ 序号**倒退**了（不是"丢了几条"—— 倒退说明这段流本身不对，⛔ 不许当丢失处理）
     SeqWentBackwards { want: u16, got: u16 },
+    /// ⚠️ 值装不进这根信号声明的位宽 —— ⛔ 写出去就是"比声明还宽的一行"，viewer 会截断且不报错
+    ValueTooWide { sid: u16, width: u32, value: u64 },
     /// 流头之前就来了数据
     MissingHeader,
 }
@@ -375,6 +390,10 @@ impl fmt::Display for Error {
             Error::SeqWentBackwards { want, got } => write!(
                 f,
                 "序号倒退了：期望 {want}，收到 {got} —— ⛔ 不把它当成「丢了几万条」"
+            ),
+            Error::ValueTooWide { sid, width, value } => write!(
+                f,
+                "信号 {sid} 声明的位宽是 {width}，装不下 {value} —— ⛔ 宁可不写，也不写一行宽过声明的值"
             ),
             Error::MissingHeader => write!(f, "流头（HDR）之前就来了数据"),
         }
@@ -525,6 +544,15 @@ impl Vcd {
                     return Err(Error::MissingHeader);
                 }
                 let s = signal(r.sid).ok_or(Error::UnknownSid(r.sid))?;
+                // ⭐⭐ **这道护栏是那道门的锁**：
+                //    现在所有数值信号都声明 64 位、而值本来就是 u64 ⇒ **它永远触发不了**。
+                //    ⚠️ 但"永不触发"正是我们要的 —— 而且哪天真有人加回一个窄类型，
+                //    这里会**当场拒绝**，⛔ 而不是静默写出一行宽过声明的值
+                //    （那种值 viewer 会截断或读错，**还不报错**）。
+                let w = s.kind.width();
+                if !fits(w, r.value) {
+                    return Err(Error::ValueTooWide { sid: r.sid, width: w, value: r.value });
+                }
                 let code = id_code(r.sid);
                 match s.kind {
                     SigKind::Event => {
@@ -937,6 +965,42 @@ mod tests {
             v.push(r).unwrap();
         }
         assert_eq!(v.lost, 300, "丢一整帧 300 条，要数得出来");
+    }
+
+    // ── ⭐ 下面两条钉的是"数值信号一律 64 位"（用户 2026-12-05 定）──
+
+    #[test]
+    fn 数值信号声明64位_而开关还是1位() {
+        let v = Vcd::new("t");
+        let head = v.text();
+        // ⭐ 逐根查一遍（别只看"有没有 64" —— 那是漏查），再数一遍总数
+        for (i, sig) in SIGNALS.iter().enumerate() {
+            let sid = (i + 1) as u16;
+            let line = format!("$var wire {} {} {} $end", sig.kind.width(), id_code(sid), sig.name);
+            assert!(head.contains(&line), "表里少了这一行：{line}");
+        }
+        // ⭐ 数出来：1 位的几根、64 位的几根
+        let n1 = head.matches("$var wire 1 ").count();
+        let n64 = head.matches("$var wire 64 ").count();
+        let want1 = SIGNALS.iter().filter(|s| s.kind.width() == 1).count();
+        let want64 = SIGNALS.iter().filter(|s| s.kind.width() == 64).count();
+        assert_eq!(n1, want1, "1 位的信号（事件+开关）该是 {want1} 根");
+        assert_eq!(n64, want64, "64 位的信号（所有数值）该是 {want64} 根");
+        assert!(n64 >= 8, "数值信号至少 8 根（8 个量 + 计数）");
+        assert_eq!(n1 + n64, SIGNALS.len(), "没有第三种宽度了（U16/U24 已删）");
+    }
+
+    #[test]
+    fn 值装不进声明宽度就不写_不许静默截断() {
+        // ⭐ 护栏本身（`fits`）—— ⚠️ w=64 时不能去算 1<<64（会溢出），先短路
+        assert!(fits(64, u64::MAX), "64 位装得下任何 u64");
+        assert!(fits(1, 0));
+        assert!(fits(1, 1));
+        assert!(!fits(1, 2), "1 位装不下 2");
+        assert!(fits(24, (1 << 24) - 1));
+        assert!(!fits(24, 1 << 24));
+        assert!(fits(0, 0), "0 位只装得下 0（边界，别 panic）");
+        assert!(!fits(0, 1));
     }
 
     /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。

@@ -673,11 +673,20 @@ pub(crate) fn log_card(u: &str, m: &str) -> String {
              ⭐ 过滤是在**源头**做的（`journalctl -u`）—— 所以「某个服务」给的是**它自己的**最后 {LOG_LINES} 行。",
             src.label()
         ),
-        LogSrc::Syslog => format!(
-            "⚠️ 源：{}（**读不到 journald** —— 少 `journalctl` 还是没权限？）· 最后 {LOG_LINES} 行。\
-             ⚠️ 这份只能 <b>先取最后 {LOG_LINES} 行再筛</b> ⇒ 上面按单元筛**常常一条都筛不到**（那不是「没有问题」）。",
-            src.label()
-        ),
+        LogSrc::Syslog => {
+            // ⚠️ 那份文件**可能压根不在** —— 这版起这台机器上 rsyslog 已经关了
+            //    （`log.rsyslog = off`，见 board/machine.conf）⇒ 如实说，⛔ 别让人对着空页面猜
+            let gone = if std::path::Path::new(SYSLOG).exists() {
+                ""
+            } else {
+                " ⚠️ 而且这个文件**也不在**（`log.rsyslog = off` 把它关掉了吧？）"
+            };
+            format!(
+                "⚠️ 源：{}（**读不到 journald** —— 少 `journalctl` 还是没权限？）{gone}· 最后 {LOG_LINES} 行。\
+                 ⚠️ 这份只能 <b>先取最后 {LOG_LINES} 行再筛</b> ⇒ 上面按单元筛**常常一条都筛不到**（那不是「没有问题」）。",
+                src.label()
+            )
+        }
     };
 
     format!(

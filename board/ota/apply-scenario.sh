@@ -282,6 +282,22 @@ fi
 # ══ 9) 起服务 ════════════════════════════════════════════════════
 echo "==> 9) 起服务"
 systemctl daemon-reload
+
+# ⭐⭐ **包里带 mask 的（`<unit> -> /dev/null`）：把正在跑的那个停掉**
+#    ⚠️⚠️ **mask 只挡"以后再启动"，它不碰已经跑着的进程** ——
+#       不停的话，这一圈 OTA 会**看着成功**（文件都换了、daemon-reload 也做了），
+#       而那个服务**还在跑** ✗ —— 正是"配置对了、现实没变"那一类假象。
+#    ⭐ 通用做法：包里任何 mask 都这么处理（现在的用处是 rsyslog + syslog.socket）。
+#    ⚠️ 单元可能是 `.service` 也可能是 `.socket` —— `systemctl is-active` 两种都认 ✓
+for f in "$STAGE"/etc/systemd/system/*; do
+    { [ -L "$f" ] && [ "$(readlink "$f")" = /dev/null ]; } || continue
+    u="$(basename "$f")"
+    if systemctl is-active --quiet "$u" 2>/dev/null; then
+        systemctl stop "$u" && say "停掉（这一版把它 mask 了）$u" || say "⚠️ $u 停不掉"
+    else
+        say "mask 了 $u（它本来就停着）"
+    fi
+done
 for s in $NEWSVCS; do
     systemctl enable "$s" >/dev/null 2>&1 || true
     systemctl start "$s" 2>/dev/null && say "起了 $s" || say "⚠️ $s 起不来"

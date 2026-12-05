@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """log-pull —— 从板子上**取日志**
 
-    python3 tools/log-pull.py                              # 默认：和网页同一个源（syslog）
-    python3 tools/log-pull.py --src journal -u robotd      # ⭐ 看**我们自己的服务**（打在 journald）
+    python3 tools/log-pull.py                              # 默认：和网页同一个源（journald）
+    python3 tools/log-pull.py -u robotd                    # ⭐ 某个服务的最后 200 行
     python3 tools/log-pull.py -u robotd -m warning         # 只要 warning 及以上
     python3 tools/log-pull.py --out /tmp/robotd.log        # 存文件（再 `diff` 两圈）
     python3 tools/log-pull.py --json                       # stdout 只出一个 JSON 对象
+    python3 tools/log-pull.py --src syslog                 # 老那条路（rsyslog 的 /run/log/syslog）
 
-── ⭐ 两个源，**别混**（🧪 2026-12-05 实测的，这是本工具存在的主要理由）──────
+── ⭐ 两个源，**别混**（🧪 2026-12-05 实测）─────────────────────────
   | 源 | 从哪读 | 特点 |
   |---|---|---|
-  | `--src syslog`（默认）| **HTTP** `/api/log?u=&m=` —— ⭐ 和**网页那个日志页同一个** | rsyslog 的 `/run/log/syslog`。⚠️ **只能 tail 最后 200 行、再过滤** ⇒ 大噪音下**看不到我们自己的服务**；而且 tag 是**程序名**（`audiod.sh`）不是单元名 |
-  | `--src journal`      | `ssh … journalctl` | ⭐ **能在源头按单元/级别过滤**（`-u robotd -n 200` 真的给你 robotd 的最后 200 行）|
+  | `--src journal`（**默认**）| `ssh … journalctl` | ⭐ **能在源头按单元/级别过滤**（`-u robotd -n 200` 真的给你 robotd 的最后 200 行）= **网页现在读的那一份** ✓ |
+  | `--src syslog`          | **HTTP** `/api/log?u=&m=` | rsyslog 的 `/run/log/syslog`。⚠️ **只能 tail 最后 200 行、再过滤** ⇒ 大噪音下**看不到我们自己的服务**；tag 还是**程序名**（`audiod.sh`）不是单元名 |
 
-  ⛔ 为什么默认给 syslog：**"页面上看到的"和"命令行拿到的"要永远是同一份**（一份解析，两处用）
-     —— 除非你明确要看服务自己的话。
-  ⚠️ **两条通路其实都有我们服务的日志**（journald 配着 `ForwardToSyslog=yes`）——
-     syslog 那条"看不到"是**窗口 + tag** 两个原因，⛔ **不是"源里没有"**
-     （⚠️ 我第一版就是这么写错的：把"读不到"当成了 0，见 [D-029 → D-031]）。
-  ⭐ 所以"0 行 + 给了 `-u`"时这个脚本**会主动把这两个原因说出来**，别让"没测"装成"通过"。
+  ⛔ 为什么默认给 journal：**"页面上看到的"和"命令行拿到的"要永远是同一份**（一份解析，两处用）——
+     而页面已经改读 journald 了（[D-031]）。
+  ⚠️ **`--src syslog` 那条在 2026-12-05 之后多半是空的** —— 那台机器上 rsyslog 已经
+     **关掉**了（`log.rsyslog = off`，省 4.7 MB + 一份重复日志）。留着这个源是为了
+     "没关 rsyslog 的卡"和对照排查。
+  ⭐ "0 行 + 给了 `-u`"时这个脚本**会把原因说出来**，别让"没测"装成"通过"。
+     （⚠️ 我第一版把 syslog 那条写成了"源里根本没有我们自己的服务" —— 那是**读不到被当成 0**，
+       见 [D-029 → D-031]。）
 
 ── ⭐ 两条讲究 ─────────────────────────────────────────────────────
   · ⭐ 打出来的就是**逐行原文**（syslog 那条只去掉 `<pre>` 包装 + HTML 反转义）——
@@ -128,8 +131,9 @@ def main():
     ap = argparse.ArgumentParser(description="取板上日志（syslog = 网页同一个源 · journal = 我们服务的）")
     ap.add_argument("host", nargs="?", default="", help="板子地址（不给就从 cache/provision.env 拿）")
     ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--src", choices=("syslog", "journal"), default="syslog",
-                    help="syslog = HTTP /api/log（和网页同一个，默认）· journal = ssh journalctl（我们自己的服务）")
+    ap.add_argument("--src", choices=("journal", "syslog"), default="journal",
+                    help="journal = ssh journalctl（⭐ 默认，和网页同一个源）· "
+                         "syslog = HTTP /api/log（老那条路；那台机器上 rsyslog 已关 ⇒ 多半是空的）")
     ap.add_argument("-u", "--u", default="", help="模块（单元名）")
     ap.add_argument("-m", "--m", default="", help="最低级别")
     ap.add_argument("-n", "--lines", type=int, default=200, help="最多几行（只在 --src journal 时有用）")

@@ -102,6 +102,18 @@ for s in audio-mixer tofd audiod robotd camd webd; do
     else no "服务 $s" "enabled=$en  active=$ac"; fi
 done
 
+# ⭐ 日志**只有一份**：rsyslog 该被 mask 掉（`log.rsyslog = off`，见 board/machine.conf）
+#    ⚠️ 判据为什么用 `is-enabled` 而不是 `is-active`：**mask 是"起不来"**（比 disable 硬），
+#       它能挡住"以后被人拉起来"；而"现在没在跑"可能只是它刚挂 ✗
+#    🧪 2026-12-05：网页和 CLI 都改读 journald 之后，rsyslog 那份**只剩重复**
+#       （量过：4.7 MB RAM + 1.24 MB 的 /run/log/syslog + 每行多一遍处理）
+rs_en=$(systemctl is-enabled rsyslog 2>&1)
+if [ "$rs_en" = masked ]; then
+    ok "日志只有一份" "rsyslog 被 mask（起不来）—— 网页/CLI 都读 journald"
+else
+    no "日志只有一份" "rsyslog 是 $rs_en —— 多一份内存日志（~4.7 MB）+ 每行多一遍处理（该 mask）"
+fi
+
 hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
 # ⚠️⚠️ `fuser` **不加 `sudo` 看不见别人家的进程**（`robotd` 跑在 `robotd` 用户下）。
 #    🧪 踩过：脚本报"没人占"，而**同一份输出的第 3 节里 IMU 的 ts 明明在走** ——

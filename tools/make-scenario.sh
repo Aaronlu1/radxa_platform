@@ -319,6 +319,23 @@ for r in "$ROOT"/board/udev/*.rules; do
     install -D -m 644 "$r" "$STAGE/etc/udev/rules.d/$(basename "$r")"
 done
 
+# ── ⭐ 关掉 rsyslog（`log.rsyslog = off`，见 board/machine.conf 里那段为什么）──
+#    ⚠️ 做法是 **mask**：`<unit> -> /dev/null` 的软链住 `/etc/systemd/system/`，
+#       于是它**永远起不来**（比 disable 更硬 —— disable 只挡"自动启动"，别人还能拉它）。
+#    ⚠️ 两个都要 mask：`rsyslog.service` 与它 `Requires=` 的 `syslog.socket`
+#       （光挡 service 的话，journald 的 `ForwardToSyslog` 往那个 socket 塞数据 →
+#        socket 激活去拉一个被 mask 的服务 → **失败单元**、日志里多噪音）。
+#    ⭐ 这两条路径在板子上**本来是空的**（unit 在 `/lib/systemd/system/`）⇒ 不覆盖任何东西。
+if [ "$(mach_get log.rsyslog)" = off ]; then
+    mkdir -p "$STAGE/etc/systemd/system"
+    for u in rsyslog.service syslog.socket; do
+        ln -sfn /dev/null "$STAGE/etc/systemd/system/$u"
+    done
+    echo "    rsyslog：**mask 掉**（log.rsyslog=off）—— 那份日志和 journald 重复，已无人读它"
+else
+    echo "    rsyslog：留着（log.rsyslog 不是 off）"
+fi
+
 # ── 元数据 + 校验 ────────────────────────────────────────────────
 {
     echo "# 场景包 —— 由 tools/make-scenario.sh 生成，别手改"

@@ -392,7 +392,7 @@ GTKWave（和你的 viewer）打开一个**正在写**的文件时，
 | **■ 停止** | 发 `trace op=stop` |
 | **⬇ 取回** | 发 `trace op=fetch` → 存 `<目录>/trace-<日期时间>.words` → ⭐ **调 `trace-dump`** 解成 `.vcd` |
 | **打开目录** | 用文件管理器打开输出目录（`xdg-open` / `explorer.exe`）|
-| ⭐ **打开波形** | ⭐ **就是 `code <文件>.vcd`** —— 见下 |
+| ⭐ **打开波形** | ⭐ **就是 `code --reuse-window <文件>.vcd`** —— 见下（⚠️ `--reuse-window` 不能省）|
 
 ⚠️ **只用标准库**（`http.server` + 现成的 `wslib`）· **只监听 `127.0.0.1`**（⛔ 不往外开）
 
@@ -428,10 +428,26 @@ GTKWave（和你的 viewer）打开一个**正在写**的文件时，
    （readme 原话："双击 `.vcd` 直接打开（Custom Editor）"）
 
 ⚠️ **一个必须处理的细节**：插件装在 **Windows 那侧的 VS Code** 里
-（WSL 侧的 `~/.vscode-server/extensions/` 里**没有**它）⇒ 必须用**那个** `code`
-（`/mnt/c/…/Microsoft VS Code/bin/code`），而它是 Windows 程序
-⇒ **路径要转成 `\\wsl.localhost\<发行版>\…`**（`wslpath -w` 干这个）✓
-⛔ 直接喂 `/home/k/…` 它会把 `/home` 当 Windows 路径 ✗
+（🧪 2026-12-05 复核过：WSL 侧 `~/.vscode-server/extensions/` 只有 **1** 个插件、没有它；
+Windows 侧 `/mnt/c/Users/k/.vscode/extensions/` 46 个里有 **两个** `*.vcd` 的 customEditor）
+⇒ 必须用**那个** `code`（`/mnt/c/…/Microsoft VS Code/bin/code`），而它是 Windows 程序
+⇒ **路径要转成 UNC**（`\\wsl$\<发行版>\…`）✓ · ⛔ 直接喂 `/home/k/…` 它会把 `/home` 当 Windows 路径 ✗
+
+⚠️⚠️ **但光转路径不够 —— 还要 `--reuse-window`**（🧪 2026-12-05 实测三种喂法，
+判据 = 事后看 VS Code 的 `workspaceStorage/*/` 有没有**多一个**、以及你那个窗口的存储有没有被写）：
+
+| 喂法 | 结果 |
+|---|---|
+| `code <UNC 路径>` | ❌ **只开一个空窗口**，**文件根本没打开**（新窗口的存储里只有 `state.vscdb`、没有 `workspace.json`）|
+| `code --file-uri <URI>` | ❌ 一样另开窗口 |
+| ⭐ `code --reuse-window <UNC 路径>` | ✅ **开进你已经开着的那个窗口**（无 trust 提示、不新开窗）|
+
+⭐ 所以"打开方式不对"的**锅在 `--reuse-window` 上，不在路径形式上**。
+
+⚠️ **另外：输出目录要落在【你那个窗口的文件夹里】**（= 仓库里）——
+🧪 2026-12-05 用户报："为什么不是当前根目录（`cache/trace_demo`）里 —— 在外面打开会有
+trust 问题，默认打开的方式也不对，**都是目录引起的**"。⇒ 面板的默认目录已改成
+**仓库里的 `cache/trace_demo/`**（⛔ 不是 `~/traces`；`cache/` 本来就不进版本库 ✓）。
 
 #### ⭐ 看波形用什么（用户 2026-12-05）
 
@@ -704,7 +720,7 @@ sequence        tick  period_us within_us=100000 allow_truncated_tail=yes
 | **2** | ✅ **做完了** `robotd`：`trace-req` 文件 → **开始/停止/超时** → 写字流（**只做 fetch**） | 🧪 ①没按「开始」时状态是 `idle`、**没有字流文件** ②录出来的字**能解回预期值**（见 §3.6 那段的实测表）③**超时自停** + **不覆盖**（单测钉着「开头还在」）<br>⭐ **`trace_us_max` = 20 µs/拍** ⇒ "trace 扰动自己"那个量**已经进了数据**（不是估的）|
 | **3** | `webd`：`sub topic=trace` → 二进制帧推回（**只做 fetch**） | 🧪 ①现有的 `hello`/`pong`/`bench` 回归**一条不改**②`ws-probe` 量：**trace 开着时 RTT 尾巴**有没有变大（如实记）③**收尾对账**：`wrote` vs `got` |
 | **4** | ✅ **做完了**（做成 core/src/check.rs + trace-dump 那个 example —— 判据跑在【记录】上，⛔ 不再把 VCD 解析回来，那样等于给同一个格式写第二个解析器） | ⭐⭐ **负向验证过**（拿板上那段真数据）：① 健康的判据 **4/4 过 · 退出码 0** ② 把节拍收紧到 ≤150 ms（板上是 201）⇒ **当场不过，还带上了实际的数**（最小 201373 · 最大 207046）· 退出码 1 ③ 信号名写错 ⇒ **判失败（不是跳过）** ④ 判据文件写坏 ⇒ **报错带行号** · 退出码 3<br>⚠️ **还没做**：LOG 对轴（§3.5）· sequence 那条的实战 |
-| **5** | ✅ **做完了**：`tools/trace-view.py` —— 本机一个小页面，**▶ 开始 · ■ 停止 · ⬇ 取回 · 打开目录** + 输出目录框 + 超时秒数 | 🧪 端到端（用 HTTP 按按钮，就是页面会发的那些请求）：▶ 开始 → ok · 状态 state=done · ⬇ 取回 → 存 2544 字节 → **调 trace-dump** → 212 条 · 对账对得上 · 出 .vcd ✓<br>⚠️ **一处有意的偏离**：面板用 **Python 标准库**（不是 Rust）—— 方案原来那条理由是「解码器要和编码器同 crate」，而**面板不解析**（只搬字节），解码仍交给 `trace-dump` ⇒ **一份定义没破**，而且宿主机侧不引依赖 ✓<br>⭐ **打开波形已接上**：默认 = `code <文件>.vcd`（路径自动转成 Windows 认得的 `\\wsl.localhost\…`）· 可 `--viewer "<命令>"` 覆盖<br>⚠️ 还没做：LOG 对轴（§3.5）
+| **5** | ✅ **做完了**：`tools/trace-view.py` —— 本机一个小页面，**▶ 开始 · ■ 停止 · ⬇ 取回 · 打开目录** + 输出目录框 + 超时秒数 | 🧪 端到端（用 HTTP 按按钮，就是页面会发的那些请求）：▶ 开始 → ok · 状态 state=done · ⬇ 取回 → 存 2544 字节 → **调 trace-dump** → 212 条 · 对账对得上 · 出 .vcd ✓<br>⚠️ **一处有意的偏离**：面板用 **Python 标准库**（不是 Rust）—— 方案原来那条理由是「解码器要和编码器同 crate」，而**面板不解析**（只搬字节），解码仍交给 `trace-dump` ⇒ **一份定义没破**，而且宿主机侧不引依赖 ✓<br>⭐ **打开波形已接上**：默认 = `code --reuse-window <文件>.vcd`（路径转成 `\\wsl$\…`；⚠️ 2026-12-05 实测**必须带 `--reuse-window`**，否则只开空窗口，见 §3.4）· 可 `--viewer "<命令>"` 覆盖 · 输出目录默认落在**仓库里**的 `cache/trace_demo/`<br>⚠️ 还没做：LOG 对轴（§3.5）
 | **6** | ⏭️ **live（边采边推）** —— **待办，晚点做** | 到那一轮再加：先写完整 VCD 头再追加 · 覆盖计数 · `b_loss_gap` |
 
 ⭐ **第 4 步那条负向验证是这份方案的核心判据**：**"能看出坏拍"比"能画出波形"重要得多**。

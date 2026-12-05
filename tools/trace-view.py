@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """trace-view —— **上位机面板**：本机开一个小页面，按按钮就把板子上的一段 trace 取回来。
 
-    python3 tools/trace-view.py --host 192.168.71.63 [--dir ~/traces] [--port 8099]
+    python3 tools/trace-view.py --host 192.168.71.63 [--dir cache/trace_demo] [--port 8099]
 
 页面上就四样东西（方案 §3.4）：**输出目录** · **▶ 开始** · **■ 停止** · **⬇ 取回**（+ 超时秒数）。
 
@@ -9,11 +9,14 @@
   · ⛔ **"选目录"不能交给浏览器**：我们的页面在 `http://127.0.0.1` 上，
     而浏览器的"选目录"API 要 secure context —— **本机页可以**，但**板子那页不行**。
     ⇒ 所以目录由**这个进程**写盘，页面上只是个**路径框** ✓
+  · ⭐ **默认落在【仓库里】的 `cache/trace_demo/`**（⛔ 不是 `~/traces`）——
+    🧪 2026-12-05 用户报的：放外面会让 VS Code **另开一个窗口并弹"信任此文件夹"**。
+    详见 `main()` 里 `--dir` 那段注释（那是"一个值换一种上下文就要重新想"的又一例）。
   · ⭐ **它只搬字节、不解析** —— 解码 + 断言的活儿交给 `trace-dump`（Rust、同一份 `core`）
     一份定义，⛔ 不在这儿再写一个解码器
   · ⭐ **纯标准库**（`http.server` + 现成的 `wslib`）：宿主机侧不引依赖
 
-⚠️ 它只监听 `127.0.0.1`（**本机**）—— ⛔ 不往外开。
+⚠️ 它只监听**本机那张网卡**（WSL 的 eth0；`--bind` 可改）—— ⛔ 不往外开。
 """
 
 import argparse
@@ -123,20 +126,46 @@ def bind_addr(what):
         return "0.0.0.0"
 
 
+def wsl_distro():
+    """这个 WSL 发行版叫什么（拼 UNC 前缀要用）"""
+    d = os.environ.get("WSL_DISTRO_NAME", "")
+    if d:
+        return d
+    # 兜底：从 wslpath 给的那种形式里剥（`\\wsl.localhost\Ubuntu-24.04\` → `Ubuntu-24.04`）
+    try:
+        out = subprocess.run(["wslpath", "-w", "/"], capture_output=True, text=True, timeout=10)
+        m = re.match(r"\\\\[^\\]+\\([^\\]+)", out.stdout.strip())
+        if m:
+            return m.group(1)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def to_win_path(p):
-    """⭐ 把 WSL 路径转成 **Windows 认得的**（`\\\\wsl$\\…`）。
+    """⭐ 把 WSL 路径转成 **Windows 认得的** UNC（`\\\\wsl$\\<发行版>\\…`）。
 
     ⚠️ 必须转：**VCD Waveform Viewer 装在 Windows 那侧的 VS Code 里**
-    （WSL 侧的 `~/.vscode-server/extensions/` 里没有它），
-    而 Windows 程序不认 `/home/k/…` ✗ —— 得给它 `\\\\wsl$\\<发行版>\\home\\k\\…` ✓
+    （🧪 查过：WSL 侧 `~/.vscode-server/extensions/` 只有 1 个插件、没有它；
+      Windows 侧 `/mnt/c/Users/k/.vscode/extensions/` 里有 `*.vcd` 的 customEditor）
+    ⇒ 得调 **Windows 的 `code`**，而它不认 `/home/k/…` ✗ —— 要给 UNC ✓
+
+    ⚠️⚠️ **前缀必须是 `\\\\wsl$\\<发行版>`，⛔ 不用 `wslpath -w` 默认给的 `\\\\wsl.localhost\\…`**：
+       🧪 2026-12-05 查了你这台 VS Code 的窗口记录（`workspaceStorage/*/workspace.json`）——
+       本仓库那个窗口的 URI 是 `file://wsl%24/Ubuntu-24.04/home/k/radxa_platform`，
+       **用的就是 `wsl$` 这种写法**。给它一个 `wsl.localhost` 形式的路径，
+       它有可能是**另一个位置** ⇒ 又变成"新开一个窗口 + trust 提示" ✗（同用户 12-05 报的那条）。
+       ⭐ 所以前缀**自己拼**（`wslpath` 只会给 `wsl.localhost` 那种）。
     """
+    d = wsl_distro()
+    if d:
+        return "\\\\wsl$\\" + d + p.replace("/", "\\")
     try:
         out = subprocess.run(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     except FileNotFoundError:
         pass
-    # 兜底：自己拼（发行版名从 /etc/os-release 拿不到，就用常见那个）
     return "\\\\wsl$\\Ubuntu-24.04" + p.replace("/", "\\")
 
 
@@ -159,7 +188,14 @@ def open_wave(path):
         if not os.path.exists(code):
             log("  ⚠️ 找不到 `code`（VS Code 的 CLI）—— 用 --viewer 指定你自己的查看器")
             return
-        cmd = [code, to_win_path(path)]
+        # ⚠️⚠️ **必须带 `--reuse-window`** —— 🧪 2026-12-05 拿你这台机器实测了三种喂法：
+        #    · `code <UNC 路径>`             ⇒ **只开一个空窗口**，文件根本没打开 ✗
+        #        （判据：新窗口的存储里**只有 `state.vscdb`、没有 `workspace.json`**；
+        #          🧪 你 20:47 那次点击就留下了这么一个空窗口）
+        #    · `code --file-uri <URI>`       ⇒ 一样另开窗口 ✗
+        #    · `code --reuse-window <UNC>`   ⇒ ✅ **开进你已经开着的那个窗口**（无 trust 提示）
+        #    ⭐ 所以"打开方式不对"的锅**不在路径形式**上，在这个 `--reuse-window`。
+        cmd = [code, "--reuse-window", to_win_path(path)]
     try:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log(f"  → 打开波形：{' '.join(cmd)}")
@@ -330,15 +366,25 @@ def main():
     ap.add_argument("--listen", type=int, default=8099, help="本机面板的端口")
     ap.add_argument("--bind", default="auto",
                     help="绑到哪张网卡（默认 auto = 本机非环回那张 ⇒ Windows 侧能开、局域网打不到）")
-    ap.add_argument("--dir", default=os.path.expanduser("~/traces"))
+    # ⭐ 默认输出目录 = **仓库里的** `cache/trace_demo/`（⛔ 不是 `~/traces`）：
+    #    🧪 2026-12-05 用户报："为什么不是当前根目录（cache/trace_demo）里 ——
+    #       现在从外面的目录打开会有 trust 问题，默认打开的方式也不对，都是目录引起的"
+    #    ⭐ 根因：`~/traces` **在 VS Code 那个窗口的文件夹之外**（你的窗口开的是
+    #      `\\\\wsl$\\Ubuntu-24.04\\home\\k\\radxa_platform`）⇒ 打开里面的文件 =
+    #      **另开一个窗口 + "是否信任此文件夹"** ✗
+    #    ⇒ 放进仓库里：① 落在**同一个窗口**（无 trust 提示、不开新窗）
+    #                ② `cache/` **本来就不进版本库**（.gitignore）✓ 不会污染 git
+    ap.add_argument("--dir", default=os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "trace_demo"))
     ap.add_argument("--timeout", type=int, default=10)
     ap.add_argument("--spec", default="", help="判据文件（给了就顺手断言）")
     ap.add_argument("--user", default=os.environ.get("WS_USER", "k"))
     ap.add_argument("--passwd", dest="pw", default=os.environ.get("WS_PASS", ""))
     ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--viewer", default="",
-                    help="打开波形的命令（写了 {} 就替换成路径）。默认：VS Code + 路径转成 Windows 的 "
-                         "（⭐ VCD Waveform Viewer 是它的 customEditor，认 *.vcd）")
+                    help="打开波形的命令（写了 {} 就替换成路径）。默认：`code --reuse-window <路径>`"
+                         "（Windows 侧 VS Code + UNC 路径；⭐ 那个 VCD Waveform Viewer 是它的 "
+                         "customEditor，认 *.vcd）")
     ap.add_argument("--no-open", action="store_true", help="取回后别自动打开波形")
     a = ap.parse_args()
     globals()["CFG"].__dict__.update(vars(a), log=[])

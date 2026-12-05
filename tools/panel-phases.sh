@@ -22,7 +22,9 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 
 PORT=${PANEL_PORT:-8099}
-PANEL_DIR=${PANEL_DIR:-$HOME/traces}
+# ⭐ 默认和面板自己那个默认**同一个**（仓库里的 `cache/trace_demo/`）——
+#    ⛔ 不用 `~/traces`：那在 VS Code 窗口的文件夹之外，打开会**另开窗口 + trust 提示**
+PANEL_DIR=${PANEL_DIR:-$PWD/cache/trace_demo}
 
 [ -f cache/provision.env ] || { echo "❌ 读不到 cache/provision.env（板子地址与凭据在里面）" >&2; exit 2; }
 . cache/provision.env

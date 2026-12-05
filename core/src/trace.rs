@@ -645,6 +645,73 @@ mod tests {
         assert!(v.push(&Rec::hdr(h2)).is_err(), "指纹不同 ⇒ 拒绝");
     }
 
+    /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）：
+    ///    一拍到底发多少条、多少字节；编码一条多少钱。
+    ///
+    /// ⚠️ 用户 2026-12-05 追问："单位时间 1 ms 内到底能可靠输出多少个 VCD 信号？
+    ///    参考 demo 里有实测数据 —— 你把 1 个 word（4 字节）变成了 3 个。"
+    ///    ⇒ 这条测试就是**我们这边的那个数**：先量出来，再谈要不要缩。
+    #[test]
+    #[ignore = "量开销用的，不进 make check（跑法：cargo test -p robot-core -- --ignored --nocapture 负载)"]
+    fn 负载_一拍发多少条多少字节() {
+        // 造一个**真实的控制拍**：每拍必发的 8 条 + 几个"变了才发"的
+        fn one_tick(out: &mut Vec<u8>, t: u64, period: u64, bad: bool) {
+            encode(&Rec::ts(t), out);
+            encode(&Rec::val(1, 1), out); // t_tick（每拍都发）
+            for (i, v) in [
+                (2u8, period),          // period
+                (3, 3000),              // work
+                (4, 1500),              // read
+                (5, 800),               // calc
+                (6, 600),               // write
+                (7, period - 6000),     // idle
+            ] {
+                encode(&Rec::val(i, v), out);
+            }
+            if bad {
+                encode(&Rec::val(8, 1), out); // all_missing 变了才发
+                encode(&Rec::val(11, 10), out);
+            }
+        }
+
+        let mut plain = Vec::new();
+        for i in 0..50 {
+            one_tick(&mut plain, i * 20000, 20000, false);
+        }
+        let mut bads = Vec::new();
+        for i in 0..50 {
+            one_tick(&mut bads, i * 20000, if i == 10 { 45000 } else { 20000 }, i == 20);
+        }
+        let n_plain = plain.len() / REC_LEN;
+        let n_bads = bads.len() / REC_LEN;
+
+        println!("  ── 我们的负载（50 拍 = 1 秒 @ 50 Hz）──");
+        println!("  顺利的 50 拍：{n_plain} 条 · {} 字节 · 每拍 {:.1} 条 / {:.0} 字节",
+                 plain.len(), n_plain as f64 / 50.0, plain.len() as f64 / 50.0);
+        println!("  有坏拍的 50 拍：{n_bads} 条 · {} 字节 · 每拍 {:.1} 条",
+                 bads.len(), n_bads as f64 / 50.0);
+        println!("  ⇒ 每秒 ≈ {} 字节（{:.1} KB/s）· 每毫秒 ≈ {:.2} 条 / {:.1} 字节",
+                 plain.len(), plain.len() as f64 / 1024.0,
+                 n_plain as f64 / 1000.0, plain.len() as f64 / 1000.0);
+        println!("  ⇒ 我们是 {REC_LEN} 字节/条（参考实现是 4 字节/条 ⇒ **3 倍**）");
+
+        // 编码一条要多久（宿主机；⚠️ 板上会慢一些，这只是量级）
+        let n = 2_000_000;
+        let t0 = std::time::Instant::now();
+        let mut sink = Vec::with_capacity(n * REC_LEN);
+        for i in 0..n {
+            encode(&Rec::val((i % 13) as u8 + 1, i as u64), &mut sink);
+        }
+        let el = t0.elapsed();
+        println!("  编码 {n} 条用了 {:?} ⇒ **{:.1} ns/条**（{:.0} 万条/秒，宿主机）",
+                 el, el.as_nanos() as f64 / n as f64, n as f64 / el.as_secs_f64() / 1e4);
+        println!("  对照：50 Hz 一秒 400 条 ⇒ 编码花 {:.1} µs/秒",
+                 400.0 * el.as_nanos() as f64 / n as f64 / 1000.0);
+
+        // ★ 顺手钉一条：**一拍的条数不该悄悄涨上去**（加信号时会被这条提醒）
+        assert!(n_plain / 50 <= 13, "回到 8 条/拍上下 —— 涨上去了要看是不是加了信号");
+    }
+
     /// ⭐ 生成一个**给人看的**示例：20 拍正常 + **一拍卡了** + **一拍整拍没读到**。
     ///
     /// ⚠️ 写到 `target/` 里（gitignore 的），**不进版本库** —— 它是产物，不是源码。

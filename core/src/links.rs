@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn 按地址查得出来_查不出来就是None() {
+    fn 按地址查得出来_查不出来就是不知道() {
         let ls = parse("wifi:192.168.71.63:8080,usb:10.55.0.1:8080");
         assert_eq!(which(&ls, "10.55.0.1:8080").unwrap().name, "usb");
         assert_eq!(which(&ls, "192.168.71.63:8080").unwrap().name, "wifi");

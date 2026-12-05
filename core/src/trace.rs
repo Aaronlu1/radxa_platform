@@ -12,20 +12,38 @@
 //! ```text
 //!   [0]    kind  u8      1=HDR 2=TS 3=VAL 4=END
 //!   [1]    sid   u8      信号号（HDR 里放版本号；END 里放标志位）
-//!   [2..4] aux   u16 LE  备用（HDR=信号个数；END=丢弃条数）
+//!   [2..4] aux   u16 LE  ⭐ TS/VAL = **记录序号**（见下）· HDR=信号个数 · END=丢弃条数
 //!   [4..12] value u64 LE ⭐ **时间戳 / 数值都是 64 位**
 //! ```
 //!
 //! ⭐ **为什么定长**：一段采集**可能在任何地方被截断**（拔线、超时、进程被杀）。
 //!    定长 ⇒ 尾巴上不满 12 字节的那一截**一眼认得出来**，直接丢，
 //!    ⛔ 不用去猜"这个字段到底还有没有下文"。
+//!    ⚠️ 也**不可能失步**：每条边界都在 12 的倍数上。
+//!    （🔁 曾经想过"热路径 8 字节 / 冷路径 12 字节"来省——但那样解码器就要
+//!      **按 kind 取长度**，于是"长度读错 ⇒ 整条流错位"这类失败模式就回来了。
+//!      实测省下来的是 **0.06% 的链路** —— 不值得。见方案 §3.6。）
 //!
-//! ⭐⭐ **为什么时间戳是 64 位（而不是照抄参考实现的 32 位紧凑字）**：
+//! ⭐⭐ **`aux` 是【记录序号】，不是"备用"**（2026-12-05 改）：
+//!    · `TS` / `VAL` 每条 +1（`wrapping`，16 位够：65536 条 ≈ 90 秒 @700 条/s）
+//!    · ⭐ 于是**丢帧能精确定位**：期望 N、收到 N+3 ⇒ **丢了几条、丢在哪，说得出来**
+//!      （⛔ 不靠"两条时间戳之间跨得久 = 可能丢了"去**估**）
+//!    · ⚠️ 一个字段如果**永远是 0**，早晚有人往里塞东西 —— 那就没有"唯一说法"了。
+//!      所以宁可给它派个真活。
+//!
+//! ⭐⭐ **时间戳和数值都是 64 位**（而不是照抄参考实现的 32 位紧凑字）：
 //!    参考那套是为 **MCU 的 ISR** 设计的（往 32 位寄存器里塞、FIFO 只有 1792 B、
 //!    还要和 LOG 共用一个 24 MHz 计数器）。**那些约束我们一个都没有** ——
 //!    我们是 Linux 进程写文件。用 32 位微秒的话 71.6 分钟就回绕，
 //!    而**回绕在 VCD 里是"时间轴倒退"** —— GTKWave 对它是**画错但不报错** ✗。
-//!    多花 200 B/s（≈链路的 0.014%）换掉这一整类失败模式，值。
+//!    ⭐ 数值也一起用 64 位（用户 2026-12-05 定）：**以后加一根宽信号不用改格式**。
+//!
+//! ⭐ **每拍发全，不"变了才发"**（用户 2026-12-05 定）：
+//!    · ⚠️ "变了才发"在**会丢的链路**上很坏：丢一条 ⇒ 显示端的值**从那以后一直是错的**
+//!      （要等下次变化才纠正）；每拍发全 ⇒ 只错**一拍**
+//!    · ⭐ 代价：14 条/拍（恒定），实测 0.36% 的链路
+//!    · ⭐ 好处之一：**条数可预测**（`2 + 14×拍数`）⇒ `wrote` vs `got` **精确对账**
+//!    · ⭐ VCD 文件**不会因此变大** —— 它是"值变化转储"，**写文件时合并**（[`Vcd`] 里做的就是这件事）
 //!
 //! ── ⏱ 时间基准（见方案的 §3.2.1）
 //!    · 一律 **`CLOCK_MONOTONIC_RAW`**（真实流逝，不被 NTP 校正）
@@ -79,10 +97,47 @@ pub struct Rec {
     pub kind: Kind,
     /// 信号号（`Hdr` 里是协议版本；`End` 里是标志位）
     pub sid: u8,
-    /// 备用字段（`Hdr`=信号个数 · `End`=丢弃条数 · 其余=0）
+    /// ⭐ `TS`/`VAL` = **记录序号**（丢帧靠它定位）· `Hdr`=信号个数 · `End`=丢弃条数
     pub aux: u16,
-    /// 时间戳（µs）或数值
+    /// 时间戳（µs）或数值 —— ⭐ **都是 64 位**（以后加宽信号不用改格式）
     pub value: u64,
+}
+
+/// ⭐ **记录序号**：`TS`/`VAL` 每条 +1。
+///
+/// ⚠️ **构造 `TS`/`VAL` 时序号是必填参数**（不是"记得调一下 stamp"）——
+///    漏填这种事**编译器就该拦住**，不能靠自觉。
+///    🔁 同 `core::panel` 那条：**想让一件事不发生，就别给它留一条能发生的路**。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seq(u16);
+
+impl Seq {
+    pub fn new() -> Seq {
+        Seq(0)
+    }
+    /// 取下一个序号（并把计数器往前推）
+    pub fn next(&mut self) -> u16 {
+        let v = self.0;
+        self.0 = self.0.wrapping_add(1);
+        v
+    }
+    pub fn peek(&self) -> u16 {
+        self.0
+    }
+}
+
+/// ⭐ **从 `from`（下一条【该来】的序号）到 `to`，中间漏了几条**。
+///
+/// ⚠️ `from` 已经是"期望的下一条"，所以**直接相减就是漏的条数**
+///    —— 🧪 我第一版多减了 1（写成 `-1`），于是"丢了 2 条"变成"丢了 1 条"。
+///    测试当场逮住了。
+fn seq_gap(from: u16, to: u16) -> u16 {
+    to.wrapping_sub(from)
+}
+
+/// `to` 是不是在 `from` 的"合理前方"（而不是倒退很多）
+fn seq_forward(from: u16, to: u16) -> bool {
+    to.wrapping_sub(from) < 32768
 }
 
 /// ⭐ 定长。改它 = 改协议。
@@ -92,13 +147,13 @@ pub const REC_LEN: usize = 12;
 pub const PROTO_VER: u8 = 1;
 
 impl Rec {
-    /// 时间锚（距采集起点的微秒）
-    pub fn ts(us: u64) -> Rec {
-        Rec { kind: Kind::Ts, sid: 0, aux: 0, value: us }
+    /// 时间锚（距采集起点的微秒）—— ⚠️ `seq` **必填**，见 [`Seq`]
+    pub fn ts(seq: u16, us: u64) -> Rec {
+        Rec { kind: Kind::Ts, sid: 0, aux: seq, value: us }
     }
-    /// 一次取值变化
-    pub fn val(sid: u8, v: u64) -> Rec {
-        Rec { kind: Kind::Val, sid, aux: 0, value: v }
+    /// 一次取值 —— ⚠️ `seq` **必填**；⭐ **每拍都要发全**，不靠"变了才发"
+    pub fn val(seq: u16, sid: u8, v: u64) -> Rec {
+        Rec { kind: Kind::Val, sid, aux: seq, value: v }
     }
     /// 流头
     pub fn hdr(table_hash: u64) -> Rec {
@@ -265,6 +320,8 @@ pub enum Error {
     HashMismatch { want: u64, got: u64 },
     /// 协议版本不认识
     BadVersion(u8),
+    /// ⚠️ 序号**倒退**了（不是"丢了几条"—— 倒退说明这段流本身不对，⛔ 不许当丢失处理）
+    SeqWentBackwards { want: u16, got: u16 },
     /// 流头之前就来了数据
     MissingHeader,
 }
@@ -281,6 +338,10 @@ impl fmt::Display for Error {
                 "信号表指纹对不上（本机 {want:#018x}，数据来自 {got:#018x}）—— 拒绝用错表解"
             ),
             Error::BadVersion(v) => write!(f, "协议版本 {v} 不认识（本机 {PROTO_VER}）"),
+            Error::SeqWentBackwards { want, got } => write!(
+                f,
+                "序号倒退了：期望 {want}，收到 {got} —— ⛔ 不把它当成「丢了几万条」"
+            ),
             Error::MissingHeader => write!(f, "流头（HDR）之前就来了数据"),
         }
     }
@@ -302,6 +363,10 @@ pub struct Vcd {
     last_val: Vec<u64>,
     /// 表头校验过了没
     header_ok: bool,
+    /// ⭐ **下一个该来的序号**（`TS`/`VAL`）—— 对不上就说明中间丢了
+    expect_seq: Option<u16>,
+    /// ⭐ 靠序号**数得出来**的丢帧数（⛔ 不是估的）
+    pub lost: u32,
     /// `END` 那条（对账用）—— 上位机读完拿它报数
     pub end: Option<Rec>,
 }
@@ -355,12 +420,45 @@ impl Vcd {
             raised: Vec::new(),
             last_val: vec![0; SIGNALS.len()],
             header_ok: false,
+            expect_seq: None,
+            lost: 0,
             end: None,
+        }
+    }
+
+    /// ⭐ **查序号**：`TS`/`VAL` 每条该是上一条 +1；对不上就是**丢了几条**。
+    ///
+    /// ⚠️ 只在**往前**的差值上算丢失；倒退得离谱（≥ 半个回绕窗）当**序号乱了**报错
+    ///    —— ⛔ 不把它算成"丢了 6 万条"（那是个假数）。
+    fn check_seq(&mut self, r: &Rec) -> Result<(), Error> {
+        match self.expect_seq {
+            None => {
+                // 第一条：只记下它，不判丢失（采集可能就是从半路开始的）
+                self.expect_seq = Some(r.aux.wrapping_add(1));
+                Ok(())
+            }
+            Some(want) => {
+                if r.aux == want {
+                    self.expect_seq = Some(want.wrapping_add(1));
+                    return Ok(());
+                }
+                if seq_forward(want, r.aux) {
+                    let n = seq_gap(want, r.aux) as u32;
+                    self.lost = self.lost.saturating_add(n);
+                    self.expect_seq = Some(r.aux.wrapping_add(1));
+                    Ok(())
+                } else {
+                    Err(Error::SeqWentBackwards { want, got: r.aux })
+                }
+            }
         }
     }
 
     /// 追加一条记录。
     pub fn push(&mut self, r: &Rec) -> Result<(), Error> {
+        if matches!(r.kind, Kind::Ts | Kind::Val) {
+            self.check_seq(r)?;
+        }
         match r.kind {
             Kind::Hdr => {
                 if r.sid != PROTO_VER {
@@ -470,17 +568,22 @@ pub fn to_vcd(bytes: &[u8], scope: &str) -> Result<(String, Decoded), (Error, us
 mod tests {
     use super::*;
 
-    /// 造一段正常的采集：头 + 两拍
+    /// 造一段正常的采集：头 + 两拍（⭐ 每拍发全，序号连着走）
     fn sample() -> Vec<u8> {
         let mut b = Vec::new();
+        let mut s = Seq::new();
         encode(&Rec::hdr(table_hash()), &mut b);
-        encode(&Rec::ts(0), &mut b);
-        encode(&Rec::val(1, 1), &mut b); // t_tick
-        encode(&Rec::val(2, 20000), &mut b); // w_period_us
-        encode(&Rec::ts(20000), &mut b);
-        encode(&Rec::val(1, 1), &mut b);
-        encode(&Rec::val(2, 20005), &mut b);
-        encode(&Rec::end(7, 0, 0), &mut b);
+        // 第 1 拍
+        encode(&Rec::ts(s.next(), 0), &mut b);
+        encode(&Rec::val(s.next(), 1, 1), &mut b); // t_tick
+        encode(&Rec::val(s.next(), 2, 20000), &mut b); // period
+        encode(&Rec::val(s.next(), 3, 3000), &mut b); // work
+        // 第 2 拍
+        encode(&Rec::ts(s.next(), 20000), &mut b);
+        encode(&Rec::val(s.next(), 1, 1), &mut b);
+        encode(&Rec::val(s.next(), 2, 20005), &mut b);
+        encode(&Rec::val(s.next(), 3, 3000), &mut b);
+        encode(&Rec::end(10, 0, 0), &mut b);
         b
     }
 
@@ -489,10 +592,11 @@ mod tests {
         let b = sample();
         let d = decode(&b);
         assert_eq!(d.tail, 0, "整段都要解出来");
-        assert_eq!(d.recs.len(), 8);
+        assert_eq!(d.recs.len(), 10);
         assert_eq!(d.recs[0].kind, Kind::Hdr);
-        assert_eq!(d.recs[1], Rec::ts(0));
-        assert_eq!(d.recs[6], Rec::val(2, 20005));
+        assert_eq!(d.recs[1].kind, Kind::Ts);
+        assert_eq!(d.recs[1].value, 0);
+        assert_eq!(d.recs[8], Rec::val(7, 3, 3000), "第 2 拍的 work 是第 9 条（序号 7）");
         // 再编一遍，字节要一模一样（编码只有一处，不该有第二个答案）
         let mut again = Vec::new();
         for r in &d.recs {
@@ -502,33 +606,108 @@ mod tests {
     }
 
     #[test]
+    fn 序号要连着走_而且每条都带() {
+        let b = sample();
+        let d = decode(&b);
+        // ⭐ TS/VAL 的 aux 就是序号，从 0 开始一条一个
+        let seqs: Vec<u16> = d
+            .recs
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Ts | Kind::Val))
+            .map(|r| r.aux)
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6, 7], "序号要连着");
+    }
+
+    #[test]
+    fn 序号缺口_能算出丢了几条() {
+        let mut b = Vec::new();
+        let mut s = Seq::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        encode(&Rec::ts(s.next(), 0), &mut b); // seq 0
+        encode(&Rec::val(s.next(), 1, 1), &mut b); // seq 1
+        s.next(); // ⭐ 假装 seq 2 那条**在半路上丢了**
+        s.next(); // 还有 seq 3
+        encode(&Rec::val(s.next(), 2, 20000), &mut b); // seq 4
+        let d = decode(&b);
+        let mut v = Vcd::new("t");
+        for r in &d.recs {
+            v.push(r).expect("缺口不是错误，是事实");
+        }
+        assert_eq!(v.lost, 2, "期望 2、收到 4 ⇒ **丢了两条**，而且数得出来");
+    }
+
+    #[test]
+    fn 序号倒退要报错_不许当成丢了几万条() {
+        let mut b = Vec::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        encode(&Rec::ts(0, 0), &mut b);
+        encode(&Rec::val(1, 1, 1), &mut b);
+        encode(&Rec::val(60000, 2, 1), &mut b); // ⚠️ 倒退得离谱
+        let d = decode(&b);
+        let mut v = Vcd::new("t");
+        let mut err = None;
+        for r in &d.recs {
+            if let Err(e) = v.push(r) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert!(
+            matches!(err, Some(Error::SeqWentBackwards { .. })),
+            "倒退要报错；⛔ 不许算成「丢了 6 万条」那种假数：{err:?}"
+        );
+    }
+
+    #[test]
+    fn 序号回绕_65536条之后还能接上() {
+        let mut b = Vec::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        encode(&Rec::ts(65535, 0), &mut b); // 最后一条
+        encode(&Rec::val(0, 1, 1), &mut b); // ⭐ 回绕回 0
+        let d = decode(&b);
+        let mut v = Vcd::new("t");
+        for r in &d.recs {
+            v.push(r).expect("回绕不是缺口，是正常的");
+        }
+        assert_eq!(v.lost, 0, "回绕那一下不该被算成丢了 6 万条");
+    }
+
+    #[test]
+    fn 值是64位的() {
+        let mut b = Vec::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        encode(&Rec::ts(0, 0), &mut b);
+        encode(&Rec::val(1, 1, u64::MAX - 1), &mut b); // ⭐ 顶到 64 位的值
+        let d = decode(&b);
+        assert_eq!(d.recs[2].value, u64::MAX - 1, "64 位要原样过得来");
+    }
+
+    #[test]
     fn 截断的尾巴要认得出来_不许猜() {
         let mut b = sample();
         b.truncate(b.len() - 5); // 假装采集到一半断了：最后那条 end 只剩 7 字节
         let d = decode(&b);
         assert_eq!(d.tail, 7, "最后那条不满 12 字节 —— 这一截就是没解出来的");
-        // ⭐ 关键是：**前面那些照样解出来了**，而且尾巴**明确报出来**
-        assert_eq!(d.recs.len(), 7, "前 7 条是完整的");
+        assert_eq!(d.recs.len(), 9, "前 9 条是完整的");
     }
 
     #[test]
     fn 不认识的类型就此打住_后面全不信() {
         let mut b = sample();
-        b.push(0x7f); // 一个不认识的东西
-        b.extend_from_slice(&[0u8; REC_LEN * 3]); // 后面还跟着"看着像数据"的东西
+        b.push(0x7f);
+        b.extend_from_slice(&[0u8; REC_LEN * 3]);
         let d = decode(&b);
         assert_eq!(d.tail, 1 + REC_LEN * 3, "从头一个不认识的地方起，剩下全算没解出来");
-        assert_eq!(d.recs.len(), 8, "前面 8 条照样是好的");
+        assert_eq!(d.recs.len(), 10, "前面 10 条照样是好的");
     }
 
     #[test]
     fn 表指纹变了必须拒绝() {
         let mut v = Vcd::new("t");
-        let bad = Rec::hdr(table_hash() ^ 1);
-        assert_eq!(
-            v.push(&bad),
-            Err(Error::HashMismatch { want: table_hash(), got: table_hash() ^ 1 })
-        );
+        let want = table_hash();
+        let bad = Rec::hdr(want ^ 1);
+        assert_eq!(v.push(&bad), Err(Error::HashMismatch { want, got: want ^ 1 }));
     }
 
     #[test]
@@ -542,16 +721,16 @@ mod tests {
     #[test]
     fn 没写头就来数据要报错() {
         let mut v = Vcd::new("t");
-        assert_eq!(v.push(&Rec::ts(0)), Err(Error::MissingHeader));
+        assert_eq!(v.push(&Rec::ts(0, 0)), Err(Error::MissingHeader));
     }
 
     #[test]
     fn 时间轴倒退要报错() {
         let mut v = Vcd::new("t");
         v.push(&Rec::hdr(table_hash())).unwrap();
-        v.push(&Rec::ts(100)).unwrap();
+        v.push(&Rec::ts(0, 100)).unwrap();
         assert_eq!(
-            v.push(&Rec::ts(99)),
+            v.push(&Rec::ts(1, 99)),
             Err(Error::TimeWentBackwards { prev: 100, got: 99 }),
             "⛔ 时间轴倒着走 GTKWave 会画错但不报错 —— 所以我们必须自己拦"
         );
@@ -560,53 +739,59 @@ mod tests {
     #[test]
     fn 超过71分钟仍然单调_64位时间戳() {
         // 2^32 µs = 4294.967296 s ≈ 71.58 分钟 —— 32 位到这里就回绕了
-        let wrap = 1u64 << 32; // 4294967296
-        assert!(wrap > 4_294_967_295, "2^32 已经超出 32 位能表示的范围");
+        let wrap = 1u64 << 32;
         let mut v = Vcd::new("t");
         v.push(&Rec::hdr(table_hash())).unwrap();
-        v.push(&Rec::ts(wrap - 1000)).unwrap();
-        v.push(&Rec::ts(wrap + 1000)).unwrap(); // ⭐ 32 位字段在这里会变成"倒退"
+        v.push(&Rec::ts(0, wrap - 1000)).unwrap();
+        v.push(&Rec::ts(1, wrap + 1000)).unwrap(); // ⭐ 32 位字段在这里会变成"倒退"
         let s = v.finish();
         assert!(s.contains(&format!("#{}", wrap + 1000)), "时间轴要照实写出大数");
-        assert!(!s.contains(&format!("#{}", 1000u64)), "⛔ 不许出现回绕后的小数");
+        assert!(!s.contains("#1000\n"), "⛔ 不许出现回绕后的小数");
     }
 
     #[test]
     fn 事件是脉冲_到下一个时刻回落() {
         let mut v = Vcd::new("t");
         v.push(&Rec::hdr(table_hash())).unwrap();
-        v.push(&Rec::ts(0)).unwrap();
-        v.push(&Rec::val(1, 1)).unwrap(); // t_tick 抬起
-        v.push(&Rec::ts(20000)).unwrap(); // 下一个时刻 → 应该回落
+        v.push(&Rec::ts(0, 0)).unwrap();
+        v.push(&Rec::val(1, 1, 1)).unwrap(); // t_tick 抬起
+        v.push(&Rec::ts(2, 20000)).unwrap(); // 下一个时刻 → 应该回落
         let s = v.finish();
         let tick = id_code(1);
         assert!(s.contains(&format!("1{tick}")), "抬起");
         assert!(s.contains(&format!("0{tick}")), "回落");
     }
 
+    /// ⭐⭐ 用户 2026-12-05 定的：**每拍发全，不"变了才发"** ——
+    ///    但 **VCD 文件照样小**（它是"值变化转储"，写文件时合并）。
     #[test]
-    fn 值没变就不写_只在变化时发() {
-        let mut v = Vcd::new("t");
-        v.push(&Rec::hdr(table_hash())).unwrap();
-        v.push(&Rec::ts(0)).unwrap();
-        v.push(&Rec::val(2, 20000)).unwrap();
-        v.push(&Rec::ts(20000)).unwrap();
-        v.push(&Rec::val(2, 20000)).unwrap(); // 同一个值，不该再写一行
-        let s = v.finish();
-        // ⚠️ 二进制写法要**算出来**，别手抄（我第一版手抄成 14 位，数是错的）
+    fn 每拍发全_但写vcd时合并() {
+        let mut b = Vec::new();
+        let mut s = Seq::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        for i in 0..5u64 {
+            encode(&Rec::ts(s.next(), i * 20000), &mut b);
+            encode(&Rec::val(s.next(), 1, 1), &mut b); // 事件：每拍都要发
+            encode(&Rec::val(s.next(), 2, 20000), &mut b); // ⚠️ 5 拍都是同一个值
+        }
+        let d = decode(&b);
+        assert_eq!(d.recs.len(), 1 + 5 * 3, "线上确实是每拍 3 条，一条不少");
+        let (vcd, _) = to_vcd(&b, "t").unwrap();
         let line = format!("b{:b} {}", 20000, id_code(2));
-        assert_eq!(s.matches(&line).count(), 1, "同一个值只该出现一次：{line}");
+        assert_eq!(
+            vcd.matches(&line).count(),
+            1,
+            "⭐ 同一个值在【文件里】只出现一次（写的时候合并）—— 线上发全、文件不膨胀"
+        );
     }
 
     #[test]
     fn vcd头必须一次成型() {
         let v = Vcd::new("robotd");
         let head = v.text();
-        // ⭐ 三条硬要求之一：`$timescale` 必须在 `$enddefinitions` 之前
         let ts = head.find("$timescale").expect("要有 $timescale");
         let ed = head.find("$enddefinitions").expect("要有 $enddefinitions");
         assert!(ts < ed, "$timescale 必须在 $enddefinitions 之前");
-        // ⭐ 而且**头里就得把所有 $var 声明齐** —— 这正是"边写边看"能成立的前提
         assert_eq!(head.matches("$var wire").count(), SIGNALS.len());
     }
 
@@ -616,7 +801,6 @@ mod tests {
         for i in 1..=SIGNALS.len() as u8 {
             let c = id_code(i);
             assert!(seen.insert(c.clone()), "id 码撞了：{c}");
-            // 规范：可打印 ASCII 33..126
             for b in c.bytes() {
                 assert!((33..=126).contains(&b), "id 码必须是可打印 ASCII");
             }
@@ -629,128 +813,8 @@ mod tests {
         let (vcd, d) = to_vcd(&b, "robotd").expect("这段是好的，该解出来");
         assert_eq!(d.tail, 0);
         assert!(vcd.contains("$scope module robotd $end"));
-        assert!(vcd.contains("t_tick"), "信号名要出现在头里");
+        assert!(vcd.contains("t_tick"));
         assert!(vcd.starts_with("$version"));
-    }
-
-    #[test]
-    fn 表变了_同一个sid会指向别的名字() {
-        // ⭐ 这条是"为什么要有 table_hash"的说明性测试：
-        //    表一改，旧记录的 sid 3 就未必还是 w_work_us 了 ⇒ 靠指纹拒绝，而不是照解
-        let h1 = table_hash();
-        // 模拟"表变了"：拿一个手工算出来的、不同的指纹
-        let h2 = h1.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        assert_ne!(h1, h2);
-        let mut v = Vcd::new("t");
-        assert!(v.push(&Rec::hdr(h2)).is_err(), "指纹不同 ⇒ 拒绝");
-    }
-
-    /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）：
-    ///    一拍到底发多少条、多少字节；编码一条多少钱。
-    ///
-    /// ⚠️ 用户 2026-12-05 追问："单位时间 1 ms 内到底能可靠输出多少个 VCD 信号？
-    ///    参考 demo 里有实测数据 —— 你把 1 个 word（4 字节）变成了 3 个。"
-    ///    ⇒ 这条测试就是**我们这边的那个数**：先量出来，再谈要不要缩。
-    #[test]
-    #[ignore = "量开销用的，不进 make check（跑法：cargo test -p robot-core -- --ignored --nocapture 负载)"]
-    fn 负载_一拍发多少条多少字节() {
-        // 造一个**真实的控制拍**：每拍必发的 8 条 + 几个"变了才发"的
-        fn one_tick(out: &mut Vec<u8>, t: u64, period: u64, bad: bool) {
-            encode(&Rec::ts(t), out);
-            encode(&Rec::val(1, 1), out); // t_tick（每拍都发）
-            for (i, v) in [
-                (2u8, period),          // period
-                (3, 3000),              // work
-                (4, 1500),              // read
-                (5, 800),               // calc
-                (6, 600),               // write
-                (7, period - 6000),     // idle
-            ] {
-                encode(&Rec::val(i, v), out);
-            }
-            if bad {
-                encode(&Rec::val(8, 1), out); // all_missing 变了才发
-                encode(&Rec::val(11, 10), out);
-            }
-        }
-
-        let mut plain = Vec::new();
-        for i in 0..50 {
-            one_tick(&mut plain, i * 20000, 20000, false);
-        }
-        let mut bads = Vec::new();
-        for i in 0..50 {
-            one_tick(&mut bads, i * 20000, if i == 10 { 45000 } else { 20000 }, i == 20);
-        }
-        let n_plain = plain.len() / REC_LEN;
-        let n_bads = bads.len() / REC_LEN;
-
-        println!("  ── 我们的负载（50 拍 = 1 秒 @ 50 Hz）──");
-        println!("  顺利的 50 拍：{n_plain} 条 · {} 字节 · 每拍 {:.1} 条 / {:.0} 字节",
-                 plain.len(), n_plain as f64 / 50.0, plain.len() as f64 / 50.0);
-        println!("  有坏拍的 50 拍：{n_bads} 条 · {} 字节 · 每拍 {:.1} 条",
-                 bads.len(), n_bads as f64 / 50.0);
-        println!("  ⇒ 每秒 ≈ {} 字节（{:.1} KB/s）· 每毫秒 ≈ {:.2} 条 / {:.1} 字节",
-                 plain.len(), plain.len() as f64 / 1024.0,
-                 n_plain as f64 / 1000.0, plain.len() as f64 / 1000.0);
-        println!("  ⇒ 我们是 {REC_LEN} 字节/条（参考实现是 4 字节/条 ⇒ **3 倍**）");
-
-        // 编码一条要多久（宿主机；⚠️ 板上会慢一些，这只是量级）
-        let n = 2_000_000;
-        let t0 = std::time::Instant::now();
-        let mut sink = Vec::with_capacity(n * REC_LEN);
-        for i in 0..n {
-            encode(&Rec::val((i % 13) as u8 + 1, i as u64), &mut sink);
-        }
-        let el = t0.elapsed();
-        println!("  编码 {n} 条用了 {:?} ⇒ **{:.1} ns/条**（{:.0} 万条/秒，宿主机）",
-                 el, el.as_nanos() as f64 / n as f64, n as f64 / el.as_secs_f64() / 1e4);
-        println!("  对照：50 Hz 一秒 400 条 ⇒ 编码花 {:.1} µs/秒",
-                 400.0 * el.as_nanos() as f64 / n as f64 / 1000.0);
-
-        // ★ 顺手钉一条：**一拍的条数不该悄悄涨上去**（加信号时会被这条提醒）
-        assert!(n_plain / 50 <= 13, "回到 8 条/拍上下 —— 涨上去了要看是不是加了信号");
-    }
-
-    /// ⭐ 生成一个**给人看的**示例：20 拍正常 + **一拍卡了** + **一拍整拍没读到**。
-    ///
-    /// ⚠️ 写到 `target/` 里（gitignore 的），**不进版本库** —— 它是产物，不是源码。
-    /// 用途：① 拿去给 viewer 看，确认格式真的能用 ② 提前把"看得见坏拍"这件事验掉。
-    #[test]
-    fn 生成示例vcd_带一个已知的坏拍() {
-        let mut b = Vec::new();
-        encode(&Rec::hdr(table_hash()), &mut b);
-        let mut t = 0u64;
-        for i in 0..24 {
-            encode(&Rec::ts(t), &mut b);
-            encode(&Rec::val(1, 1), &mut b); // t_tick
-            // ⭐ 第 12 拍：**故意卡一下**（45 ms，超过 20 ms 的预算）
-            let period = if i == 12 { 45000 } else { 20000 };
-            encode(&Rec::val(2, period), &mut b);
-            encode(&Rec::val(3, if i == 12 { 43000 } else { 3000 }), &mut b);
-            encode(&Rec::val(4, 1500), &mut b);
-            encode(&Rec::val(5, 800), &mut b);
-            encode(&Rec::val(6, 600), &mut b);
-            encode(&Rec::val(7, period - 6000), &mut b);
-            // ⭐ 第 18 拍：**整拍一台都没读到**
-            encode(&Rec::val(8, if i == 18 { 1 } else { 0 }), &mut b);
-            encode(&Rec::val(9, 0), &mut b); // b_release 恒 0
-            encode(&Rec::val(10, 0), &mut b); // b_suspended 恒 0
-            encode(&Rec::val(11, if i == 18 { 10 } else { 0 }), &mut b);
-            encode(&Rec::val(12, if i == 18 { 0 } else { 10 }), &mut b);
-            t += period;
-        }
-        encode(&Rec::end(b.len() as u64 / REC_LEN as u64, 0, 0), &mut b);
-
-        let (vcd, d) = to_vcd(&b, "robotd").expect("自己造的示例必须解得出来");
-        assert_eq!(d.tail, 0);
-        // ⭐ 写到 `cache/trace-demo/`：这里是**给用户看的产物**（cache/ 本来就不进版本库），
-        //    放这儿比 target/ 好找 —— 要拿它去 viewer 里看。
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cache/trace-demo");
-        std::fs::create_dir_all(&dir).expect("建不出目录就报出来，别静默跳过");
-        let p = dir.join("demo-trace.vcd");
-        std::fs::write(&p, vcd).expect("写不出去就报出来，别静默跳过");
-        println!("示例 VCD 写到 {}", p.display());
     }
 
     #[test]
@@ -770,5 +834,114 @@ mod tests {
         assert_eq!(e.value, 1234, "写了多少条");
         assert_eq!(e.aux, 7, "丢了多少条");
         assert_eq!(e.sid & end_flag::TIMEOUT, end_flag::TIMEOUT, "是超时停的");
+    }
+
+    /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。
+    ///
+    /// 用户 2026-12-05 追问过："1 ms 内到底能可靠输出多少个 VCD 信号？"
+    /// ⇒ 这条测试就是**我们这边的那个数**：先量出来，再谈要不要缩。
+    #[test]
+    #[ignore = "量开销用的，不进 make check（跑法：cargo test -p robot-core --release -- --ignored --nocapture 负载)"]
+    fn 负载_一拍发多少条多少字节() {
+        /// 一个真实的控制拍：**每拍发全**（用户定的）
+        fn one_tick(out: &mut Vec<u8>, s: &mut Seq, t: u64, period: u64) {
+            encode(&Rec::ts(s.next(), t), out);
+            encode(&Rec::val(s.next(), 1, 1), out); // t_tick
+            for (i, v) in [
+                (2u8, period),
+                (3, 3000),
+                (4, 1500),
+                (5, 800),
+                (6, 600),
+                (7, period - 6000),
+                (8, 0),
+                (9, 0),
+                (10, 0),
+                (11, 0),
+                (12, 10),
+                (13, 0),
+            ] {
+                encode(&Rec::val(s.next(), i, v), out);
+            }
+        }
+
+        let mut b = Vec::new();
+        let mut s = Seq::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        for i in 0..50u64 {
+            one_tick(&mut b, &mut s, i * 20000, if i == 10 { 45000 } else { 20000 });
+        }
+        encode(&Rec::end(b.len() as u64 / REC_LEN as u64, 0, 0), &mut b);
+
+        let n = b.len() / REC_LEN;
+        let per_tick = n as f64 / 50.0;
+        println!("  ── 我们的负载（50 拍 = 1 秒 @ 50 Hz，每拍发全）──");
+        println!("  {n} 条 · {} 字节 · 每拍 {per_tick:.0} 条 / {:.0} 字节",
+                 b.len(), b.len() as f64 / 50.0);
+        println!("  ⇒ 每秒 {} 字节（{:.1} KB/s）· 每毫秒 {:.2} 条 / {:.1} 字节",
+                 b.len(), b.len() as f64 / 1024.0, n as f64 / 1000.0, b.len() as f64 / 1000.0);
+        println!("  ⇒ 每条 {REC_LEN} 字节（参考实现 4 字节 ⇒ 3 倍）");
+        println!("  ⇒ 条数可预测：2 + {per_tick:.0}×拍数 = 2 + {:.0}×50 = {} ✓ 对账用",
+                 per_tick, 2 + per_tick as u64 * 50);
+
+        // 编码一条要多久（宿主机；⚠️ 板上会慢一些，这只是量级）
+        let iters = 2_000_000;
+        let t0 = std::time::Instant::now();
+        let mut sink = Vec::with_capacity(iters * REC_LEN);
+        let mut s2 = Seq::new();
+        for i in 0..iters {
+            encode(&Rec::val(s2.next(), (i % 13) as u8 + 1, i as u64), &mut sink);
+        }
+        let el = t0.elapsed();
+        println!("  编码 {iters} 条用了 {el:?} ⇒ **{:.1} ns/条**（宿主机）",
+                 el.as_nanos() as f64 / iters as f64);
+        println!("  对照：50 Hz 一秒 700 条 ⇒ 编码花 {:.1} µs/秒",
+                 700.0 * el.as_nanos() as f64 / iters as f64 / 1000.0);
+
+        assert!(per_tick <= 15.0, "一拍 14 条（1 锚 + 13 信号）—— 涨上去要看是不是加了信号");
+    }
+
+    /// ⭐ 生成一个**给人看的**示例：20 拍正常 + **一拍卡了** + **一拍整拍没读到**。
+    ///
+    /// ⚠️ 写到 `cache/trace-demo/`（给用户拿去看的产物，`cache/` 不进版本库）。
+    #[test]
+    fn 生成示例vcd_带一个已知的坏拍() {
+        let mut b = Vec::new();
+        let mut s = Seq::new();
+        encode(&Rec::hdr(table_hash()), &mut b);
+        let mut t = 0u64;
+        for i in 0..24 {
+            encode(&Rec::ts(s.next(), t), &mut b);
+            encode(&Rec::val(s.next(), 1, 1), &mut b); // t_tick
+            // ⭐ 第 12 拍：**故意卡一下**（45 ms，超过 20 ms 的预算）
+            let period = if i == 12 { 45000 } else { 20000 };
+            for (sid, v) in [
+                (2u8, period),
+                (3, if i == 12 { 43000 } else { 3000 }),
+                (4, 1500),
+                (5, 800),
+                (6, 600),
+                (7, period - 6000),
+                // ⭐ 第 18 拍：**整拍一台都没读到**
+                (8, if i == 18 { 1 } else { 0 }),
+                (9, 0),
+                (10, 0),
+                (11, if i == 18 { 10 } else { 0 }),
+                (12, if i == 18 { 0 } else { 10 }),
+                (13, 0),
+            ] {
+                encode(&Rec::val(s.next(), sid, v), &mut b);
+            }
+            t += period;
+        }
+        encode(&Rec::end(b.len() as u64 / REC_LEN as u64, 0, 0), &mut b);
+
+        let (vcd, d) = to_vcd(&b, "robotd").expect("自己造的示例必须解得出来");
+        assert_eq!(d.tail, 0);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cache/trace-demo");
+        std::fs::create_dir_all(&dir).expect("建不出目录就报出来，别静默跳过");
+        let p = dir.join("demo-trace.vcd");
+        std::fs::write(&p, vcd).expect("写不出去就报出来，别静默跳过");
+        println!("示例 VCD 写到 {}", p.display());
     }
 }

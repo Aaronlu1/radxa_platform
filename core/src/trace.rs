@@ -1623,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn 值超宽度就饱和_并在END里报() {
+    fn 值超宽度就饱和_并在收尾里报() {
         // ⭐ "宽度不够时怎么办"：**饱和 + 标记**（⛔ 不静默截断 —— 截出来的数是假的）
         let tick = sid_of("tick").unwrap();
         let missed = sid_of("missed").unwrap(); // 8 位 ⇒ 上限 255

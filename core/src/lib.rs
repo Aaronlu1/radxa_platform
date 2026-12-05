@@ -16,6 +16,7 @@
 //! grep -rn "/dev/\|tty\|serial\|i2c\|stty" core/src/    # 应该什么都没有
 //! ```
 
+pub mod check;
 pub mod control;
 pub mod judge;
 pub mod links;

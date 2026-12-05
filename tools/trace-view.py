@@ -30,7 +30,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wslib import WsClient, OP_TEXT, OP_BIN  # noqa: E402
+from wslib import WsClient, parse_kv, OP_TEXT, OP_BIN  # noqa: E402
 
 CFG = argparse.Namespace()          # ⚠️ 单进程小工具，全局配置就够了
 
@@ -47,9 +47,13 @@ input[type=text]{background:#171b22;color:#e6e9ef;border:1px solid #2c3440;borde
 input[type=number]{background:#171b22;color:#e6e9ef;border:1px solid #2c3440;border-radius:7px;padding:5px 8px;width:64px;font:inherit}
 pre{background:#111418;border:1px solid #2c3440;border-radius:8px;padding:10px;max-height:20em;overflow:auto;font-size:12px}
 h1{font-size:15px;margin:0 0 4px}
-</style></head><body>
+.phase{font-size:13px;padding:8px 12px;border:1px solid #2c3440;border-radius:8px;background:#171b22;margin:8px 0}
+.phase.on{border-color:#3ddc84}
+.phase.ok{border-color:#519ced}
+</style>%REFRESH%</head><body>
 <h1>trace-view <span class="st">· 板上时序 trace 的上位机</span></h1>
-<p class="st">板子 <b>%HOST%</b> · 状态 <span class="live %ON%"></span>%STATE%</p>
+<p class="st">板子 <b>%HOST%</b></p>
+<p class="phase %PHCLS%"><span class="live %ON%"></span>%STATE%</p>
 <form method="get" action="/go">
   <input type="hidden" name="op" value="start">
   <p>输出目录 <input type="text" name="dir" value="%DIR%"> （这个进程写盘 —— 浏览器不给选，见脚本注释）</p>
@@ -227,10 +231,13 @@ def do(op, q):
             log(f"⚠️ {d} 里还没有 .vcd —— 先按「⬇ 取回」")
     elif op == "open":
         os.makedirs(d, exist_ok=True)
-        for cmd in (["xdg-open", d], ["explorer.exe", d]):
+        # ⚠️ **`explorer.exe` 是 Windows 程序，得喂它 Windows 认得的路径** ✓
+        #    （🧪 给它 `/tmp/traces` 它会**默默开"文档"那个默认目录** ✗ ——
+        #      同 viewer 那条一个根因：**一个值换一种上下文就要重新转**）
+        for cmd in (["explorer.exe", to_win_path(d)], ["xdg-open", d]):
             try:
                 subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                log(f"打开目录 {d}")
+                log(f"打开目录 {d}（给 Windows 是 {to_win_path(d)}）")
                 return
             except FileNotFoundError:
                 continue
@@ -253,16 +260,50 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         # 状态：问一次板子（拿不到就说明"板子不在"）
-        state, on = "（问不到 —— 板子在吗？）", ""
+        # ⭐⭐ **要能看出"录到哪了 / 完了没"** —— 用户 2026-12-05：
+        #    "点击开始后，只知道开始抓了，但不知道啥时候结束的" ✗
+        #    ⇒ ① 把那行状态**翻成人话**（阶段 + 进度）② 录着的时候**页面自己刷新**
+        #      （`<meta refresh>` —— ⭐ **不用 JS**，而且这页本来就是服务端渲染的）
+        # ⚠️ **三个变量都得先有默认值**：下面那些分支是"穷举板子会说的话"，
+        #    而**板子说什么不归这页管** ⇒ 认不出来时不能因为"没赋值"就 500 ✗
+        #    （🧪 2026-12-05 真栽过：`on` 漏赋值 ⇒ `idle` 和"认不出的话"那两支全炸）
+        phcls, on, refresh = "", "", ""
+        state = "（还没问到）"
         try:
             t, _ = ws(["trace op=state"])
-            state = (t[-1][len("trace "):] if t and t[-1].startswith("trace ") else str(t))
-            on = "on" if "state=recording" in state else ""
+            last = t[-1] if t else ""
+            # ⚠️ **别把 `trace ` 前缀剥掉**：`wslib.parse_kv` 的形状是
+            #    `(类型, {k: v})`，那个前缀就是**类型** ✓（剥了它 `state=` 会被当成类型 ✗）
+            typ, kv = parse_kv(last)
+            st = kv.get("state", "?") if typ == "trace" else "?"
+            n, b = kv.get("records", "0"), kv.get("bytes", "0")
+            el = int(kv.get("elapsed_ms", "0") or 0) / 1000.0
+            if st == "recording":
+                phcls, on = "on", "on"
+                state = f"正在录 … {el:.1f} / {CFG.timeout:.0f} 秒 · 已记 {n} 条"
+                refresh = '<meta http-equiv="refresh" content="1">'   # ⭐ 看着它走完
+            elif st == "done":
+                phcls = "ok"
+                why = "超时自停" if kv.get("timeout") == "yes" else "人按的停止"
+                # ⚠️ 这两个旗标**必须露出来**：`full` = 没记完（有截断）· `saturated` = 有信号顶到上限
+                #    ——⭐ 不说的话，你看着 212 条会以为是全部（同"陈旧的 0"那类误解）
+                warn = ""
+                if kv.get("full") == "yes":
+                    warn += " ⚠️ 到上限自停，没记完"
+                if kv.get("saturated") == "yes":
+                    warn += " ⚠️ 有信号顶到上限（该加宽）"
+                state = f"✅ 录完了（{why}）· {n} 条 / {b} 字节 —— 点「⬇ 取回」{warn}"
+            elif st == "idle":
+                state = "还没开始"
+            else:
+                state = f"（板子说：{last or '没回话'}）"
         except Exception as e:  # noqa: BLE001
-            state = f"（{type(e).__name__}）"
+            state = f"（问不到 —— 板子在吗？ {type(e).__name__}）"
         body = (
             PAGE.replace("%HOST%", html.escape(CFG.host))
             .replace("%STATE%", html.escape(state))
+            .replace("%PHCLS%", phcls)
+            .replace("%REFRESH%", refresh)
             .replace("%ON%", on)
             .replace("%DIRQ%", urllib.parse.quote(CFG.dir))
             .replace("%DIR%", html.escape(CFG.dir))

@@ -10,24 +10,38 @@
 //!
 //! ── 📦 线上格式：**定长 12 字节**
 //! ```text
-//!   [0]    kind  u8      1=HDR 2=TS 3=VAL 4=END
-//!   [1]    sid   u8      信号号（HDR 里放版本号；END 里放标志位）
-//!   [2..4] aux   u16 LE  ⭐ TS/VAL = **记录序号**（见下）· HDR=信号个数 · END=丢弃条数
-//!   [4..12] value u64 LE ⭐ **时间戳 / 数值都是 64 位**
+//!   [0]      bit0-2 = kind（3 位：1=HDR 2=TS 3=VAL 4=END）
+//!            bit3-7 = **sid 的高 5 位**
+//!   [1]      sid 的低 8 位                ⇒ sid 一共 13 位 = 8192 根
+//!   [2..4]   aux   u16 LE   ⭐ TS/VAL = **记录序号** · HDR=信号个数 · END=丢弃条数
+//!   [4..12]  value u64 LE   ⭐ **时间戳 / 数值都是 64 位**
 //! ```
 //!
 //! ⭐ **为什么定长**：一段采集**可能在任何地方被截断**（拔线、超时、进程被杀）。
 //!    定长 ⇒ 尾巴上不满 12 字节的那一截**一眼认得出来**，直接丢，
 //!    ⛔ 不用去猜"这个字段到底还有没有下文"。
 //!    ⚠️ 也**不可能失步**：每条边界都在 12 的倍数上。
-//!    （🔁 曾经想过"热路径 8 字节 / 冷路径 12 字节"来省——但那样解码器就要
+//!    （🔁 想过"热路径短一点 / 冷路径长一点"来省——但那样解码器就要
 //!      **按 kind 取长度**，于是"长度读错 ⇒ 整条流错位"这类失败模式就回来了。
-//!      实测省下来的是 **0.06% 的链路** —— 不值得。见方案 §3.6。）
+//!      见方案 §3.6。）
+//!
+//! ⭐⭐ **`kind` 只占 3 位，省下的 5 位给了 `sid`**（用户 2026-12-05 定的）：
+//!    · 记录**还是 12 字节**（⛔ 不为了加宽 sid 去长一个字节）
+//!    · `sid` 从 8 位涨到 **13 位（8192 根）** —— 现在才 13 根，够 55 倍余量
+//!    · ⚠️ **代价 ①**：`kind` 只剩 **8 种**（现在用 4 种）。
+//!      真超了**不会静默出错** —— 协议版本 + 表指纹会当场拒绝。
+//!    · ⚠️⚠️ **代价 ②（这条最要紧，别忘）**：**"不认识的类型"这道防线变弱了** ——
+//!      原来 kind 有 8 位（256 种里只有 4 种合法）⇒ 乱码 **98% 会被挡在门口**；
+//!      现在只有 3 位（8 种里 4 种合法）⇒ 只剩 **50%**。
+//!      ⇒ 剩下那一半要靠**别的防线**抓：`sid` 不在表里 · 序号跳了 · 表指纹不对（都有 ✓），
+//!        **但不再是"一眼就挡在门口"**。
 //!
 //! ⭐⭐ **`aux` 是【记录序号】，不是"备用"**（2026-12-05 改）：
 //!    · `TS` / `VAL` 每条 +1（`wrapping`，16 位够：65536 条 ≈ 90 秒 @700 条/s）
 //!    · ⭐ 于是**丢帧能精确定位**：期望 N、收到 N+3 ⇒ **丢了几条、丢在哪，说得出来**
 //!      （⛔ 不靠"两条时间戳之间跨得久 = 可能丢了"去**估**）
+//!    · ⚠️ **不能只有 1 字节**：可用窗口只有半个回绕（±128），而**批量发**时
+//!      一帧装 ~300 条 ⇒ **丢一整帧会看成"回绕"**，恰好在最需要它的那一刻失灵。
 //!    · ⚠️ 一个字段如果**永远是 0**，早晚有人往里塞东西 —— 那就没有"唯一说法"了。
 //!      所以宁可给它派个真活。
 //!
@@ -41,9 +55,15 @@
 //! ⭐ **每拍发全，不"变了才发"**（用户 2026-12-05 定）：
 //!    · ⚠️ "变了才发"在**会丢的链路**上很坏：丢一条 ⇒ 显示端的值**从那以后一直是错的**
 //!      （要等下次变化才纠正）；每拍发全 ⇒ 只错**一拍**
-//!    · ⭐ 代价：14 条/拍（恒定），实测 0.36% 的链路
+//!    · ⭐ 代价：14 条/拍（恒定）· 实测 8.2 KB/s
 //!    · ⭐ 好处之一：**条数可预测**（`2 + 14×拍数`）⇒ `wrote` vs `got` **精确对账**
-//!    · ⭐ VCD 文件**不会因此变大** —— 它是"值变化转储"，**写文件时合并**（[`Vcd`] 里做的就是这件事）
+//!
+//! ⭐⭐ **写 VCD 时【不合并】：每条记录都写出来**（用户 2026-12-05 定）：
+//!    · ⛔ 合并（"值没变就不写"）虽然文件小，但它让**两件不同的事在文件里长得一样**：
+//!      **「值没变」和「流程根本没发生」** —— 🔁 同仓库里那条
+//!      **"冻住和静止长得一模一样"**（`verify-card.sh`）。
+//!    · ⇒ 用户要的是"**看值所代表的流程有没有发生**" ⇒ 每条都写 ✓
+//!    · ⚠️ 代价：文件会大不少（每拍 14 行 ⇒ 60 秒约 840 KB）。**用户明确说膨胀没关系。**
 //!
 //! ── ⏱ 时间基准（见方案的 §3.2.1）
 //!    · 一律 **`CLOCK_MONOTONIC_RAW`**（真实流逝，不被 NTP 校正）
@@ -96,7 +116,7 @@ pub mod end_flag {
 pub struct Rec {
     pub kind: Kind,
     /// 信号号（`Hdr` 里是协议版本；`End` 里是标志位）
-    pub sid: u8,
+    pub sid: u16,
     /// ⭐ `TS`/`VAL` = **记录序号**（丢帧靠它定位）· `Hdr`=信号个数 · `End`=丢弃条数
     pub aux: u16,
     /// 时间戳（µs）或数值 —— ⭐ **都是 64 位**（以后加宽信号不用改格式）
@@ -143,6 +163,11 @@ fn seq_forward(from: u16, to: u16) -> bool {
 /// ⭐ 定长。改它 = 改协议。
 pub const REC_LEN: usize = 12;
 
+/// ⭐ **sid 只用 13 位**（高 5 位塞在 `kind` 那个字节里）⇒ 上限 8191 根信号。
+/// ⚠️ 超了会**静默截断**，所以 [`encode`] 里有 `debug_assert`，
+///    而 [`Vcd::push`] 会把它当 `UnknownSid` 挡下来（表里根本没有那么大的号）。
+pub const MAX_SID: u16 = 0x1FFF;
+
 /// 线上协议版本。⚠️ 不兼容的改动要**加这个数**，让上位机能明确说"这个版本我不认识"。
 pub const PROTO_VER: u8 = 1;
 
@@ -152,28 +177,31 @@ impl Rec {
         Rec { kind: Kind::Ts, sid: 0, aux: seq, value: us }
     }
     /// 一次取值 —— ⚠️ `seq` **必填**；⭐ **每拍都要发全**，不靠"变了才发"
-    pub fn val(seq: u16, sid: u8, v: u64) -> Rec {
+    pub fn val(seq: u16, sid: u16, v: u64) -> Rec {
         Rec { kind: Kind::Val, sid, aux: seq, value: v }
     }
     /// 流头
     pub fn hdr(table_hash: u64) -> Rec {
         Rec {
             kind: Kind::Hdr,
-            sid: PROTO_VER,
+            sid: PROTO_VER as u16,
             aux: SIGNALS.len() as u16,
             value: table_hash,
         }
     }
     /// 流尾（对账）
     pub fn end(written: u64, dropped: u16, flags: u8) -> Rec {
-        Rec { kind: Kind::End, sid: flags, aux: dropped, value: written }
+        Rec { kind: Kind::End, sid: flags as u16, aux: dropped, value: written }
     }
 }
 
 /// 写一条记录（**唯一**的编码处）
 pub fn encode(r: &Rec, out: &mut Vec<u8>) {
-    out.push(r.kind as u8);
-    out.push(r.sid);
+    debug_assert!(r.sid <= MAX_SID, "sid {} 超过 13 位 —— 会静默截断", r.sid);
+    // [0] = kind（低 3 位）+ sid 的高 5 位
+    out.push((r.kind as u8 & 0x07) | (((r.sid >> 8) as u8 & 0x1F) << 3));
+    // [1] = sid 的低 8 位
+    out.push((r.sid & 0xFF) as u8);
     out.extend_from_slice(&r.aux.to_le_bytes());
     out.extend_from_slice(&r.value.to_le_bytes());
 }
@@ -197,12 +225,14 @@ pub fn decode(buf: &[u8]) -> Decoded {
     let mut i = 0;
     while i + REC_LEN <= buf.len() {
         let b = &buf[i..i + REC_LEN];
-        let Some(kind) = Kind::from_u8(b[0]) else {
+        // ⚠️ kind 只在**低 3 位**（高 5 位是 sid 的）
+        let Some(kind) = Kind::from_u8(b[0] & 0x07) else {
             break; // ⛔ 不认识 → 就此打住，别硬解
         };
         d.recs.push(Rec {
             kind,
-            sid: b[1],
+            // sid = 高 5 位（在 b[0] 里）+ 低 8 位（b[1]）
+            sid: (((b[0] >> 3) as u16) << 8) | b[1] as u16,
             aux: u16::from_le_bytes([b[2], b[3]]),
             value: u64::from_le_bytes([
                 b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
@@ -274,7 +304,7 @@ pub const SIGNALS: &[Signal] = &[
 ];
 
 /// 信号号 → 定义（**1 起**；0 不是信号）
-pub fn signal(sid: u8) -> Option<&'static Signal> {
+pub fn signal(sid: u16) -> Option<&'static Signal> {
     if sid == 0 {
         return None;
     }
@@ -294,7 +324,11 @@ pub fn table_hash() -> u64 {
     };
     mix(SIGNALS.len() as u8);
     for (i, s) in SIGNALS.iter().enumerate() {
-        mix((i + 1) as u8);
+        // ⚠️ 序号是 u16 ⇒ **两个字节都要混**（只混低字节的话，
+        //    信号 #1 和 #257 会算出同一个指纹 —— 那就白做了）
+        for b in ((i + 1) as u16).to_le_bytes() {
+            mix(b);
+        }
         mix(s.kind.width() as u8);
         for b in s.name.as_bytes() {
             mix(*b);
@@ -315,7 +349,7 @@ pub enum Error {
     /// 时间戳比上一条小 —— ⚠️ VCD 时间轴**只许递增**，倒着走 GTKWave 会**画错但不报错**
     TimeWentBackwards { prev: u64, got: u64 },
     /// 信号号不在表里
-    UnknownSid(u8),
+    UnknownSid(u16),
     /// 表指纹对不上 —— ⛔ **拒绝解**（拿错表解出来的值看着完全合理，最危险）
     HashMismatch { want: u64, got: u64 },
     /// 协议版本不认识
@@ -358,9 +392,7 @@ pub struct Vcd {
     /// 上一次写的时刻（µs）—— 只许递增
     last_us: Option<u64>,
     /// 当前还**拉高着**的事件信号（到下一个时刻要回落）
-    raised: Vec<u8>,
-    /// 上一拍的取值（**只在值变了才写** —— VCD 本来就是"值变化转储"）
-    last_val: Vec<u64>,
+    raised: Vec<u16>,
     /// 表头校验过了没
     header_ok: bool,
     /// ⭐ **下一个该来的序号**（`TS`/`VAL`）—— 对不上就说明中间丢了
@@ -372,7 +404,7 @@ pub struct Vcd {
 }
 
 /// VCD 的标识码：**可打印 ASCII 33..126**（规范允许的范围），两字符 ⇒ 最多 94² 根。
-fn id_code(sid: u8) -> String {
+fn id_code(sid: u16) -> String {
     let i = sid as usize - 1;
     let c0 = 33 + (i % 94) as u8;
     let c1 = 33 + (i / 94) as u8;
@@ -393,7 +425,7 @@ impl Vcd {
         out.push_str("$timescale 1us $end\n");
         out.push_str(&format!("$scope module {scope} $end\n"));
         for (i, s) in SIGNALS.iter().enumerate() {
-            let sid = (i + 1) as u8;
+            let sid = (i + 1) as u16;
             out.push_str(&format!(
                 "$var wire {} {} {} $end\n",
                 s.kind.width(),
@@ -405,7 +437,7 @@ impl Vcd {
         // 初始值：全 0（`$dumpvars` 是标准做法，viewer 靠它知道起点）
         out.push_str("#0\n$dumpvars\n");
         for (i, s) in SIGNALS.iter().enumerate() {
-            let sid = (i + 1) as u8;
+            let sid = (i + 1) as u16;
             let code = id_code(sid);
             if s.kind.width() == 1 {
                 out.push_str(&format!("0{code}\n"));
@@ -418,7 +450,6 @@ impl Vcd {
             out,
             last_us: None,
             raised: Vec::new(),
-            last_val: vec![0; SIGNALS.len()],
             header_ok: false,
             expect_seq: None,
             lost: 0,
@@ -461,8 +492,8 @@ impl Vcd {
         }
         match r.kind {
             Kind::Hdr => {
-                if r.sid != PROTO_VER {
-                    return Err(Error::BadVersion(r.sid));
+                if r.sid != PROTO_VER as u16 {
+                    return Err(Error::BadVersion(r.sid as u8));
                 }
                 if r.value != table_hash() {
                     return Err(Error::HashMismatch { want: table_hash(), got: r.value });
@@ -494,7 +525,6 @@ impl Vcd {
                     return Err(Error::MissingHeader);
                 }
                 let s = signal(r.sid).ok_or(Error::UnknownSid(r.sid))?;
-                let idx = r.sid as usize - 1;
                 let code = id_code(r.sid);
                 match s.kind {
                     SigKind::Event => {
@@ -504,18 +534,16 @@ impl Vcd {
                             self.raised.push(r.sid);
                         }
                     }
+                    // ⭐⭐ **不比较、每条都写**（用户 2026-12-05 定）：
+                    //    ⛔ 合并会让「值没变」和「流程根本没发生」在文件里**长得一样**
+                    //    （🔁 同仓库那条"冻住和静止长得一模一样"）。
+                    //    ⚠️ 代价是文件更大 —— 用户明确说没关系。
                     SigKind::Bit => {
-                        if self.last_val[idx] != r.value {
-                            self.last_val[idx] = r.value;
-                            self.out.push_str(&format!("{}{code}\n", if r.value != 0 { 1 } else { 0 }));
-                        }
+                        self.out
+                            .push_str(&format!("{}{code}\n", if r.value != 0 { 1 } else { 0 }));
                     }
                     _ => {
-                        if self.last_val[idx] != r.value {
-                            self.last_val[idx] = r.value;
-                            self.out
-                                .push_str(&format!("b{:b} {code}\n", r.value));
-                        }
+                        self.out.push_str(&format!("b{:b} {code}\n", r.value));
                     }
                 }
                 Ok(())
@@ -714,7 +742,7 @@ mod tests {
     fn 协议版本不认识要报出来() {
         let mut v = Vcd::new("t");
         let mut r = Rec::hdr(table_hash());
-        r.sid = PROTO_VER + 1;
+        r.sid = PROTO_VER as u16 + 1;
         assert_eq!(v.push(&r), Err(Error::BadVersion(PROTO_VER + 1)));
     }
 
@@ -762,10 +790,10 @@ mod tests {
         assert!(s.contains(&format!("0{tick}")), "回落");
     }
 
-    /// ⭐⭐ 用户 2026-12-05 定的：**每拍发全，不"变了才发"** ——
-    ///    但 **VCD 文件照样小**（它是"值变化转储"，写文件时合并）。
+    /// ⭐⭐ 用户 2026-12-05 定的：**每拍发全**，而且 **VCD 也不合并**
+    ///    —— 因为"值没变"和"流程根本没发生"必须在文件里**长得不一样**。
     #[test]
-    fn 每拍发全_但写vcd时合并() {
+    fn 每拍发全_而且写vcd也不合并() {
         let mut b = Vec::new();
         let mut s = Seq::new();
         encode(&Rec::hdr(table_hash()), &mut b);
@@ -780,8 +808,9 @@ mod tests {
         let line = format!("b{:b} {}", 20000, id_code(2));
         assert_eq!(
             vcd.matches(&line).count(),
-            1,
-            "⭐ 同一个值在【文件里】只出现一次（写的时候合并）—— 线上发全、文件不膨胀"
+            5,
+            "⭐ 5 拍都发、**文件里也就该有 5 行** —— 不合并，\
+             这样\"值没变\"和\"流程没发生\"才分得开"
         );
     }
 
@@ -798,7 +827,7 @@ mod tests {
     #[test]
     fn vcd的id码必须唯一() {
         let mut seen = std::collections::HashSet::new();
-        for i in 1..=SIGNALS.len() as u8 {
+        for i in 1..=SIGNALS.len() as u16 {
             let c = id_code(i);
             assert!(seen.insert(c.clone()), "id 码撞了：{c}");
             for b in c.bytes() {
@@ -821,8 +850,8 @@ mod tests {
     fn 信号号0不是信号() {
         assert!(signal(0).is_none());
         assert_eq!(signal(1).unwrap().name, "t_tick");
-        assert_eq!(signal(SIGNALS.len() as u8).unwrap().name, "w_suspend_us");
-        assert!(signal(SIGNALS.len() as u8 + 1).is_none());
+        assert_eq!(signal(SIGNALS.len() as u16).unwrap().name, "w_suspend_us");
+        assert!(signal(SIGNALS.len() as u16 + 1).is_none());
     }
 
     #[test]
@@ -833,7 +862,81 @@ mod tests {
         let e = v.end.expect("END 要留下来");
         assert_eq!(e.value, 1234, "写了多少条");
         assert_eq!(e.aux, 7, "丢了多少条");
-        assert_eq!(e.sid & end_flag::TIMEOUT, end_flag::TIMEOUT, "是超时停的");
+        assert_eq!(e.sid as u8 & end_flag::TIMEOUT, end_flag::TIMEOUT, "是超时停的");
+    }
+
+    // ── ⭐ 下面四条钉的是"kind 3 位 / sid 13 位"那套布局（用户 2026-12-05 定）──
+
+    #[test]
+    fn sid取满13位_不许挤掉kind那三位() {
+        for k in [Kind::Hdr, Kind::Ts, Kind::Val, Kind::End] {
+            let r = Rec { kind: k, sid: MAX_SID, aux: 0xABCD, value: 0x0123_4567_89AB_CDEF };
+            let mut b = Vec::new();
+            encode(&r, &mut b);
+            assert_eq!(b.len(), REC_LEN, "还是 12 字节");
+            assert_eq!(b[0] & 0x07, k as u8, "kind 必须还是它自己（没被 sid 的高位挤掉）");
+            assert_eq!(b[0] >> 3, 0x1F, "sid 的高 5 位该是满的");
+            assert_eq!(b[1], 0xFF, "sid 的低 8 位该是满的");
+            assert_eq!(decode(&b).recs[0], r, "13 位取满也要原样回来");
+        }
+    }
+
+    #[test]
+    fn 四种kind乘上几个边界sid_都要往返一致() {
+        // ⚠️ 这条防的是"把 sid 的高位写进了 kind 的位里"那类错
+        for k in [Kind::Hdr, Kind::Ts, Kind::Val, Kind::End] {
+            for sid in [0u16, 1, 255, 256, 8191] {
+                let r = Rec { kind: k, sid, aux: 7, value: 9 };
+                let mut b = Vec::new();
+                encode(&r, &mut b);
+                assert_eq!(decode(&b).recs[0], r, "kind={k:?} sid={sid} 往返失败");
+            }
+        }
+    }
+
+    #[test]
+    fn kind只剩三位_乱码不再总是被挡在门口() {
+        // ⚠️⚠️ 这是"kind 从 8 位缩到 3 位"的**真实代价**，别忘：
+        //    256 种里 4 种合法（98% 挡得住）→ 8 种里 4 种合法（**只剩 50%**）
+        // ⭐ 但 0 / 5 / 6 / 7 仍然不是我们的 kind ⇒ 那几种照样一眼挡住
+        for bad in [0u8, 5, 6, 7, 0x08] {
+            let mut b = vec![0u8; REC_LEN];
+            b[0] = bad;
+            let d = decode(&b);
+            assert!(d.recs.is_empty(), "kind 低 3 位 = {} 不该被认出来", bad & 7);
+            assert_eq!(d.tail, REC_LEN);
+        }
+        // ⭐ 而"低 3 位恰好撞上合法 kind"的乱码，会**过了 decode**、但**挡在 push**（版本/指纹）
+        let mut b = vec![0u8; REC_LEN];
+        b[0] = 0x08 | Kind::Hdr as u8; // 低 3 位 = 1 ⇒ 看着像 HDR
+        let d = decode(&b);
+        assert_eq!(d.recs.len(), 1, "这一步它混过去了");
+        let mut v = Vcd::new("t");
+        assert!(v.push(&d.recs[0]).is_err(), "但 HDR 的版本/表指纹会把它挡下来");
+    }
+
+    #[test]
+    fn 丢一整批三百条_序号还数得出来() {
+        // ⭐ 这条就是"aux 不能只有 1 字节"的直接判据：
+        //    批量发时一帧装 ~300 条，**丢一帧**要能从序号上看出来。
+        //    （1 字节的序号窗口只有 ±128 ⇒ 这种情况会被看成"回绕"，恰好失灵。）
+        let mut b = Vec::new();
+        let mut seq = 0u16;
+        encode(&Rec::hdr(table_hash()), &mut b);
+        for _ in 0..10 {
+            encode(&Rec::val(seq, 1, 1), &mut b);
+            seq = seq.wrapping_add(1);
+        }
+        seq = seq.wrapping_add(300); // ⭐ 假装一帧 300 条整个丢了
+        for _ in 0..10 {
+            encode(&Rec::val(seq, 1, 1), &mut b);
+            seq = seq.wrapping_add(1);
+        }
+        let mut v = Vcd::new("t");
+        for r in &decode(&b).recs {
+            v.push(r).unwrap();
+        }
+        assert_eq!(v.lost, 300, "丢一整帧 300 条，要数得出来");
     }
 
     /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。
@@ -848,7 +951,7 @@ mod tests {
             encode(&Rec::ts(s.next(), t), out);
             encode(&Rec::val(s.next(), 1, 1), out); // t_tick
             for (i, v) in [
-                (2u8, period),
+                (2u16, period),
                 (3, 3000),
                 (4, 1500),
                 (5, 800),
@@ -890,7 +993,7 @@ mod tests {
         let mut sink = Vec::with_capacity(iters * REC_LEN);
         let mut s2 = Seq::new();
         for i in 0..iters {
-            encode(&Rec::val(s2.next(), (i % 13) as u8 + 1, i as u64), &mut sink);
+            encode(&Rec::val(s2.next(), (i % 13) as u16 + 1, i as u64), &mut sink);
         }
         let el = t0.elapsed();
         println!("  编码 {iters} 条用了 {el:?} ⇒ **{:.1} ns/条**（宿主机）",
@@ -916,7 +1019,7 @@ mod tests {
             // ⭐ 第 12 拍：**故意卡一下**（45 ms，超过 20 ms 的预算）
             let period = if i == 12 { 45000 } else { 20000 };
             for (sid, v) in [
-                (2u8, period),
+                (2u16, period),
                 (3, if i == 12 { 43000 } else { 3000 }),
                 (4, 1500),
                 (5, 800),

@@ -58,6 +58,7 @@ h1{font-size:15px;margin:0 0 4px}
      <a class="btn" href="/go?op=fetch&dir=%DIRQ%">⬇ 取回</a>
      <a class="btn" href="/go?op=stop">■ 停止</a>
      <a class="btn" href="/go?op=open&dir=%DIRQ%">打开目录</a>
+     <a class="btn" href="/go?op=view&dir=%DIRQ%">打开波形</a>
      <a class="btn" href="/">刷新</a></p>
 </form>
 <pre>%LOG%</pre>
@@ -91,6 +92,50 @@ def ws(msgs, want_binary=False):
     finally:
         c.close()
     return texts, bytes(blob)
+
+
+def to_win_path(p):
+    """⭐ 把 WSL 路径转成 **Windows 认得的**（`\\\\wsl$\\…`）。
+
+    ⚠️ 必须转：**VCD Waveform Viewer 装在 Windows 那侧的 VS Code 里**
+    （WSL 侧的 `~/.vscode-server/extensions/` 里没有它），
+    而 Windows 程序不认 `/home/k/…` ✗ —— 得给它 `\\\\wsl$\\<发行版>\\home\\k\\…` ✓
+    """
+    try:
+        out = subprocess.run(["wslpath", "-w", p], capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except FileNotFoundError:
+        pass
+    # 兜底：自己拼（发行版名从 /etc/os-release 拿不到，就用常见那个）
+    return "\\\\wsl$\\Ubuntu-24.04" + p.replace("/", "\\")
+
+
+def open_wave(path):
+    """⭐ **打开波形** —— 默认交给你的 VS Code 插件（它认 `*.vcd`）。
+
+    ⭐ 插件注册的是 **customEditor**（`filenamePattern: *.vcd`）⇒ **命令行就是 `code <文件>.vcd`**，
+      不需要任何扩展命令 ✓（🧪 2026-12-05 从它的 `package.json` 里确认的）
+    """
+    import shlex
+    import shutil
+    if CFG.viewer:
+        # 给了模板就按模板来；写了 {} 就替换成路径（⛔ 不给 {} 就当作"后面直接跟路径"）
+        if "{}" in CFG.viewer:
+            cmd = [w.replace("{}", path) for w in shlex.split(CFG.viewer)]
+        else:
+            cmd = shlex.split(CFG.viewer) + [path]
+    else:
+        code = shutil.which("code") or "/mnt/c/Users/k/AppData/Local/Programs/Microsoft VS Code/bin/code"
+        if not os.path.exists(code):
+            log("  ⚠️ 找不到 `code`（VS Code 的 CLI）—— 用 --viewer 指定你自己的查看器")
+            return
+        cmd = [code, to_win_path(path)]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(f"  → 打开波形：{' '.join(cmd)}")
+    except Exception as e:  # noqa: BLE001
+        log(f"  ⚠️ 打不开波形：{e}（命令是 {' '.join(cmd)}）")
 
 
 def cargo_bin():
@@ -139,9 +184,22 @@ def do(op, q):
                     log("  " + line.strip())
             if r.returncode not in (0, 1):
                 log(f"  ⚠️ trace-dump 退出码 {r.returncode}：{(r.stderr or '').strip()[:200]}")
-            log(f"  ✅ 波形 → {stem}.vcd（用你自己的 viewer 打开）")
+            log(f"  ✅ 波形 → {stem}.vcd")
+            if not CFG.no_open:
+                open_wave(stem + ".vcd")   # ⭐ 直接交给你的 viewer（插件认 *.vcd）
         except Exception as e:  # noqa: BLE001
             log(f"  ⚠️ 调 trace-dump 失败：{e}")
+    elif op == "view":
+        # 找目录里最新的那个 .vcd
+        try:
+            v = max(
+                (os.path.join(d, f) for f in os.listdir(d) if f.endswith(".vcd")),
+                key=os.path.getmtime,
+            )
+            log(f"打开波形 {v}")
+            open_wave(v)
+        except (ValueError, FileNotFoundError):
+            log(f"⚠️ {d} 里还没有 .vcd —— 先按「⬇ 取回」")
     elif op == "open":
         os.makedirs(d, exist_ok=True)
         for cmd in (["xdg-open", d], ["explorer.exe", d]):
@@ -207,6 +265,10 @@ def main():
     ap.add_argument("--user", default=os.environ.get("WS_USER", "k"))
     ap.add_argument("--passwd", dest="pw", default=os.environ.get("WS_PASS", ""))
     ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ap.add_argument("--viewer", default="",
+                    help="打开波形的命令（写了 {} 就替换成路径）。默认：VS Code + 路径转成 Windows 的 "
+                         "（⭐ VCD Waveform Viewer 是它的 customEditor，认 *.vcd）")
+    ap.add_argument("--no-open", action="store_true", help="取回后别自动打开波形")
     a = ap.parse_args()
     globals()["CFG"].__dict__.update(vars(a), log=[])
     print(f"  trace-view 起来了：http://127.0.0.1:{a.listen}/   （板子 {a.host}）", flush=True)

@@ -135,6 +135,9 @@ pub mod end_flag {
     pub const TIMEOUT: u8 = 1 << 0;
     /// 到**缓冲上限**停的 —— ⚠️ 这时 `aux` 里是"想写但没写的条数"
     pub const FULL: u8 = 1 << 1;
+    /// ⭐ **有值顶到上限了**（值超过那根信号声明的宽度 ⇒ 饱和）
+    ///    ⛔ 不当没事：这说明**该把那根信号加宽**，或者**那个值本来就不该那么大**
+    pub const SATURATED: u8 = 1 << 2;
 }
 
 /// 一条记录。
@@ -714,6 +717,14 @@ impl Vcd {
                 Ok(())
             }
             Kind::End => {
+                // ⚠️ ** 也要求先有流头** —— 不然一段**根本不是我们的**垃圾
+                //    （4 位 kind ⇒ 16 种里 4 种合法，撞上的概率不小）会被**悄悄收下**：
+                //    🧪 我拿一个 VCD 文本文件喂 ，第一个字节 0x24 的低 4 位
+                //       正好是 4（=END）⇒ 它被当成一条合法记录收下了 ✗
+                //    ⭐ 要求有流头之后，"这不是我们的流"在**第一条**就炸出来 ✓
+                if !self.header_ok {
+                    return Err(Error::MissingHeader);
+                }
                 self.end = Some(*r);
                 Ok(())
             }
@@ -740,6 +751,284 @@ impl Vcd {
     /// 已经写出来的文本（用于 live 模式边写边吐）
     pub fn text(&self) -> &str {
         &self.out
+    }
+}
+
+// ── 请求 / 状态（🔁 同 `audio-req` 那套：webd 写请求，robotd 轮询）────────
+
+/// 请求文件里的默认超时（⭐ **防忘记关** —— 用户 2026-12-05 定：
+/// "不要用时间长度来表示，但是可以设置一个超时时长，防止忘记关闭"）
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// ⭐ **硬上限**：再长的超时也不许把内存吃光（低功耗/内存纪律）。
+///    按"一拍 14 条 × 12 字节"估：2e6 条 ≈ 24 MB —— 够录 **好几个小时**
+pub const MAX_RECORDS_HARD: usize = 2_000_000;
+
+/// trace 的**请求**（webd 写 → robotd 读）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Req {
+    /// 「▶ 开始」—— `timeout_ms` 是**上限**，⛔ 不是"就录这么久"
+    Start { ts: u64, timeout_ms: u64 },
+    /// 「■ 停止」
+    Stop { ts: u64 },
+}
+
+impl Req {
+    /// ⭐ **请求号** —— robotd 只处理没见过的 `ts`（同 `audio-req`：于是谁都不用删这个文件）
+    pub fn ts(&self) -> u64 {
+        match self {
+            Req::Start { ts, .. } | Req::Stop { ts } => *ts,
+        }
+    }
+    /// `timeout_ms` 换算成**缓冲上限（条数）**——
+    /// ⭐ 方案 §3.3："**上限 = 超时上限 × 速率**"，是**算出来的**，不是拍的
+    pub fn max_records(&self, tick_ms: u64, per_tick: usize) -> usize {
+        match self {
+            Req::Stop { .. } => 0,
+            Req::Start { timeout_ms, .. } => {
+                let ticks = timeout_ms / tick_ms.max(1) + 2;
+                ticks.saturating_mul(per_tick.max(1) as u64).min(MAX_RECORDS_HARD as u64) as usize
+            }
+        }
+    }
+}
+
+/// 拆一行请求。⚠️ 拆不出来就是 `None` —— ⛔ 不猜（同 `logline` 那条）
+pub fn parse_req(s: &str) -> Option<Req> {
+    let get = |k: &str| {
+        let pfx = format!("{k}=");
+        s.split_whitespace().find_map(|p| p.strip_prefix(pfx.as_str()))
+    };
+    let ts: u64 = get("ts")?.parse().ok()?;
+    match get("cmd")? {
+        "start" => Some(Req::Start {
+            ts,
+            timeout_ms: get("timeout_ms")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_TIMEOUT_MS),
+        }),
+        "stop" => Some(Req::Stop { ts }),
+        _ => None,
+    }
+}
+
+/// 写成一行（webd 用它写请求文件）
+pub fn req_line(r: &Req) -> String {
+    match r {
+        Req::Start { ts, timeout_ms } => format!("ts={ts} cmd=start timeout_ms={timeout_ms}"),
+        Req::Stop { ts } => format!("ts={ts} cmd=stop"),
+    }
+}
+
+/// 录制的**状态**（robotd 写 → 网页/上位机读）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecState {
+    Idle,
+    Recording,
+    Done,
+}
+
+impl RecState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecState::Idle => "idle",
+            RecState::Recording => "recording",
+            RecState::Done => "done",
+        }
+    }
+}
+
+/// 状态文件的解析结果
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Status {
+    pub state: RecState,
+    /// 已经写进缓冲的**记录条数**
+    pub records: usize,
+    /// 缓冲里有多少**字节**（上位机按它知道要取多少）
+    pub bytes: usize,
+    /// 是**超时**停的（不是人按的）
+    pub timeout: bool,
+    /// 是**到上限**停的（⚠️ 这时没记完 —— `dropped` 说少记了多少条）
+    pub full: bool,
+    /// ⭐ 有值顶到上限了（⇒ 该把那根信号加宽）
+    pub saturated: bool,
+    /// 已经录了多久
+    pub elapsed_ms: u64,
+    /// ⭐ **trace 自己最贵的那一拍花了多少 µs** ——
+    ///    ⚠️ 这就是"trace 会改变被测对象"那个扰动，**量出来给你看**（不是估的）
+    pub trace_us_max: u64,
+}
+
+/// 写成一行（robotd 用它写状态文件）
+pub fn status_line(s: &Status) -> String {
+    format!(
+        "state={} records={} bytes={} timeout={} full={} saturated={} elapsed_ms={} trace_us_max={}",
+        s.state.as_str(),
+        s.records,
+        s.bytes,
+        if s.timeout { "yes" } else { "no" },
+        if s.full { "yes" } else { "no" },
+        if s.saturated { "yes" } else { "no" },
+        s.elapsed_ms,
+        s.trace_us_max
+    )
+}
+
+/// 拆一行状态（网页/上位机读）。⚠️ 拆不出来就是 `None`
+pub fn parse_status(s: &str) -> Option<Status> {
+    let get = |k: &str| {
+        let pfx = format!("{k}=");
+        s.split_whitespace().find_map(|p| p.strip_prefix(pfx.as_str()))
+    };
+    let yn = |v: Option<&str>| v == Some("yes");
+    let state = match get("state")? {
+        "idle" => RecState::Idle,
+        "recording" => RecState::Recording,
+        "done" => RecState::Done,
+        _ => return None,
+    };
+    Some(Status {
+        state,
+        records: get("records")?.parse().ok()?,
+        bytes: get("bytes")?.parse().ok()?,
+        timeout: yn(get("timeout")),
+        full: yn(get("full")),
+        saturated: yn(get("saturated")),
+        elapsed_ms: get("elapsed_ms").and_then(|v| v.parse().ok()).unwrap_or(0),
+        trace_us_max: get("trace_us_max").and_then(|v| v.parse().ok()).unwrap_or(0),
+    })
+}
+
+// ── 录制器 ──────────────────────────────────────────────────────
+
+/// ⭐⭐ **录制器** —— 把每一拍编成字流堆在缓冲里。
+///
+/// ⚠️ **到上限就停**（⛔ **不覆盖**）：fetch 要的是"**一段完整**"，
+///    而**开头的坏拍最值钱**（方案 §2.3 那张表）。
+///
+/// ⭐ 逻辑全在这儿 ⇒ **宿主机单测**；`robotd` 只负责"什么时候调用它"。
+pub struct Recorder {
+    buf: Vec<u8>,
+    max_records: usize,
+    seq: Seq,
+    records: usize,
+    /// ⭐ 值**顶到上限**的次数（`END` 里要报，⛔ 不当没事）
+    saturated: u64,
+    /// 到上限了（之后不再收）
+    full: bool,
+    /// 被**拒绝**的条数（到上限之后想写没写成的）
+    dropped: usize,
+}
+
+impl Recorder {
+    pub fn new(max_records: usize) -> Recorder {
+        Recorder {
+            buf: Vec::with_capacity((max_records.min(4096)) * REC_LEN),
+            max_records: max_records.max(SIGNALS.len() + 2),
+            seq: Seq::new(),
+            records: 0,
+            saturated: 0,
+            full: false,
+            dropped: 0,
+        }
+    }
+
+    /// ▶ **开始** —— ⚠️ **从零开始**（⛔ 两次采集不能混在一起），并写流头
+    pub fn begin(&mut self) {
+        self.buf.clear();
+        self.seq = Seq::new();
+        self.records = 0;
+        self.saturated = 0;
+        self.full = false;
+        self.dropped = 0;
+        encode(&Rec::hdr(table_hash()), &mut self.buf);
+        self.records = 1;
+    }
+
+    /// 还有位置吗（`robotd` 用它决定"这一拍还记不记"）
+    pub fn has_room(&self, need: usize) -> bool {
+        self.records + need <= self.max_records
+    }
+
+    /// 记一**拍**：时间锚 + 那根时间戳信号 + 各值。
+    ///
+    /// ⭐ `tick_sid` 是"带时间戳的信号"（值就是 `t_us`）—— 它和 `TS` 是**两件事**：
+    ///    `TS` 推时间轴，这根信号把时间戳**当数据**留下来。
+    /// ⭐ **值超过声明宽度 ⇒ 饱和**（并记一次），⛔ **绝不静默截断**
+    pub fn tick(&mut self, tick_sid: u16, t_us: u64, vals: &[(u16, u64)]) -> bool {
+        let need = 2 + vals.len();
+        if !self.has_room(need) {
+            self.full = true;
+            self.dropped += need;
+            return false;
+        }
+        encode(&Rec::ts(self.seq.next(), t_us), &mut self.buf);
+        encode(&Rec::val(self.seq.next(), tick_sid, t_us), &mut self.buf);
+        for (sid, v) in vals {
+            let (v, sat) = saturate(*sid, *v);
+            if sat {
+                self.saturated += 1;
+            }
+            encode(&Rec::val(self.seq.next(), *sid, v), &mut self.buf);
+        }
+        self.records += need;
+        true
+    }
+
+    /// ■ **收尾** —— 写 `END`（对账 + 为什么停）
+    pub fn finish(&mut self, timeout: bool) {
+        let mut flags = 0u8;
+        if timeout {
+            flags |= end_flag::TIMEOUT;
+        }
+        if self.full {
+            flags |= end_flag::FULL;
+        }
+        if self.saturated > 0 {
+            flags |= end_flag::SATURATED;
+        }
+        // ⭐ ** 把  自己也算进去** —— 于是上位机的对账就是
+        //    "**收到的条数 == wrote**"（不用再 +1/-1，那种地方最容易错）
+        self.records += 1;
+        encode(
+            &Rec::end(
+                self.records as u64,
+                self.dropped.min(u16::MAX as usize) as u16,
+                flags,
+            ),
+            &mut self.buf,
+        );
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+    pub fn records(&self) -> usize {
+        self.records
+    }
+    pub fn full(&self) -> bool {
+        self.full
+    }
+    pub fn saturated(&self) -> u64 {
+        self.saturated
+    }
+}
+
+/// ⭐ 把值**卡进它声明的宽度**：装不下就**饱和到上限**并报 `true`。
+///
+/// ⛔ **绝不静默截断**（截断出来的数是**假的**，而且没人知道）；
+///    饱和 + 在 `END` 里置标志 ⇒ **看得见"顶住了"** ✓
+fn saturate(sid: u16, v: u64) -> (u64, bool) {
+    match signal(sid) {
+        Some(s) => {
+            let w = s.kind.width();
+            if fits(w, v) {
+                (v, false)
+            } else {
+                (if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }, true)
+            }
+        }
+        None => (v, false), // 不认识的号 —— 让写出侧去报 UnknownSid
     }
 }
 
@@ -1247,6 +1536,132 @@ mod tests {
         for (i, s) in SIGNALS.iter().enumerate() {
             assert_eq!(sid_of(s.name), Some(i as u16 + 1), "`{}` 的号对不上", s.name);
         }
+    }
+
+    // ── ⭐ 下面这组钉的是"请求/状态/录制器"（第 2 步 robotd 那侧用的）──
+
+    #[test]
+    fn 请求往返_拆不出来就是不知道() {
+        for r in [
+            Req::Start { ts: 123, timeout_ms: 60_000 },
+            Req::Start { ts: 1, timeout_ms: 5 },
+            Req::Stop { ts: 999 },
+        ] {
+            assert_eq!(parse_req(&req_line(&r)), Some(r), "往返要一致：{}", req_line(&r));
+            assert_eq!(parse_req(&req_line(&r)).unwrap().ts(), r.ts(), "请求号要原样");
+        }
+        // ⚠️ 没写 timeout_ms ⇒ 用默认（⭐ 默认就有，因为"防忘记关"是默认行为）
+        assert_eq!(
+            parse_req("ts=1 cmd=start"),
+            Some(Req::Start { ts: 1, timeout_ms: DEFAULT_TIMEOUT_MS })
+        );
+        // ⛔ 拆不出来的一律 None（不猜）
+        for bad in ["", "cmd=start", "ts=abc cmd=start", "ts=1 cmd=?", "ts=1", "cmd="] {
+            assert!(parse_req(bad).is_none(), "`{bad}` 不该被猜成一条请求");
+        }
+    }
+
+    #[test]
+    fn 状态往返_拆不出来就是不知道() {
+        let st = Status {
+            state: RecState::Recording,
+            records: 140,
+            bytes: 1680,
+            timeout: false,
+            full: true,
+            saturated: true,
+            elapsed_ms: 2000,
+            trace_us_max: 37,
+        };
+        assert_eq!(parse_status(&status_line(&st)), Some(st), "往返要一致");
+        for bad in ["", "state=?", "records=1 bytes=2", "state=idle records=x bytes=1"] {
+            assert!(parse_status(bad).is_none(), "`{bad}` 不该被猜成状态");
+        }
+    }
+
+    #[test]
+    fn 缓冲上限是按超时算出来的_而且有硬顶() {
+        let r = Req::Start { ts: 1, timeout_ms: 60_000 };
+        // 50 Hz（20 ms/拍）× 14 条/拍 ⇒ 60 秒约 42000 条，再加两拍的余量
+        let n = r.max_records(20, 14);
+        assert_eq!(n, (60_000 / 20 + 2) * 14);
+        // ⭐ 超时再长也不会把内存吃光（硬顶）
+        let huge = Req::Start { ts: 1, timeout_ms: 24 * 3600 * 1000 };
+        assert_eq!(huge.max_records(20, 14), MAX_RECORDS_HARD);
+        assert_eq!(Req::Stop { ts: 1 }.max_records(20, 14), 0, "停止没有「上限」这回事");
+    }
+
+    #[test]
+    fn 到上限就停_而且开头还在() {
+        // ⭐⭐ 方案 §3.3 那条：fetch **不覆盖** —— 宁可少录后面，也要保住开头
+        let tick = sid_of("tick").unwrap();
+        let period = sid_of("period_us").unwrap();
+        let mut r = Recorder::new(40); // 故意很小
+        r.begin();
+        let mut t = 0u64;
+        let mut accepted = 0;
+        for _ in 0..100 {
+            if r.tick(tick, t, &[(period, 20_000)]) {
+                accepted += 1;
+            }
+            t += 20_000;
+        }
+        assert!(r.full(), "该到上限了");
+        assert!(accepted < 100, "后头的被拒了");
+        r.finish(false);
+
+        // ⭐ 开头必须还在：第一拍的时间戳 = 0
+        let d = decode(r.bytes());
+        assert_eq!(d.tail, 0, "缓冲里必须是完整记录");
+        let first_ts = d.recs.iter().find(|x| x.kind == Kind::Ts).unwrap();
+        assert_eq!(first_ts.value, 0, "⛔ 开头被覆盖了 —— 那不是 fetch 要的");
+        // ⭐ 而且 END 里说清"为什么停"
+        let e = d.recs.iter().rev().find(|x| x.kind == Kind::End).unwrap();
+        assert_eq!(e.sid as u8 & end_flag::FULL, end_flag::FULL, "要说清是到上限停的");
+        assert!(e.aux > 0, "要报出少记了多少条");
+        assert_eq!(e.value as usize, r.records(), "END 记的条数要和实际的对上");
+    }
+
+    #[test]
+    fn 值超宽度就饱和_并在END里报() {
+        // ⭐ "宽度不够时怎么办"：**饱和 + 标记**（⛔ 不静默截断 —— 截出来的数是假的）
+        let tick = sid_of("tick").unwrap();
+        let missed = sid_of("missed").unwrap(); // 8 位 ⇒ 上限 255
+        let mut r = Recorder::new(100);
+        r.begin();
+        r.tick(tick, 0, &[(missed, 1_000_000)]); // ⚠️ 远超 8 位
+        r.finish(false);
+        assert_eq!(r.saturated(), 1, "要记一次「顶到上限」");
+
+        let d = decode(r.bytes());
+        let got = d
+            .recs
+            .iter()
+            .find(|x| x.kind == Kind::Val && x.sid == missed)
+            .unwrap();
+        assert_eq!(got.value, 255, "⭐ 饱和到上限（8 位 ⇒ 255），⛔ 不是截断成某个奇怪的数");
+        let e = d.recs.iter().rev().find(|x| x.kind == Kind::End).unwrap();
+        assert_eq!(
+            e.sid as u8 & end_flag::SATURATED,
+            end_flag::SATURATED,
+            "END 里要说清「有值顶了」"
+        );
+    }
+
+    #[test]
+    fn 每次开始都从零_两次采集不能混() {
+        let tick = sid_of("tick").unwrap();
+        let mut r = Recorder::new(100);
+        r.begin();
+        r.tick(tick, 0, &[]);
+        r.tick(tick, 20_000, &[]);
+        let first_len = r.records();
+        assert!(first_len > 2);
+        r.begin(); // ⭐ 再按一次「开始」
+        assert_eq!(r.records(), 1, "⛔ 只该剩流头 —— 两次采集混在一起就说不清哪段是哪段");
+        assert_eq!(decode(r.bytes()).recs.len(), 1);
+        assert!(!r.full());
+        assert_eq!(r.saturated(), 0);
     }
 
     /// ⭐⭐ **负载量一下**（躲开 `make check`，要跑就 `--ignored`）。

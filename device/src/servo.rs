@@ -114,8 +114,39 @@ pub fn bus_verdict(asked: usize, found: usize, volts: &[u8], max_temp: u8, bad: 
 ///
 /// ⭐ 参数是 `impl RobotIo`（不是具体的 `Bus`）—— 所以**假躯体也能出这块面板**，
 ///    判据因此能在宿主机上测（见本模块的测试）。
+/// 一次扫描的**统计** —— ⭐ 给 trace 用（`missed` = 有几台没应答）。
+///
+/// ⚠️ **和面板一起返回**，而不是让调用方再去读一遍：
+///    那是**舵机总线**，多读一轮就是多占一次带宽（而且半双工线上就多一份冲突机会）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub asked: usize,
+    pub present: usize,
+}
+
+impl ScanStats {
+    /// ⭐ **有几台没应答** —— ⚠️ "没应答"和"坏了"是两件事（同那台 ID 10 的教训）
+    pub fn missed(&self) -> usize {
+        self.asked.saturating_sub(self.present)
+    }
+}
+
+/// 面板（老接口）—— 只是把统计丢掉而已
 pub fn servo_panel(io: &mut impl RobotIo, ids: &[u8], bus_label: &str) -> Panel {
+    servo_panel_stats(io, ids, bus_label).0
+}
+
+/// ⭐ 面板 **+ 这次扫描的统计**（trace 要那个 `missed`）
+pub fn servo_panel_stats(
+    io: &mut impl RobotIo,
+    ids: &[u8],
+    bus_label: &str,
+) -> (Panel, ScanStats) {
     let states = io.read_joints(ids);
+    let stats = ScanStats {
+        asked: ids.len(),
+        present: states.iter().filter(|s| s.present).count(),
+    };
 
     let found = states.iter().filter(|s| s.present).count();
     let volts: Vec<u8> = states.iter().filter(|s| s.present).map(|s| s.volt).collect();
@@ -163,7 +194,7 @@ pub fn servo_panel(io: &mut impl RobotIo, ids: &[u8], bus_label: &str) -> Panel 
         );
     }
 
-    Panel {
+    let panel = Panel {
         group: Group::Bus,
         title: "舵机总线".into(),
         bus: bus_label.into(),
@@ -173,7 +204,8 @@ pub fn servo_panel(io: &mut impl RobotIo, ids: &[u8], bus_label: &str) -> Panel 
         actions: Vec::new(),
         body: None,
         note: Some("读得到反馈 = 它在（不用先 ping）；和机身 IMU 同一条线".into()),
-    }
+    };
+    (panel, stats)
 }
 
 /// 状态位（**位图，不是编号**）→ 人话。

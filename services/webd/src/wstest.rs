@@ -165,7 +165,7 @@ pub(crate) fn render() -> String {
     //    🧪 第一版就是借的 Debug（用户一句"和 debug 是一样的吗"把它问出来了）。
     let (chips, js) = links_html(&links());
     page_shell(
-        Mode::Static,
+        Mode::Link,   // ⭐ 菜单高亮"链路"（原来借 Static ⇒ 高亮的是"调试"，指错了）
         &PAGE
             .replace("__LINKS__", &chips)
             .replace("__LINKS_JS__", &js)

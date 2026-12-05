@@ -54,13 +54,24 @@ h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
  color:var(--ink2);text-decoration:none}
 .links a.lk:hover{border-color:#519ced}
 .links a.lk.on{color:var(--ink);border-color:#519ced}
-.tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
-.tabs a{padding:4px 11px;font-size:11px;color:var(--ink2);text-decoration:none}
-.tabs a:hover{background:var(--surface);color:var(--ink)}
-/* ⚠️ 选中态原来是 `background:var(--surface)` —— 和没选中的底色**几乎一样**，
-   🧪 2026-12-05 用户："页面的标签，选择之后，很不明显，完全看不出来"。
-   ⇒ 改成**实色块**（和 hover/选中那条链路同一个 accent 色）—— 截图、投影、色弱下都分得开 */
-.tabs a.on{background:#519ced;color:#0a0c10;font-weight:650}
+/* ⭐⭐ **左菜单 + 右内容**（2026-12-05 改的布局，见 [界面统一-方案]）
+   ⚠️ 菜单在**刷新区 `#live` 外面**：自动刷新永远不碰它 ⇒ 选中态稳、不会闪 ✓
+   （这是"导航常驻"那条通用做法，不是照抄哪个产品） */
+.cols{display:flex;gap:16px;align-items:flex-start}
+.side{flex:0 0 150px;display:flex;flex-direction:column;gap:3px;position:sticky;top:12px}
+.side a{padding:7px 11px;font-size:12.5px;color:var(--ink2);text-decoration:none;
+ border-radius:8px;border:1px solid transparent}
+.side a:hover{background:var(--surface);color:var(--ink)}
+/* ⚠️ 选中态是**实色块** —— 🧪 原来（页签那一版）只换一档背景色，用户说"完全看不出来" */
+.side a.on{background:#519ced;color:#0a0c10;font-weight:650}
+.side a.ext{border-color:var(--border)}          /* 外链：画个框，看得出"这是另一台东西" */
+.side .sect{font-size:10.5px;color:var(--ink2);opacity:.7;padding:9px 11px 1px}
+.content{flex:1;min-width:0}
+/* 窄屏（手机看）就堆成一列 —— ⛔ 不硬撑两栏 */
+@media (max-width:720px){
+  .cols{flex-direction:column}
+  .side{flex-direction:row;flex-wrap:wrap;position:static;flex:1 1 auto}
+}
 .rate{color:var(--ink2);font-size:11px}
 .rate select{background:var(--surface);color:var(--ink);border:1px solid var(--border);
  border-radius:6px;padding:3px 5px;font-size:11px;font-family:inherit}
@@ -141,23 +152,33 @@ footer a{color:var(--ink2)}
 pub(crate) enum Mode {
     Work,
     Debug,
-    /// ⭐ **不自刷新的页** —— 工具页（比如 `/ws-test`）用它。
-    ///
-    /// ⚠️⚠️ **工具页必须有这么一个模式**，不能借 `Debug`：
-    ///    借了的话 `#live` 会带着 `data-api="/api/debug"`，
-    ///    于是 **JS 每 N 秒把整块内容换掉** —— 工具页里的**按钮和日志会全没**。
-    ///    🧪 2026-12-03 真写错过（`/ws-test` 第一版就是借的 Debug）。
-    ///    🔁 同 [08-界面与面板] 那条规矩：**动作/工具不能挂在自刷新的页上**。
-    ///    表现：`#live` 不带 `data-api`，而 JS 那边**没有 data-api 就不起定时器**。
-    Static,
-    /// ⭐ **日志页**（`/log`）—— 和 `Static` 相反：它**要**自刷新（看日志就是要看它动）。
+    /// ⭐ **日志页**（`/log`）—— 和工具页相反：它**要**自刷新（看日志就是要看它动）。
     ///    `#live` 的 api 指到 `/api/log` ✓
     ///
     /// 🧪 2026-12-04：用户说「网页日志好像没有了」——
     ///    块其实**还在**（`/debug` 上那个折叠块 ✓），但**没有任何入口指向它** ✗
     ///    （`/log` 那条路由**没人链接**）→ 等于看不见 ✓
     Log,
+    /// ⭐ **工具页**（`/ws-test` 链路测试）：**不自刷新**（`api` 是空串）+ 菜单高亮「链路」。
+    ///
+    /// ⚠️⚠️ **工具页必须有这么一个"不自刷新"的模式**，不能借 `Debug`：
+    ///    借了的话 `#live` 会带着 `data-api="/api/debug"`，
+    ///    于是 **JS 每 N 秒把整块内容换掉** —— 工具页里的**按钮和日志会全没**。
+    ///    🧪 2026-12-03 真写错过（`/ws-test` 第一版就是借的 Debug）。
+    ///    🔁 同 [08-界面与面板] 那条规矩：**动作/工具不能挂在自刷新的页上**。
+    ///    表现：`#live` 不带 `data-api`，而 JS 那边**没有 data-api 就不起定时器**。
+    Link,
 }
+
+/// ⭐⭐ **左边那个菜单**：`(菜单要的 key, 显示名, 链接)` —— 加一项就在这儿加一行。
+/// ⚠️ 每一项都是**真链接**（可收藏、可前进后退、没 JS 也能用）——
+///    ⛔ 不用前端框架，也不需要 JS 路由（webd 的零依赖原则）。
+const MENU: &[(&str, &str, &str)] = &[
+    ("work", "总览", "/"),
+    ("debug", "调试", "/debug"),
+    ("log", "日志", "/log"),
+    ("link", "链路", "/ws-test"),
+];
 
 /// 页面上那段 JS。
 ///
@@ -293,13 +314,13 @@ pub(crate) fn page_shell(mode: Mode, inner: &str, extra: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("");
-    // ⚠️ `Static` 的 api 是**空串** —— 下面会**整个省掉 `data-api` 属性**
+    // ⚠️ `Static`/`Link` 的 api 是**空串** —— 下面会**整个省掉 `data-api` 属性**
     //    （不能写成 `data-api=""`：那是个"有值但为空"的属性，JS 那边判不出来）。
-    let (w_on, d_on, l_on, api) = match mode {
-        Mode::Work => (" class=\"on\"", "", "", "/api/work"),
-        Mode::Debug => ("", " class=\"on\"", "", "/api/debug"),
-        Mode::Static => ("", " class=\"on\"", "", ""), // 页签仍高亮"调试"，但不刷新
-        Mode::Log => ("", "", " class=\"on\"", "/api/log"), // ⭐ 日志页：自己刷自己
+    let (nav, api) = match mode {
+        Mode::Work => ("work", "/api/work"),
+        Mode::Debug => ("debug", "/api/debug"),
+        Mode::Log => ("log", "/api/log"), // ⭐ 日志页：自己刷自己
+        Mode::Link => ("link", ""),       // 链路工具页：不自刷新，菜单高亮"链路"
     };
     let api_attr = if api.is_empty() {
         String::new()
@@ -327,20 +348,39 @@ pub(crate) fn page_shell(mode: Mode, inner: &str, extra: &str) -> String {
            <option value=\"30\">30 秒</option></select></label>"
             .to_string()
     };
+    // ⭐ **左边的菜单**（常驻、在 `#live` 外面 —— 自动刷新永远不碰它）
+    let mut side = String::new();
+    for (key, label, href) in MENU {
+        side.push_str(&format!(
+            "<a class=\"{on}\" href=\"{href}\">{label}</a>",
+            on = if *key == nav { "on" } else { "" }
+        ));
+    }
+    // ⭐ **工具**那一组：宿主机上的 trace 面板（**它不在板子上**，见 config::trace_url）
+    //    ⛔ 没配就**不出现**（一个点了没用的链接比没有更糟 —— 同"刷新下拉在不自刷新的页上要藏掉"）
+    if let Some(u) = config::trace_url() {
+        side.push_str(&format!(
+            "<div class=\"sect\">工具</div>\
+             <a class=\"ext\" href=\"{}\" target=\"_blank\" rel=\"noopener\">时序面板 ↗</a>",
+            html_escape(&u)
+        ));
+    }
     h.push_str(&format!(
         "<header>\
            <span class=\"brand\">{LOGO}<h1>Linux Develop Platform</h1></span>\
            <span class=\"boards\">{boards}</span>\
            <span class=\"sub\">{kern}</span>\
            <span class=\"spacer\"></span>{rate_ctl}\
-           <nav class=\"tabs\"><a{w_on} href=\"/\">工作</a><a{d_on} href=\"/debug\">调试</a><a{l_on} href=\"/log\">日志</a></nav>\
-         </header>\n"
+         </header>\n\
+         <div class=\"cols\">\n<nav class=\"side\">{side}</nav>\n<div class=\"content\">\n"
     ));
     // ⭐ 只有这一块会被换掉 —— 头、尾、模式、滚动位置都不动
-    //    （`Static` 模式下连 `data-api` 都没有 → 这一块**谁都不动它**）
+    //    （`Static`/`Link` 下连 `data-api` 都没有 → 这一块**谁都不动它**）
     h.push_str(&format!("<div id=\"live\"{api_attr}>\n{inner}\n</div>\n"));
     // ⭐ 刷新区**之外**那一块（见函数头的 `extra` 说明）—— 自动刷新永远不碰它
     h.push_str(extra);
+    // 关掉 `content` / `cols` 两个盒子（和上面那两行配对）
+    h.push_str("</div>\n</div>\n");
     // ⭐ 页脚带上**这张卡的版本** —— "手里这张是哪次构建"必须能一眼看到。
     //    🧪 已经吃过一次亏：烧出来的卡少两个服务，**老卡上完全看不出来**。
     let ver = card_version()

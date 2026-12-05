@@ -147,6 +147,17 @@ pub(crate) fn links() -> Vec<robot_core::links::Link> {
         .unwrap_or_default()
 }
 
+/// ⭐ **宿主机上那个 trace 面板**的地址（菜单里那一项）—— 用户 2026-12-05 定的：
+///    "你只需要像现在这样，把它嵌入到上述的框架中，允许使用菜单点击进入就可以"。
+///
+/// ⚠️ 面板**跑在你电脑上**（它要写你电脑的盘、要调你的 VS Code）—— ⛔ **不在板子上**：
+///    板子这里只是**放一条链接**。地址是**你这台机器的事实** ⇒ 从配置读
+///    （`WEBD_TRACE_URL`，写在 `board/machine.conf` 的 webd 那行）。
+/// ⛔ **没配就不显示那一项** —— 不放一条点了没用的链接。
+pub(crate) fn trace_url() -> Option<String> {
+    cfg("WEBD_TRACE_URL")
+}
+
 // ── 两条"删掉了什么、搬到哪儿去了"（⚠️ 不是文档注释 —— 下面没有条目了）─────
 //
 // ⚠️ 这里原来有两个常量 `IMU_DEVICE_NAME = "bmi088-accel"` / `GYRO_DEVICE_NAME = "bmg160"`

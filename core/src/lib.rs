@@ -22,6 +22,7 @@ pub mod links;
 pub mod logline;
 pub mod panel;
 pub mod pm;
+pub mod trace;
 pub mod ws;
 
 /// 面板/模块的状态 —— **契约里的公共词汇**。

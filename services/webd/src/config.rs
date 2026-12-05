@@ -67,6 +67,22 @@ pub(crate) const BUS_IMU_FILE: &str = "/run/robotd/imu.txt";
 /// ⭐ 舵机总线的**契约文件**（`robotd` 写的，内容是一整块描述好的面板）。
 /// 判据和排版都在 `robot-device`（Rust，有测试），webd 这边**一行硬件知识都没有**。
 pub(crate) const SERVO_PANEL_FILE: &str = "/run/robotd/servo-panel";
+
+/// ⭐ **时序 trace 的三个路径**（第 2/3 步）—— 形状和 `AUDIO_REQ` 那套一样：
+///    **webd 只写一个请求文件**（在它自己家 `/run/webd/`），
+///    **robotd 独占设备、干活、写结果** ✓ 权限模型一点没动。
+///    ⚠️ `trace-req` 里的 `ts` 当**请求号**，robotd 只处理没见过的 ⇒ **谁都不用删它** ✓
+pub(crate) const TRACE_REQ: &str = "/run/webd/trace-req";
+pub(crate) const TRACE_WORDS: &str = "/run/robotd/trace.words";
+pub(crate) const TRACE_STATE: &str = "/run/robotd/trace.state";
+
+/// ⭐ **一次 fetch 最多推多少字节** —— 和记录端的硬顶对上（`core::trace::MAX_RECORDS_HARD`
+///    × 每条 12 字节 ≈ 24 MB）。⚠️ 超了**只推前这么多并如实报出来**，⛔ 不静默截断
+pub(crate) const TRACE_FETCH_MAX: usize = 24 << 20;
+
+/// ⭐ 推字流时**每帧装多少字节** —— 🧪 实测：一帧一条（12 B）只跑出 204 条/ms，
+///    攒到 4 KB 能到 ~530 条/ms（**差的全是每帧开销**）。取 4 KB 是那个平衡点。
+pub(crate) const TRACE_FRAME: usize = 4096;
 /// 电平条的刻度下限（dBFS）。比这更安静的就算 0%。
 /// ⚠️ 用 dB 而不是线性 RMS —— 线性的表在安静环境下几乎是死的，看不出动静。
 pub(crate) const AUDIO_FLOOR_DB: f64 = -60.0;

@@ -25,6 +25,7 @@
 //!   · ⚠️ 写不出去（对端不读）**不能让服务端无限攒内存** —— 见下面 `write_frame`
 
 use crate::*;
+use robot_core::trace;
 use robot_core::ws::{self, Decoder, Frame};
 use std::time::{Duration, Instant};
 
@@ -152,6 +153,11 @@ pub(crate) enum Msg {
     ///    存在的理由：**只有"推"才量得出吞吐能力** ——
     ///    一问一答量到的是"往返速率"（受延迟限制），不是链路能扛多少。
     Bench { n: u64, size: usize },
+    /// ⭐ **时序 trace**（第 3 步）：`trace op=start|stop|fetch|state [timeout_ms=N]`
+    ///    · `start` / `stop` → **写请求文件**（robotd 轮询它，谁持有设备谁干活）
+    ///    · `fetch`         → 把字流**用二进制帧推回去**（可分段）
+    ///    · `state`         → 把 robotd 写的那行状态原样回给你（网页拿它显示"在录/录完了"）
+    Trace { op: String, timeout_ms: u64 },
     /// 空行 —— 忽略（不算错误）
     Empty,
     Unknown(String),
@@ -185,6 +191,11 @@ pub(crate) fn parse_msg(t: &str) -> Msg {
             n: kv("n").parse().unwrap_or(0),
             size: kv("size").parse().unwrap_or(0),
         },
+        "trace" => Msg::Trace {
+            op: kv("op").to_string(),
+            // ⚠️ 没写 timeout_ms ⇒ 交给 `core` 那个默认（"防忘记关"是**默认行为**）
+            timeout_ms: kv("timeout_ms").parse().unwrap_or(0),
+        },
         other => Msg::Unknown(other.to_string()),
     }
 }
@@ -197,12 +208,96 @@ fn handle_text(s: &mut TcpStream, t: &str) -> std::io::Result<()> {
             &Frame::Text(format!("pong ts={ts} srv={}", now_ms())),
         ),
         Msg::Bench { n, size } => do_bench(s, n, size),
+        Msg::Trace { op, timeout_ms } => do_trace(s, &op, timeout_ms),
         Msg::Empty => Ok(()),
         // ⚠️ 不认识的类型**明确回 err**，不是静默吞掉 ——
         //    "发了没反应"和"发了但对面不认识"是两件事（这个仓库反复踩的那条）。
         Msg::Unknown(k) => write_frame(
             s,
             &Frame::Text(format!("err t={k} note=unsupported")),
+        ),
+    }
+}
+
+/// ⭐⭐ **时序 trace 的四条命令**（第 3 步）。
+///
+/// ⭐ **webd 在这条链路里的角色：只写一个请求文件、只读两个结果文件** ——
+///    **不碰设备、不起子进程**（它的定位没变）。真正录的是 `robotd` ✓
+fn do_trace(s: &mut TcpStream, op: &str, timeout_ms: u64) -> std::io::Result<()> {
+    match op {
+        // ── ▶ 开始 / ■ 停止：写请求文件（🔁 同 `audio-req`）──
+        "start" | "stop" => {
+            let req = if op == "start" {
+                trace::Req::Start {
+                    ts: now_ms() as u64,
+                    timeout_ms: if timeout_ms > 0 { timeout_ms } else { trace::DEFAULT_TIMEOUT_MS },
+                }
+            } else {
+                trace::Req::Stop { ts: now_ms() as u64 }
+            };
+            // ⚠️ 原子写（同 audio-req）：robotd 永远看不到半行
+            let line = trace::req_line(&req);
+            let tmp = format!("{TRACE_REQ}.tmp");
+            if let Err(e) = fs::write(&tmp, &line).and_then(|_| fs::rename(&tmp, TRACE_REQ)) {
+                return write_frame(
+                    s,
+                    &Frame::Text(format!("err t=trace note=write-failed detail={e}")),
+                );
+            }
+            write_frame(s, &Frame::Text(format!("ok t=trace op={op}")))
+        }
+        // ── 看一眼状态（网页拿它显示"在录 / 录完了 / 几点了"）──
+        "state" => {
+            let st = fs::read_to_string(TRACE_STATE).unwrap_or_default();
+            let line = st.trim();
+            write_frame(
+                s,
+                &Frame::Text(if line.is_empty() {
+                    "err t=trace note=no-state".into()
+                } else {
+                    format!("trace {line}")
+                }),
+            )
+        }
+        // ── ⬇ 取回：把**整段字流**用二进制帧推回去 ──
+        "fetch" => {
+            let bytes = match fs::read(TRACE_WORDS) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_frame(
+                        s,
+                        &Frame::Text(format!("err t=trace note=no-words detail={e}")),
+                    )
+                }
+            };
+            // ⚠️ 超上限**只推前面这些并如实说**（⛔ 不静默截断）
+            let (send, cut) = if bytes.len() > TRACE_FETCH_MAX {
+                (&bytes[..TRACE_FETCH_MAX], true)
+            } else {
+                (&bytes[..], false)
+            };
+            // ⭐ **攒着发**：🧪 一帧一条只跑出 204 条/ms，4 KB 一帧能到 ~530（差的全是每帧开销）
+            let total = send.len();
+            let frames = total.div_ceil(TRACE_FRAME).max(1);
+            for (i, chunk) in send.chunks(TRACE_FRAME).enumerate() {
+                // ⚠️ 每帧头 4 字节是**本帧在整段里的偏移**（大端）——
+                //    于是客户端能验"有没有缺段/乱序"（同 `bench` 那条：只报吞吐不报丢没丢等于没量）
+                let mut f = Vec::with_capacity(4 + chunk.len());
+                f.extend_from_slice(&((i * TRACE_FRAME) as u32).to_be_bytes());
+                f.extend_from_slice(chunk);
+                write_frame(s, &Frame::Binary(f))?;
+            }
+            write_frame(
+                s,
+                &Frame::Text(format!(
+                    "trace end bytes={total} frames={frames}{}",
+                    if cut { " note=truncated" } else { "" }
+                )),
+            )
+        }
+        other => write_frame(
+            s,
+            &Frame::Text(format!("err t=trace note=unknown-op op={other}")),
         ),
     }
 }
@@ -285,6 +380,20 @@ mod tests {
     /// ⭐ 不认识的类型要**明确认出来**（上层好回 `err`），不能静默吞
     #[test]
     fn 不认识的类型要认出来() {
+        assert_eq!(
+            parse_msg("trace op=fetch"),
+            Msg::Trace { op: "fetch".into(), timeout_ms: 0 },
+            "⭐ 没写 timeout_ms ⇒ 0（由 core 那个默认值兜底）"
+        );
+        assert_eq!(
+            parse_msg("trace op=start timeout_ms=3000"),
+            Msg::Trace { op: "start".into(), timeout_ms: 3000 }
+        );
+        // ⚠️ 不认识 op 也**照样解析出来** —— 由 `do_trace` 明确回 `err`（⛔ 不静默吞）
+        assert_eq!(
+            parse_msg("trace op=乱写"),
+            Msg::Trace { op: "乱写".into(), timeout_ms: 0 }
+        );
         assert_eq!(parse_msg("banana x=1"), Msg::Unknown("banana".into()));
     }
 

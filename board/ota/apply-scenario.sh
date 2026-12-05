@@ -73,15 +73,21 @@ if [ "${1:-}" = "--rollback" ]; then
 fi
 
 PKG="${1:-}"; shift || true
-DRY=0; PRUNE=0
+DRY=0; PRUNE=0; JSON=0
 for _a in "$@"; do
     case "$_a" in
         --dry-run) DRY=1 ;;
         --prune)   PRUNE=1 ;;
+        --json)    JSON=1 ;;
         *) die "不认识的参数：$_a" ;;
     esac
 done
 [ -f "$PKG" ] || die "找不到包：$PKG"
+
+# ⭐ `--json` 时**最后一行**印一份"这次到底动了什么"（宿主机 `tools/apply-scenario.sh`
+#    把它转成 JSON）。⛔ 不在板上拼 JSON：少一层转义，而且人看的那份一行都不用改。
+#    ⚠️ 用 if（⛔ 不用 `[ … ] && printf`）—— `set -e` 下那写法在 JSON=0 时会直接把脚本带停。
+rs() { if [ "$JSON" = 1 ]; then printf 'RS %s\n' "$*"; fi; }
 
 # ══ 1) 解到暂存区，核完整性 ═══════════════════════════════════════
 echo "==> 1) 解到暂存区 + 核完整性"
@@ -207,8 +213,10 @@ if [ "$PRUNE" = 1 ]; then
         echo "    ⚠️ --prune 但没收到 prunable.list（宿主机没送？）—— **只删上一份记过的**" >&2
     fi
 fi
-printf '    新增 %s 个 · 覆盖 %s 个 · 删除 %s 个\n' \
-    "$(grep -c . /tmp/rs-added || true)" "$(grep -c . /tmp/rs-changed || true)" "$(grep -c . /tmp/rs-removed || true)"
+N_ADD=$(grep -c . /tmp/rs-added || true)
+N_CHG=$(grep -c . /tmp/rs-changed || true)
+N_REM=$(grep -c . /tmp/rs-removed || true)
+printf '    新增 %s 个 · 覆盖 %s 个 · 删除 %s 个\n' "$N_ADD" "$N_CHG" "$N_REM"
 [ -s /tmp/rs-changed ] && { echo "      ~ 覆盖："; head -12 /tmp/rs-changed | sed 's/^/        /'; }
 [ -s /tmp/rs-added ]   && { echo "      + 新增："; head -12 /tmp/rs-added   | sed 's/^/        /'; }
 [ -s /tmp/rs-removed ] && { echo "      - 删除："; head -12 /tmp/rs-removed | sed 's/^/        /'; }
@@ -217,6 +225,7 @@ if [ "$DRY" = 1 ]; then
     echo
     echo "✅ --dry-run：**板子一个字节都没改**（上面就是真跑会做的事）。"
     echo "   去掉 --dry-run 才会真的停服务、换文件、起服务。"
+    rs "dry_run=yes added=$N_ADD changed=$N_CHG removed=$N_REM rollback_dir= ok=yes scenario=$NEWSCEN"
     exit 0
 fi
 
@@ -294,6 +303,7 @@ done
 if [ -n "$bad" ]; then
     echo "❌ 这些服务没起来：$bad" >&2
     echo "   → ⭐ **自动回滚**到 $B" >&2
+    rs "dry_run=no added=$N_ADD changed=$N_CHG removed=$N_REM rollback_dir=$B ok=no scenario=$NEWSCEN bad_services=$(printf '%s' "$bad" | tr -d ' ')"
     bash "$0" --rollback "$B"
     echo "⛔ 已回滚。查：journalctl -u <服务> -n 50" >&2
     exit 1
@@ -305,3 +315,4 @@ cp -a "$NEWLIST" "$STATE/applied.files"
 echo
 echo "✅ 场景「$NEWSCEN」应用完成"
 echo "   回滚点：$B      （退回：bash $0 --rollback $B）"
+rs "dry_run=no added=$N_ADD changed=$N_CHG removed=$N_REM rollback_dir=$B ok=yes scenario=$NEWSCEN"

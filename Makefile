@@ -12,6 +12,12 @@
 
 SHELL := /bin/bash
 ENVFILE := cache/provision.env
+# ⚠️⚠️ **别让 make 往 stdout 打 `Entering/Leaving directory`**（🧪 2026-12-05 抓到的）：
+#    闭环是被 `make loop` 拉起来的，`MAKELEVEL` 会传给子进程 ⇒ 里面再调 `make scenario JSON=1`
+#    时它自认是**子 make**，默认就往 **stdout** 打那两行 ⇒ 把"stdout 只有一个 JSON 对象"
+#    这条契约**打破**（而单独手敲 `make scenario JSON=1` 时是干净的 —— 所以只有**真在闭环里**
+#    跑才会现形）。MAKEFLAGS 会传给子 make，所以这一句就够。
+MAKEFLAGS += --no-print-directory
 # 板子地址：临时换板子用 `make deploy BOARD=192.168.1.50`
 BOARD ?=
 # ⚠️ 两件事分开：**编译时**要带 glibc 地板（.2.31），**产物目录**不带那个后缀
@@ -123,19 +129,26 @@ scenario: prebuilt  ## 打一个场景包：make scenario S=servo-bus [OUT=目�
 #    不先刷新，打出来的包里会是**上一轮的二进制**（"新功能没进去，而且不报错"）。
 #    🧪 2026-12-04：为了让 OTA 包带上**刚编好的**改动，必须先把 `prebuilt` 刷新一遍。
 	@[ -n "$(S)" ] || { echo "用法：make scenario S=<场景名>  （现有场景见 make scenarios）" >&2; exit 2; }
-	@sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
+	@JSON="$(JSON)" sh tools/make-scenario.sh "$(S)" $(if $(OUT),$(OUT),)
 
 apply:  ## ⭐ 把场景包应用到**正在跑的**板子：make apply S=servo-bus [DRY=1] [PRUNE=1]
 	@[ -n "$(S)" ] || { echo "用法：make apply S=<场景名> [DRY=1] [PRUNE=1]  （现有场景见 make scenarios）" >&2; exit 2; }
-	@sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,) $(if $(PRUNE),--prune,)
+	@JSON="$(JSON)" sh tools/apply-scenario.sh "$(S)" $(if $(DRY),--dry-run,) $(if $(PRUNE),--prune,)
 
 prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会用）
+# ⚠️ 进展那两句**走 stderr**：`make scenario JSON=1` 时 stdout 要**只留 JSON** 那一个对象
 	@for p in $(BOARD_PKGS); do \
 	    if [ -f target/$(OUTDIR)/release/$$p ]; then \
-	        install -m 755 target/$(OUTDIR)/release/$$p cache/prebuilt/$$p; echo "    已刷新 $$p"; \
+	        install -m 755 target/$(OUTDIR)/release/$$p cache/prebuilt/$$p; echo "    已刷新 $$p" >&2; \
 	    fi; \
 	done; true
-	@echo "  （清单从 workspace 成员反推 —— 加一个应用不用回来改这里）"
+	@echo "  （清单从 workspace 成员反推 —— 加一个应用不用回来改这里）" >&2
+
+log:  ## 取板上日志：make log [SRC=journal] [U=robotd] [M=warning] [OUT=文件]
+# ⚠️ 默认 `SRC=syslog` = **网页那个日志页的同一个源**；
+#    ⭐ 想看**我们自己的服务**（robotd/webd…）必须 `SRC=journal` —— 它们打在 journald，
+#    syslog 里**没有它们**（🧪 实测 grep = 0）⇒ 那会让 `U=robotd` **静默 0 行**（见 D-029）
+	@python3 tools/log-pull.py $(if $(SRC),--src $(SRC),) $(if $(U),-u $(U),) $(if $(M),-m $(M),) $(if $(OUT),--out $(OUT),)
 
 drift:  ## ⭐ 漂移检查：**板上有什么是镜像里没有的**（⚠️ 刚烧完、没动过时跑最准）
 # ⚠️⚠️ **`bash` 不是 `sh`** —— 🧪 2026-12-04：这里原来写的是 `sh tools/drift.sh`，
@@ -182,22 +195,11 @@ deploy-tof:  ## 部署 ToF 守护（⚠️ 二进制只能在板上编）
 	 sh board/tof/deploy.sh $$IP
 
 verify:  ## 上板逐项核验：**这张卡**（版本/服务/所有权/数据在动）+ **硬件事实**（附录 B.2）
-	@IP="$(BOARD)"; U="k"; \
-	 if [ -f $(ENVFILE) ]; then \
-	   [ -n "$$IP" ] || IP=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $$STATIC_IP); \
-	   U=$$(. ./$(ENVFILE) >/dev/null 2>&1; echo $${USER_NAME:-k}); \
-	 fi; \
-	 [ -n "$$IP" ] || { echo "❌ 不知道板子地址：给 BOARD=<ip>，或写 $(ENVFILE)" >&2; exit 2; }; \
-	 echo "== ⭐ 送到【板上】跑（$$U@$$IP）—— 不是在这台机器上 =="; \
-	 ssh -o BatchMode=yes -o ConnectTimeout=6 $$U@$$IP 'bash -s' < tools/verify-card.sh; rc=$$?; \
-	 echo; \
-	 ssh -o BatchMode=yes -o ConnectTimeout=6 $$U@$$IP 'bash -s' < tools/verify-board.sh; \
-	 exit $$rc
-# ⚠️⚠️ **必须 `ssh … 'bash -s' <`** —— 这两个脚本是【在板上跑的】。
-#     🧪 这里原来写的是 `sh tools/verify-board.sh $$IP`（**本地跑**）——
-#        于是它验的是**宿主机（WSL）**：`sshd`、监听端口、`/etc/os-release` 全是宿主机的。
-#        ⚠️ 而它**看起来很像回事**（Linux 输出都差不多）→ 你会以为"板子都对"。
-#        这就是这一路反复撞的那种**假象**：**验的东西不对，比没验更糟。**
+# ⚠️ 那两段**都在板上跑** —— 道理和踩过的坑，写在 `tools/verify.sh` 的文件头里
+#    （🧪 这里原来写的是 `sh tools/verify-board.sh $$IP` = **在宿主机上跑**：
+#     验的是 WSL 的 sshd / 端口 / os-release，而输出**看着很像回事** ✗）
+# ⭐ `make verify JSON=1` → stdout 只出一个 JSON 对象（人看的那份走 stderr）
+	@BOARD="$(BOARD)" sh tools/verify.sh $(if $(JSON),--json,)
 
 sim:  ## 跑控制环仿真（倒立摆，见附录 C）
 	@cd sim && uv run python balance.py

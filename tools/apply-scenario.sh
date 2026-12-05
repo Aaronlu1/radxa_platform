@@ -33,11 +33,12 @@ REMOTE="$ROOT/board/ota/apply-scenario.sh"     # ⚠️ 板上跑的那份在 bo
 RBOARD=/tmp/radxa-apply-scenario.sh
 BASE=/var/tmp/radxa-scenario
 
-TARGET=""; DRY=""; PRUNE=""; ROLLBACK=""
+TARGET=""; DRY=""; PRUNE=""; ROLLBACK=""; JSON="${JSON:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run)  DRY="--dry-run" ;;
         --prune)    PRUNE="--prune" ;;
+        --json)     JSON=1 ;;
         --rollback) ROLLBACK="${2:-}"; shift ;;
         -*)         echo "未知选项：$1" >&2; exit 2 ;;
         *)          if [ -z "$TARGET" ]; then TARGET="$1"
@@ -46,6 +47,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# ⭐ `--json`：**stdout 只留一个 JSON 对象**（人看的那份整体走 stderr）。
+#    ⚠️ 板子那一侧不拼 JSON —— 它只多印一行 `RS k=v …`，**转义都在这台机器上做**
+#       （少一层 ssh 上的引号/转义，同 01-准则与工作方式 那条）。
+if [ -n "$JSON" ]; then exec 3>&1 1>&2; fi
 
 [ -f "$ENVF" ] || { echo "❌ 缺 $ENVF" >&2; exit 2; }
 # shellcheck disable=SC1090
@@ -128,4 +134,28 @@ GOT="$(ssh_do "sha256sum /tmp/radxa-scenario.tar.gz | cut -d' ' -f1")"
 echo "✅ 包已送到板上，sha256 一致"
 
 # shellcheck disable=SC2086
-ssh_do "sudo bash $RBOARD /tmp/radxa-scenario.tar.gz $DRY $PRUNE"
+if [ -n "$JSON" ]; then
+    # ⚠️ 要**抓下来**才能把末尾那行 `RS …` 挑出来（人看的那份照样打出去）
+    rc=0
+    OUT="$(ssh_do "sudo bash $RBOARD /tmp/radxa-scenario.tar.gz $DRY $PRUNE --json" 2>&1)" || rc=$?
+    printf '%s\n' "$OUT" | grep -v '^RS ' || true
+    LINE="$(printf '%s\n' "$OUT" | sed -n 's/^RS //p' | tail -1)"
+    [ -n "$LINE" ] || LINE="ok=no scenario=? (板子那侧没吐账 —— 它半路挂了？)"
+    # ⭐ 转成 JSON：`yes/no` → 布尔，纯数字 → 数字（别的留字符串）
+    printf '%s' "$LINE" | python3 -c '
+import json, sys
+kv = dict(p.split("=", 1) for p in sys.stdin.read().split() if "=" in p)
+def coerce(v):
+    if v in ("yes", "no"):   return v == "yes"
+    if v.isdigit():          return int(v)
+    return v
+out = {k: coerce(v) for k, v in kv.items()}
+out["exit_rc"] = int(sys.argv[1])
+if int(sys.argv[1]) != 0:
+    out["ok"] = False
+print(json.dumps(out, ensure_ascii=False))
+' "$rc" >&3
+    [ "$rc" = 0 ] || { echo "❌ 板上那步退出码 $rc（JSON 里 ok=false）" >&2; exit "$rc"; }
+else
+    ssh_do "sudo bash $RBOARD /tmp/radxa-scenario.tar.gz $DRY $PRUNE"
+fi

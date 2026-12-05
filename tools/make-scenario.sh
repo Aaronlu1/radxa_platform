@@ -64,6 +64,15 @@ list_scenarios() {
 
 if [ "${1:-}" = "--list" ] || [ "${1:-}" = "-l" ]; then list_scenarios; exit 0; fi
 
+# ⭐ `--json`（或 make 传的 `JSON=1`）：**stdout 只留一个 JSON 对象**（见文件尾）
+JSON="${JSON:-}"
+if [ "${1:-}" = "--json" ]; then JSON=1; shift; fi
+if [ -n "$JSON" ]; then
+    # ⭐ 先把现在的 stdout 存到 **fd3**，再把 stdout 指到 stderr
+    #    ⇒ 下面所有 echo 都自动进 stderr（不用一句句改），JSON 走 fd3 = 真 stdout ✓
+    exec 3>&1 1>&2
+fi
+
 NAME="${1:-}"
 OUTDIR="${2:-$ROOT/cache/scenarios}"
 if [ -z "$NAME" ]; then
@@ -377,3 +386,22 @@ printf '    sha256 %s\n' "$(cut -d' ' -f1 "$OUT.sha256")"
 echo
 echo "    包里都有什么（tar -tzf）："
 tar -tzf "$OUT" | sed 's/^\.\///' | grep -v '/$' | sed 's/^/      /'
+
+# ⭐ `--json`：**一个对象，就这一行**（⛔ 别的什么都不许混进 stdout）
+#    ⚠️ 字段和 docs/闭环流程-方案.md 第四节② 那张表对齐（那是"至少要有"）
+#    ⚠️ 值**按参数传**给 python，⛔ 不用"把 shell 变量嵌进 python 源码"那种写法
+#       （引号/转义两层，本项目在这上面栽过 —— 见 01-准则与工作方式 那条）
+if [ -n "$JSON" ]; then
+    python3 - "$NAME" "$VER" "$COMMIT" "$DIRTY" "$OUT" \
+              "$(cut -d' ' -f1 "$OUT.sha256")" "$(wc -c < "$OUT")" \
+              "$SERVICES" "$MODULES" "$(find "$STAGE" -type f | wc -l)" "$LATEST" >&3 <<'PY'
+import json, sys
+(name, ver, commit, dirty, out, sha, size, svcs, mods, files, manifest) = sys.argv[1:12]
+print(json.dumps({
+    "scenario": name, "version": ver, "commit": commit, "dirty": dirty,
+    "file": out, "sha256": sha, "bytes": int(size),
+    "services": svcs.split(), "modules": mods.split(),
+    "files": int(files), "manifest": manifest,
+}, ensure_ascii=False))
+PY
+fi

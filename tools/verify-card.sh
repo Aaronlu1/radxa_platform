@@ -95,8 +95,15 @@ else
     no "版本戳" "没有 /etc/radxa-platform-release —— 这张卡**不是**我们组出来的（或是版本管控之前的老卡）"
 fi
 
-hdr "1. 六个服务（enabled 是"会拉起"，active 是"现在活着"）"
-for s in audio-mixer tofd audiod robotd camd webd; do
+hdr "1. 服务（enabled 是"会拉起"，active 是"现在活着"）"
+# ⚠️⚠️ **清单从【这张卡装的场景】读**（`/etc/radxa-platform/scenario` 的 `services=`），
+#    ⛔ **不是写死六个** —— 🧪 2026-12-06 发现：原来那份写死的名单**漏了 `usbnet`**，
+#    后来场景加到 8 个服务（又多了 `radxa-log-ram`），**那两个从来没被判过** ✗
+#    （⭐ 同 [08-界面与面板] 那条：日志页的单元清单也从场景读，不再"见过谁列谁"）
+#    读不到那份文件才退回老的固定名单（老卡上还有用）
+svcs=$(sed -n 's/^services=//p' /etc/radxa-platform/scenario 2>/dev/null | head -1 | tr ',' ' ')
+[ -n "$svcs" ] || svcs="audio-mixer usbnet tofd audiod robotd camd webd"
+for s in $svcs; do
     en=$(systemctl is-enabled "$s" 2>&1); ac=$(systemctl is-active "$s" 2>&1)
     if [ "$en" = enabled ] && [ "$ac" = active ]; then ok "服务 $s" "enabled 且 active"
     else no "服务 $s" "enabled=$en  active=$ac"; fi

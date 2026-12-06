@@ -17,7 +17,10 @@
 [Unit]
 Description=trace-view 面板（板上时序 trace 的上位机 · 宿主机侧）
 Documentation=file:@REPO@/docs/VCD与LOG调试工具-方案.md
-After=default.target
+# ⚠️ **必须等网络起来再起** —— 面板要用本机那张网卡的 IP 来"报地址"
+#    （🧪 网络没起来时它只能拿到 `0.0.0.0`，那样报给板子的就是个死地址 ⇒ 页面嵌了个连不上的框 ✗）
+After=default.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

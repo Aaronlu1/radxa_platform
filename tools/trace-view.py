@@ -433,8 +433,14 @@ def main():
     print(f"  输出目录 {a.dir} · 绑在 {ip}（Windows 侧能开 · 局域网打不到）", flush=True)
     # ⭐ **把自己的地址报给板子**（板子那页 `/trace` 嵌的就是它）—— 见函数头的注释：
     #    WSL 的 IP 重启电脑可能变，光靠配置文件写死就会"重启后连不上"✗
-    log(f"面板地址 {ip}:{a.listen} → 报给板子：{register_with_board(f'http://{ip}:{a.listen}/')}")
-    print(f"  （已把这台的面板地址报给板子 —— 板子页面上「时序」那一项就是它）", flush=True)
+    # ⚠️ **`0.0.0.0` 不报**：那是"网络还没起来"时的兜底（`bind_addr` 拿不到本机 IP）——
+    #    报上去板子就会嵌一个**永远连不上**的地址 ✗ ⇒ 宁可留着旧的那份（页面上会标"来自配置"）
+    if ip == "0.0.0.0":
+        log("⚠️ 这会儿拿不到本机 IP（网络没起来？）—— **没上报地址**，板子那页还是原来那份")
+        print("  ⚠️ 拿不到本机 IP ⇒ 没上报地址（等网络好了 `make panel` 重启一次即可）", flush=True)
+    else:
+        log(f"面板地址 {ip}:{a.listen} → 报给板子：{register_with_board(f'http://{ip}:{a.listen}/')}")
+        print(f"  （已把这台的面板地址报给板子 —— 板子页面上「时序」那一项就是它）", flush=True)
     HTTPServer((ip, a.listen), H).serve_forever()
 
 

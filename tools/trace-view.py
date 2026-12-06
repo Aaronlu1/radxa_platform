@@ -228,6 +228,34 @@ def register_with_board(my_url):
         return f"⚠️ 报不上：{type(e).__name__}: {e}（板子不在？那一页还是老地址）"
 
 
+def reregister_loop(my_url, every):
+    """⭐ **隔一会儿把地址再报一次** —— ⚠️ 板子那份存在 `/run/webd/trace-url`，
+    而 `/run/webd` 是 systemd 的 **RuntimeDirectory**：**webd 一重启就整个清掉** ✗
+    （🧪 2026-12-06 抓到：`make deploy-webd` / OTA 都会重启 webd ⇒ 地址就丢了，
+      页面退回"配置里写死那份"——而那份**可能过期**，正是当初要解决的问题）
+
+    ⇒ 一次上报不够，得**周期性**报。⛔ 不写 SD、⛔ 不动沙箱（只多发一个很小的请求）。
+    ⚠️ 只在**结果变了**的时候记一行（不然日志会被它刷满）。
+    """
+    import threading
+    import time
+
+    def loop():
+        last = None
+        while True:
+            time.sleep(every)
+            r = register_with_board(my_url)
+            if r != last:
+                # ⚠️ **两处都写**：`log()` 进的是**页面里那块日志**（内存）；
+                #    而排障时要看的是 `cache/panel.log`（stdout 那份）⇒ 两个都要 ✓
+                #    🧪 我第一版只写了 `log()`，于是"在日志文件里 grep 不到" —— 差点当成没生效
+                log(f"面板地址再报一次（{every} 秒一次）→ {r}")
+                print(f"  [再报一次] 面板地址 → 板子：{r}", flush=True)
+                last = r
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def cargo_bin():
     """⭐ 找 `cargo` —— ⚠️ **别只靠 PATH**：非登录 shell 看不到 `~/.cargo/bin`
     （🔁 同 [cmemory/01] 那条环境硬约束）。找不到就**如实报**，⛔ 不假装成功。"""
@@ -426,6 +454,9 @@ def main():
                          "（Windows 侧 VS Code + UNC 路径；⭐ 那个 VCD Waveform Viewer 是它的 "
                          "customEditor，认 *.vcd）")
     ap.add_argument("--no-open", action="store_true", help="取回后别自动打开波形")
+    ap.add_argument("--reregister-secs", type=int, default=300,
+                    help="隔多久把面板地址再报给板子一次（秒）。⭐ 因为板子那份存在 RuntimeDirectory，"
+                         "webd 一重启就没了 —— 所以不能只报一次")
     a = ap.parse_args()
     globals()["CFG"].__dict__.update(vars(a), log=[])
     ip = bind_addr(a.bind)
@@ -441,6 +472,8 @@ def main():
     else:
         log(f"面板地址 {ip}:{a.listen} → 报给板子：{register_with_board(f'http://{ip}:{a.listen}/')}")
         print(f"  （已把这台的面板地址报给板子 —— 板子页面上「时序」那一项就是它）", flush=True)
+        # ⭐ **还要周期性再报** —— 板子那份存在 `/run/webd/`（RuntimeDirectory），webd 一重启就没了
+        reregister_loop(f"http://{ip}:{a.listen}/", a.reregister_secs)
     HTTPServer((ip, a.listen), H).serve_forever()
 
 

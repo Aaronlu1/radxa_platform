@@ -1,0 +1,36 @@
+# trace-view 面板的**用户级 systemd 服务**（宿主机侧）
+#
+# ⭐ 由 `tools/panel-install.sh` 装到 `~/.config/systemd/user/trace-view.service`
+#    （装的时候会把 `@REPO@` 换成仓库的真实路径）—— ⛔ 别手改这一份，
+#    改这里然后重跑 `make panel-install`。
+#
+# ── 它解决什么 ─────────────────────────────────────────────────────
+#   🧪 用户 2026-12-06："电脑重启后时序面板确实连接不上了……不要让我手动操作"
+#   ⇒ 装成用户服务 + `loginctl enable-linger` ⇒ **WSL 一起来它就起** ✓
+#      （面板起来时会**自己把地址报给板子**，所以 WSL 换了 IP 也不用改配置）
+#
+# ⚠️ **WSL 什么时候"起来"**：PC 重启后，WSL 是在**第一次有人用它**时才启动的
+#    （开终端 / 开 VS Code / 跑 wsl.exe）。⇒ 本服务保证的是
+#    "**你一开始干活，面板就在**"；想连"开机就起"也行，但那要在 Windows 加一个登录任务（另说）。
+#
+# ⚠️ 端口默认 8099；要换就改下面的 `--listen`（⛔ 别忘了板子那边是**面板自己上报**的，不用跟着改）
+[Unit]
+Description=trace-view 面板（板上时序 trace 的上位机 · 宿主机侧）
+Documentation=file:@REPO@/docs/VCD与LOG调试工具-方案.md
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+# 板子地址/凭据都从那份来（不进版本库）—— 面板自己也读它，这里只是把 STATIC_IP 给命令行
+EnvironmentFile=-@REPO@/cache/provision.env
+ExecStart=/bin/sh -c '. @REPO@/cache/provision.env; exec python3 tools/trace-view.py --host "$STATIC_IP" --listen 8099'
+# ⭐ 日志**留在仓库里**（`cache/` 不进版本库）—— 🧪 /tmp 在重启后会被清掉，
+#    上一次"抓不到 VCD"就没留下任何证据 ⇒ 出问题时 `cache/panel.log` 一眼看得到 ✓
+StandardOutput=append:@REPO@/cache/panel.log
+StandardError=append:@REPO@/cache/panel.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

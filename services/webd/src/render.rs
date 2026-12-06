@@ -638,24 +638,32 @@ pub(crate) fn render_trace_page() -> String {
     let body = match config::trace_url() {
         Some(u) => {
             let ue = html_escape(&u);
+            // ⭐ 地址是**谁给的**要标出来：面板自己上报的（跟着变）／配置里写死的（可能过期）
+            let from = if config::trace_url_is_runtime() {
+                "（⭐ 地址是**面板自己上报**的 —— 它重启/换 IP 都会自动跟）"
+            } else {
+                "（⚠️ 地址来自 `board/machine.conf` 的 <code>WEBD_TRACE_URL</code> —— \
+                 那是**写死**的，面板换了地址就得改；面板一起来就会自动改成上报模式）"
+            };
             format!(
                 "<div class=\"card\"><h2>时序面板</h2>\
-                 <p class=\"muted\">面板跑在 <b>你这台电脑</b>上（<code>{ue}</code>）—— \
+                 <p class=\"muted\">面板跑在 <b>你这台电脑</b>上：<code>{ue}</code>{from}<br>\
                  它要写你电脑的盘、要调你的 VS Code 打开波形，所以**不在板子上**。\
                  这一页只是把它嵌进来。<br>\
-                 ⚠️ 面板**没起来**的话，这个框里会显示连不上 —— 那就是它真的没起 \
-                 （本机跑：<code>python3 tools/trace-view.py --host &lt;板子IP&gt;</code>）。</p>\
+                 ⚠️ 面板**没起来**的话，这个框里会显示连不上 —— 那就是它真的没起：\
+                 在你电脑上跑 <code>make panel</code>（⭐ 也可以装成自起：<code>make panel-install</code>）。</p>\
                  <p><a class=\"chip\" href=\"{ue}\" target=\"_blank\" rel=\"noopener\">单独窗口打开 ↗</a></p>\
                  <iframe class=\"embed\" src=\"{ue}\" title=\"trace-view 面板\"></iframe></div>"
             )
         }
         None => "<div class=\"card\"><h2>时序面板</h2>\
-                 <p class=\"muted\">⚠️ <b>这台机器没配面板地址</b>（<code>WEBD_TRACE_URL</code>）—— \
-                 所以这里没有可嵌的东西。</p>\
-                 <p class=\"muted\">配法：在 <code>board/machine.conf</code> 的 webd 那行加 \
-                 <code>WEBD_TRACE_URL=http://&lt;你电脑的IP&gt;:8099</code>，\
-                 然后 <code>make apply S=&lt;场景&gt;</code>（⭐ 不用重出镜像）。\
-                 地址就是面板启动时打印的那一行。</p></div>"
+                 <p class=\"muted\">⚠️ <b>还不知道面板在哪</b> —— 没有可嵌的东西。<br>\
+                 ⭐ 正常情况**不用你配**：在你电脑上跑 <code>make panel</code>，\
+                 面板启动时会**自己把地址报给板子**（写 <code>/run/webd/trace-url</code>），\
+                 这一页就自动接上了。</p>\
+                 <p class=\"muted\">想让它写死在配置里也行：`board/machine.conf` 的 webd 那行加 \
+                 <code>WEBD_TRACE_URL=http://&lt;你电脑的IP&gt;:8099</code> 再 <code>make apply</code> —— \
+                 ⚠️ 但那个地址**重启电脑可能就变了**（推荐还是让面板自己报）。</p></div>"
             .to_string(),
     };
     page_shell(Mode::Trace, &body, "")

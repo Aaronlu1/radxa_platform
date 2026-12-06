@@ -391,6 +391,9 @@ GTKWave（和你的 viewer）打开一个**正在写**的文件时，
 | **▶ 开始** | 发 `trace op=start timeout_ms=…` |
 | **■ 停止** | 发 `trace op=stop` |
 | **⬇ 取回** | 发 `trace op=fetch` → 存 `<目录>/trace-<日期时间>.words` → ⭐ **调 `trace-dump`** 解成 `.vcd` |
+| ⭐ **怎么起面板** | `make panel`（起/重启，参数从 `cache/provision.env` 来）· ⭐ **`make panel-install`** 装成**自起**（WSL 一起来就起，一次性）· `make panel-stop` / `make panel-uninstall` |
+| ⭐ **面板地址怎么让板子知道** | 面板**启动时自己上报**（`GET /trace-url?u=…` → 板子写 `/run/webd/trace-url`）⇒ 板子页面的「时序」永远指得对 · ⚠️ WSL 的 IP **重启电脑可能变**，所以⛔ 别靠配置文件写死（那份只当兜底） |
+| ⚠️ **面板日志在哪** | `cache/panel.log`（⛔ **不是 /tmp** —— 🧪 /tmp 在 PC 重启后会被清掉，出过"想查都没证据"）|
 | **打开目录** | 用文件管理器打开输出目录（`xdg-open` / `explorer.exe`）|
 | ⭐ **打开波形** | ⭐ **就是 `code --reuse-window <文件>.vcd`** —— 见下（⚠️ `--reuse-window` 不能省）|
 

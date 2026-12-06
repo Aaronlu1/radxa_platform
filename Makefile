@@ -144,6 +144,20 @@ prebuilt:  ## 把刚编出来的二进制放进 cache/prebuilt/（组镜像会�
 	done; true
 	@echo "  （清单从 workspace 成员反推 —— 加一个应用不用回来改这里）" >&2
 
+panel:  ## ⭐ 起/重启本机那个**时序面板**（板子页面左菜单「时序」嵌的就是它）
+# ⚠️ 参数（板子 IP / 凭据 / 端口）从 cache/provision.env 和默认值来，⛔ 不用手敲
+# ⭐ 面板起来时会**自己把地址报给板子**（写 /run/webd/trace-url）⇒ WSL 换了 IP 也不用改配置
+	@sh tools/panel-run.sh
+
+panel-stop:  ## 停掉本机那个时序面板
+	@sh tools/panel-run.sh --stop
+
+panel-install:  ## ⭐ 装成【WSL 一起来就自动起】的用户服务（一次性）
+	@sh tools/panel-install.sh
+
+panel-uninstall:  ## 卸掉自起（退回 make panel 手动起）
+	@sh tools/panel-install.sh --uninstall
+
 log:  ## 取板上日志：make log [SRC=journal] [U=robotd] [M=warning] [OUT=文件]
 # ⚠️ 默认 `SRC=syslog` = **网页那个日志页的同一个源**；
 #    ⭐ 想看**我们自己的服务**（robotd/webd…）必须 `SRC=journal` —— 它们打在 journald，

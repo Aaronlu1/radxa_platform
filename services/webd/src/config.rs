@@ -147,15 +147,34 @@ pub(crate) fn links() -> Vec<robot_core::links::Link> {
         .unwrap_or_default()
 }
 
-/// ⭐ **宿主机上那个 trace 面板**的地址（菜单里那一项）—— 用户 2026-12-05 定的：
-///    "你只需要像现在这样，把它嵌入到上述的框架中，允许使用菜单点击进入就可以"。
+/// ⭐ **宿主机上那个 trace 面板**的地址（`/trace` 那一页嵌的就是它）。
 ///
-/// ⚠️ 面板**跑在你电脑上**（它要写你电脑的盘、要调你的 VS Code）—— ⛔ **不在板子上**：
-///    板子这里只是**放一条链接**。地址是**你这台机器的事实** ⇒ 从配置读
-///    （`WEBD_TRACE_URL`，写在 `board/machine.conf` 的 webd 那行）。
-/// ⛔ **没配就不显示那一项** —— 不放一条点了没用的链接。
+/// ⚠️ 面板**跑在你电脑上**（它要写你电脑的盘、要调你的 VS Code）—— ⛔ **不在板子上**。
+///
+/// ⭐⭐ **两个来源，运行时的优先**（2026-12-06 加的）：
+///   ① **面板自己上报的**（`/run/webd/trace-url`，面板启动时写）← 优先
+///   ② 配置里的 `WEBD_TRACE_URL`（`board/machine.conf` 的 webd 那行）← 退路
+///   ⚠️ **为什么要运行时那份**：面板的地址是**宿主机 WSL 的 IP**，**重启电脑就可能变**
+///      ⇒ 光靠配置的话，每次变都要改配置 + `make apply`（🧪 用户 2026-12-06：
+///      "电脑重启后，时序面板确实连接不上了"）。让面板**自己在启动时报一次**，
+///      地址就永远跟得上，配置里那份只当兜底 ✓
+///   ⛔ **两个都没有就不显示那一项** —— 不放一个点了没用的框。
 pub(crate) fn trace_url() -> Option<String> {
+    const RUNTIME: &str = "/run/webd/trace-url";
+    if let Ok(s) = fs::read_to_string(RUNTIME) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
     cfg("WEBD_TRACE_URL")
+}
+
+/// 这个地址是不是**面板自己上报**的（页面上如实标出来：一处的地址换了，另一处要能看出是哪个）
+pub(crate) fn trace_url_is_runtime() -> bool {
+    fs::read_to_string("/run/webd/trace-url")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
 }
 
 // ── 两条"删掉了什么、搬到哪儿去了"（⚠️ 不是文档注释 —— 下面没有条目了）─────

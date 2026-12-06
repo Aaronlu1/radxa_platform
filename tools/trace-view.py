@@ -204,6 +204,30 @@ def open_wave(path):
         log(f"  ⚠️ 打不开波形：{e}（命令是 {' '.join(cmd)}）")
 
 
+def register_with_board(my_url):
+    """⭐ 把自己这个面板的地址**报给板子**（板子写 `/run/webd/trace-url`）。
+
+    ⚠️ 为什么要有这一步：面板在**宿主机**上，地址是 **WSL 的 IP** ——
+       **重启电脑就可能变**（🧪 用户 2026-12-06："电脑重启后，时序面板确实连接不上了"）。
+       光靠 `machine.conf` 里写死那个地址，一变就得改配置 + `make apply` ✗
+       ⇒ 改成**面板启动时报一次**，板子那页永远指得对 ✓
+
+    ⛔ 报不上**不算致命**：板上那份还是老地址（页面上会如实标"来自配置"），
+       所以这里只**记一行日志**，不抛、不退出。
+    """
+    import urllib.request
+    q = urllib.parse.quote(my_url, safe="")
+    url = f"http://{CFG.host}:{CFG.port}/trace-url?u={q}"
+    req = urllib.request.Request(url)
+    tok = base64.b64encode(f"{CFG.user}:{CFG.pw}".encode()).decode()
+    req.add_header("Authorization", "Basic " + tok)
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.read().decode(errors="replace").strip() or "（板子没说话）"
+    except Exception as e:  # noqa: BLE001
+        return f"⚠️ 报不上：{type(e).__name__}: {e}（板子不在？那一页还是老地址）"
+
+
 def cargo_bin():
     """⭐ 找 `cargo` —— ⚠️ **别只靠 PATH**：非登录 shell 看不到 `~/.cargo/bin`
     （🔁 同 [cmemory/01] 那条环境硬约束）。找不到就**如实报**，⛔ 不假装成功。"""
@@ -407,6 +431,10 @@ def main():
     ip = bind_addr(a.bind)
     print(f"  trace-view 起来了：http://{ip}:{a.listen}/   （板子 {a.host}）", flush=True)
     print(f"  输出目录 {a.dir} · 绑在 {ip}（Windows 侧能开 · 局域网打不到）", flush=True)
+    # ⭐ **把自己的地址报给板子**（板子那页 `/trace` 嵌的就是它）—— 见函数头的注释：
+    #    WSL 的 IP 重启电脑可能变，光靠配置文件写死就会"重启后连不上"✗
+    log(f"面板地址 {ip}:{a.listen} → 报给板子：{register_with_board(f'http://{ip}:{a.listen}/')}")
+    print(f"  （已把这台的面板地址报给板子 —— 板子页面上「时序」那一项就是它）", flush=True)
     HTTPServer((ip, a.listen), H).serve_forever()
 
 

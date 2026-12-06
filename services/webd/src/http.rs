@@ -122,6 +122,31 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             let body = render_trace_page();
             respond(&mut s, 200, "text/html; charset=utf-8", &body)
         }
+        // ⭐⭐ **面板自己上报地址**（`/trace-url?u=http://1.2.3.4:8099`）——
+        //    面板（`tools/trace-view.py`）启动时调一次，写进 `/run/webd/trace-url`。
+        //    ⚠️ 为什么要这么绕：面板在**宿主机**上，它的 IP **重启电脑就可能变** ——
+        //       让它在启动时报一次，板子这页就永远指得对（⛔ 不用改配置、不用重出镜像）。
+        //    ⚠️ 是 **GET**（这本仓库的动作路由一贯用 GET：`/rec` `/play` 都是）——
+        //       代价是"能被一个链接改掉"，但那一层有 Basic 认证挡着，而且下面还核形状。
+        "/trace-url" => {
+            let u = query_pairs(&query, "u", "u").0;
+            match validate_trace_url(&u) {
+                Ok(()) => {
+                    let body = match std::fs::write("/run/webd/trace-url", format!("{u}\n")) {
+                        Ok(()) => format!("ok trace-url={u}\n"),
+                        Err(e) => format!("err 写不了 /run/webd/trace-url：{e}\n"),
+                    };
+                    respond(&mut s, 200, "text/plain; charset=utf-8", &body)
+                }
+                // ⛔ 形状不对就**不写**（别把一个乱七八糟的东西塞进 iframe）
+                Err(why) => respond(
+                    &mut s,
+                    400,
+                    "text/plain; charset=utf-8",
+                    &format!("err 这个地址不收：{why}\n"),
+                ),
+            }
+        }
         "/api/log" => {
             let (lu, lm) = query_pairs(&query, "u", "m");
             let body = render::log_card(&lu, &lm);
@@ -173,6 +198,27 @@ fn query_pairs(q: &str, k1: &str, k2: &str) -> (String, String) {
             .unwrap_or_default()
     };
     (get(k1), get(k2))
+}
+
+/// 面板上报的那个地址**只收这一种形状**（`http://主机:端口[/路径]`）。
+///
+/// ⚠️ 目的**不是**"防黑客"（那一层有 Basic 认证挡着），而是**别把乱七八糟的东西塞进 iframe**：
+///    这个值会直接进 `src="…"` —— 一个带引号/尖括号的值就能把页面拆了。
+///    🔁 同"一个值换一种上下文就要重新转义"那条：这儿是**先按形状拒掉**，比转义更省心。
+fn validate_trace_url(u: &str) -> Result<(), String> {
+    if !u.starts_with("http://") {
+        return Err("只收 http:// 开头的".to_string());
+    }
+    if u.len() > 120 {
+        return Err("太长了".to_string());
+    }
+    if !u
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "./:?=&_-".contains(c))
+    {
+        return Err("有不允许的字符（地址、端口、路径以外的东西都不收）".to_string());
+    }
+    Ok(())
 }
 
 /// 极简 URL 解码（`%XX` 和 `+`）—— std 里没有，够用就行。

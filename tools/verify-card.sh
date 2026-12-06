@@ -135,6 +135,36 @@ case "$hdd_fs" in
     *)     no "日志不写 SD" "/var/log.hdd 最上层是 $hdd_fs（在 SD 上）—— ramlog/轮转每天会写 ~1 MB" ;;
 esac
 
+# ⭐ 「**浏览器那条 WS 路**」：token 走查询串 + **百分号编码**
+#    ⚠️ 这条判据是补出来的：🧪 2026-12-06 用户报 `/ws-test` 的「连接」一直失败（`code=1006`）——
+#    根因是 token 从查询串拿来**没 `url_decode`**，而浏览器会 `encodeURIComponent`（`=` → `%3D`），
+#    偏偏 base64 的 token **几乎总以 `=` 结尾** ⇒ **那条路从来没有通过** ✗
+#    ⚠️ 而命令行工具全用 Basic 头（不经查询串）⇒ 它们一直是好的
+#        🔁 教训：**"命令行测过"不等于"浏览器那条路也通"** —— 所以要在这儿钉一条
+if sudo -n true 2>/dev/null && [ -f /etc/webd.auth ]; then
+    tok=$(sudo cat /etc/webd.auth | tr -d '\n' | base64 -w0)
+    if [ -z "$tok" ]; then
+        warn "浏览器那条 WS 路" "拿不到 /etc/webd.auth —— 这条**没测**"
+    else
+        # ⭐ 模拟浏览器：把 `=` 编成 `%3D`
+        # ⚠️ 用 **awk** 不用 sed —— 🧪 我第一版写 `sed 's/=/%%3D/g'`，
+        #    在 sed 里 `%` 不特殊 ⇒ 发出去的是 **`%%3D`**（两个百分号）⇒ 判据自己 401 ✗
+        #    （⭐ 讽刺的是：**判据犯的正是它在测的那类"编码写错"**）
+        enc=$(printf '%s' "$tok" | awk '{gsub(/=/,"%3D"); print}')
+        key=$(head -c 16 /dev/urandom | base64)
+        resp=$( { exec 3<>/dev/tcp/127.0.0.1/8080 && \
+            printf 'GET /ws?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n' "$enc" "$key" >&3 && \
+            timeout 5 head -1 <&3; exec 3<&- 3>&-; } 2>/dev/null )
+        case "$resp" in
+            *101*) ok "浏览器那条 WS 路" "带编码的 token 能握手（/ws?token=%3D…）" ;;
+            *401*) no "浏览器那条 WS 路" "**401** —— 查询串里的 token 没解码（浏览器发的 %3D 被当字面量）" ;;
+            *)     no "浏览器那条 WS 路" "没拿到 101：${resp:-（没有响应）}" ;;
+        esac
+    fi
+else
+    warn "浏览器那条 WS 路" "这条要读 /etc/webd.auth（sudo）—— 现在读不了，**没测**"
+fi
+
 hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
 # ⚠️⚠️ `fuser` **不加 `sudo` 看不见别人家的进程**（`robotd` 跑在 `robotd` 用户下）。
 #    🧪 踩过：脚本报"没人占"，而**同一份输出的第 3 节里 IMU 的 ts 明明在走** ——

@@ -60,7 +60,17 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
             .find_map(|kv| kv.strip_prefix("token="))
             .filter(|t| !t.is_empty())
         {
-            auth_header = format!("Basic {tok}");
+            // ⚠️⚠️ **必须 `url_decode`** —— 🧪 2026-12-06 抓到的 bug（藏了好几周）：
+            //    浏览器的 `new WebSocket()` 那条路是 `encodeURIComponent(token)`，
+            //    而 **base64 的 token 几乎总是以 `=` 结尾**（`user:pass` 这种 9 字节的输入
+            //    编出来是 12 个字符、末尾补一个 `=`）⇒ `=` 被编成 **`%3D`**
+            //    ⇒ 这儿不解码的话，拿去当 Basic 的就是**字面量 `%3D`**
+            //    ⇒ 解出来是错的 ⇒ **401**。
+            //    ⚠️ 症状很有误导性：`/ws-test` 那个「连接」按钮**一直失败**（`code=1006`），
+            //       而**命令行工具（ws-probe / trace-pull / 面板）全是好的** ——
+            //       因为它们用 Basic 头（不经查询串）⇒ 🔁 **"我这边测过"和"浏览器那条路"是两条路**。
+            //    ⭐ 所以：**凡是来自浏览器的值，进代码前先按 URL 编码解一遍**。
+            auth_header = format!("Basic {}", url_decode(tok));
         }
     }
 

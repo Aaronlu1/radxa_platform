@@ -25,9 +25,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=@REPO@
-# 板子地址/凭据都从那份来（不进版本库）—— 面板自己也读它，这里只是把 STATIC_IP 给命令行
-EnvironmentFile=-@REPO@/cache/provision.env
-ExecStart=/bin/sh -c '. @REPO@/cache/provision.env; exec python3 tools/trace-view.py --host "$STATIC_IP" --listen 8099'
+# ⚠️⚠️ **凭据必须显式传给面板** —— 🧪 第一版只 `source` 了 provision.env，
+#    而那份里的名字是 `USER_NAME`/`USER_PASSWORD`，**面板读的是 `WS_USER`/`WS_PASS`**
+#    （或 `--user`/`--passwd`）⇒ 服务起的面板**手里没有凭据** ⇒
+#    它对板子的每一次请求都是 **401 Unauthorized** ✗
+#    （而我 `make panel` 手动起时是显式导出的 ⇒ **只有服务那条路坏**，所以我没发现 ——
+#     教训：**"我手动跑过"不等于"服务跑得对"**）
+ExecStart=/bin/sh -c '. @REPO@/cache/provision.env; exec python3 tools/trace-view.py --host "$STATIC_IP" --user "$USER_NAME" --passwd "$USER_PASSWORD" --listen 8099'
 # ⭐ 日志**留在仓库里**（`cache/` 不进版本库）—— 🧪 /tmp 在重启后会被清掉，
 #    上一次"抓不到 VCD"就没留下任何证据 ⇒ 出问题时 `cache/panel.log` 一眼看得到 ✓
 StandardOutput=append:@REPO@/cache/panel.log

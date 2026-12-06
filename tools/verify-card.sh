@@ -166,6 +166,11 @@ else
 fi
 
 hdr "2. ⭐ 谁占着舵机总线（只许有一个主人）"
+# ⭐ **这一节也只在"装了 robotd"的场景里才判**（同第 3 节那条：判据跟着场景走）——
+#    🧪 2026-12-06 在 `base`/`audio` 那两张卡上它报了 ❌「没人占」：
+#       而那张卡**本来就没有总线守护** ⇒ 那不是故障，是**如实**。
+#    🔁 P5：**拔掉模块 ⇒ 别处要如实说"没有"**，⛔ 不把"没装"报成"故障"。
+if systemctl is-enabled robotd >/dev/null 2>&1; then
 # ⚠️⚠️ `fuser` **不加 `sudo` 看不见别人家的进程**（`robotd` 跑在 `robotd` 用户下）。
 #    🧪 踩过：脚本报"没人占"，而**同一份输出的第 3 节里 IMU 的 ts 明明在走** ——
 #       自相矛盾。**一条自相矛盾的判据，比没有判据更糟。**
@@ -205,35 +210,78 @@ else
     note "⚠️ 想要「谁占着」这个直接证据：给这块卡配上免密 sudo（见待办）。"
 fi
 
-hdr "3. ⭐ 数据在不在动（看 ts 走不走 —— 冻住和静止长得一模一样）"
-t1=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
-sleep 2
-t2=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
-if [ -n "$t1" ] && [ -n "$t2" ] && [ "$t2" -gt "$t1" ]; then
-    ok "机身 IMU 在动" "ts 在走（$t1 → $t2）"
-else
-    no "机身 IMU 在动" "ts 没动（$t1 → $t2）—— 守护写了文件但没在更新？"
 fi
 
-sum=$(sed -n 's/^summary=//p' /run/robotd/servo-panel 2>/dev/null | head -1)
-case "$sum" in
-    "")    no "舵机面板" "/run/robotd/servo-panel 是空的" ;;
-    *缺*)  no "舵机面板" "$sum" ;;
-    *)     ok "舵机面板" "$sum" ;;
-esac
+hdr "3. ⭐ 数据在不在动（看 ts 走不走 —— 冻住和静止长得一模一样）"
+# ⭐⭐ **判据跟着场景走**（2026-12-06，用户要"逐个模块搭场景"）：
+#    每个模块一条，**只在"它在这个场景里"时才判** —— 一张"只装音频"的卡上，
+#    ToF/摄像头那几条**不该报错**（它们本来就不在那张卡上）。
+#    ⚠️ 判"在不在"**不解析场景文件、⛔ 也不认型号** —— 就看**那个守护在不在**
+#       （⭐ 同面板那条"按 IIO 通道找，不认型号"：换颗芯片不该改这里）
+#    🔁 这就是 P5 那条：**拔掉模块 ⇒ 别处要如实说"没有"**，⛔ 不把"没装"报成"故障"。
+svc_on() { systemctl is-enabled "$1" >/dev/null 2>&1; }
 
-lv=$(sed -n 's/.*dbfs=\([-0-9.]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
-[ -n "$lv" ] && ok "麦克风电平" "${lv} dBFS" || no "麦克风电平" "/run/audiod/level.txt 没数据"
+if svc_on robotd; then
+    t1=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
+    sleep 2
+    t2=$(sed -n 's/^ts=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
+    if [ -n "$t1" ] && [ -n "$t2" ] && [ "$t2" -gt "$t1" ]; then
+        ok "机身 IMU 在动" "ts 在走（$t1 → $t2）"
+    else
+        no "机身 IMU 在动" "ts 没动（$t1 → $t2）—— 守护写了文件但没在更新？"
+    fi
 
-[ -s /run/tofd/frame.txt ] && ok "ToF" "有帧" || no "ToF" "/run/tofd/frame.txt 没数据"
+    sum=$(sed -n 's/^summary=//p' /run/robotd/servo-panel 2>/dev/null | head -1)
+    case "$sum" in
+        "")    no "舵机面板" "/run/robotd/servo-panel 是空的" ;;
+        *缺*)  no "舵机面板" "$sum" ;;
+        *)     ok "舵机面板" "$sum" ;;
+    esac
+else
+    note "机身 IMU / 舵机总线：**本场景没装 robotd** —— 跳过（⛔ 这不是故障）"
+fi
 
-cs=$(head -1 /run/camd/status.txt 2>/dev/null)
-case "$cs" in
-    *state=never*) ok "摄像头" "还没抓过帧（页面上该是「未接入」—— **那是对的**）" ;;
-    *ok=1*)        ok "摄像头" "抓过帧了（$(echo "$cs" | grep -o 'var=[0-9.]*')）" ;;
-    "")            no "摄像头" "/run/camd/status.txt 不存在" ;;
-    *)             kv "摄像头" "$cs" ;;
-esac
+if svc_on audiod; then
+    lv=$(sed -n 's/.*dbfs=\([-0-9.]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    [ -n "$lv" ] && ok "麦克风电平" "${lv} dBFS" || no "麦克风电平" "/run/audiod/level.txt 没数据"
+else
+    note "音频：**本场景没装 audiod** —— 跳过"
+fi
+
+if svc_on tofd; then
+    [ -s /run/tofd/frame.txt ] && ok "ToF" "有帧" || no "ToF" "/run/tofd/frame.txt 没数据"
+else
+    note "ToF：**本场景没装 tofd** —— 跳过"
+fi
+
+if svc_on camd; then
+    cs=$(head -1 /run/camd/status.txt 2>/dev/null)
+    case "$cs" in
+        *state=never*) ok "摄像头" "还没抓过帧（页面上该是「未接入」—— **那是对的**）" ;;
+        *ok=1*)        ok "摄像头" "抓过帧了（$(echo "$cs" | grep -o 'var=[0-9.]*')）" ;;
+        "")            no "摄像头" "/run/camd/status.txt 不存在" ;;
+        *)             kv "摄像头" "$cs" ;;
+    esac
+else
+    note "摄像头：**本场景没装 camd** —— 跳过"
+fi
+
+# ⭐ **头部 IMU 没有守护**（读数就在 sysfs 里）⇒ 判据按 **IIO 标准通道**找，⛔ 不认型号
+if ls /sys/bus/iio/devices/iio:device*/in_accel_* >/dev/null 2>&1; then
+    chan=$(ls /sys/bus/iio/devices/iio:device*/in_accel_x_raw 2>/dev/null | head -1)
+    a=$(cat "$chan" 2>/dev/null); sleep 1; b=$(cat "$chan" 2>/dev/null)
+    if [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]; then
+        ok "头部 IMU" "有数且在变（$a → $b）"
+    else
+        # ⚠️ **不许把"没变"判成故障** —— 板子静止时读数本来就不变，
+        #    而"冻住"和"静止"长得一模一样（这一节标题那句话）。
+        #    ⇒ 如实说"这条判不了"，⛔ 不猜。
+        warn "头部 IMU" "读数是 $a → $b（**没变**）—— 静止和冻住长得一样，这条**判不了**"
+    fi
+else
+    note "头部 IMU：**没有 IIO 加速度通道** —— 本场景没装那个 .ko（跳过）"
+fi
+
 
 hdr "完"
 if [ "$bad" = 0 ]; then

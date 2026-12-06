@@ -158,6 +158,11 @@ panel-install:  ## ⭐ 装成【WSL 一起来就自动起】的用户服务（�
 panel-uninstall:  ## 卸掉自起（退回 make panel 手动起）
 	@sh tools/panel-install.sh --uninstall
 
+resource:  ## ⭐ 一张卡的**资源基线**：CPU/内存/唤醒/中断/SD 写/温度/频率（make resource [SECS=30] [JSON=1]）
+# ⚠️ **它不量功耗**（那要 PPK 硬件）—— 功耗那一栏留空，⛔ 不编数
+# ⭐ 要"某个模块自己的账"：拿这张卡减掉 `base` 那张卡的数（见 docs/场景搭建-原则.md）
+	@sh tools/resource-baseline.sh $(if $(SECS),--secs=$(SECS),) $(if $(JSON),--json,) $(BOARD)
+
 log:  ## 取板上日志：make log [SRC=journal] [U=robotd] [M=warning] [OUT=文件]
 # ⚠️ 默认 `SRC=syslog` = **网页那个日志页的同一个源**；
 #    ⭐ 想看**我们自己的服务**（robotd/webd…）必须 `SRC=journal` —— 它们打在 journald，

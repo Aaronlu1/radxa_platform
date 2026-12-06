@@ -22,35 +22,29 @@ set -eu
 cd "$(dirname "$0")/.." || exit 2
 
 SECS=10
-SETTLE=5          # ⭐ 采样前先等一会儿（见下面那条方法学规则）
 # ⚠️⚠️ **别写成 `JSON=""`** —— 那会把 `env JSON=1 …` 传进来的**覆盖掉** ✗
 #    🧪 2026-12-06 真栽过：闭环第 ⑧ 步落下来的**是人看的表**，不是 JSON
-#    （别的脚本都是 `JSON="${JSON:-}"`，就这条漏了 —— 而闭环那个 `--json` 契约是"stdout 只出一个对象"）
 JSON="${JSON:-}"
+SETTLE=0          # ⛔ 固定睡眠：**默认不用**（见下面"事件优先"那段）—— 留着当显式兜底
+SETTLE_MAX=30     # ⭐ 事件（等盘静下来）的**兜底超时**，秒
+# ⭐ "静"的**阈值**：每秒写 ≤ 这么多扇区就算静（32 扇区 = 16 KB/秒）
+#    ⚠️ 用阈值不用"完全相等" —— 盘上总有涓流，要求相等会白等（🧪 第一版等了 24 秒）
+QUIET_SECTORS=${QUIET_SECTORS:-32}
 IP="${BOARD:-}"
 for a in "$@"; do
     case "$a" in
-        --json)     JSON=1 ;;
-        --secs=*)   SECS="${a#--secs=}" ;;
-        --settle=*) SETTLE="${a#--settle=}" ;;
-        [0-9]*)     SECS="$a" ;;
-        -*)         echo "用法：sh tools/resource-baseline.sh [秒数] [--json] [--settle=N] [板子IP]" >&2; exit 2 ;;
-        *)          IP="$a" ;;
+        --json)        JSON=1 ;;
+        --secs=*)      SECS="${a#--secs=}" ;;
+        --settle=*)    SETTLE="${a#--settle=}" ;;      # 显式要"睡固定几秒"（兜底/应急）
+        --settle-max=*) SETTLE_MAX="${a#--settle-max=}" ;;
+        [0-9]*)        SECS="$a" ;;
+        -*)            echo "用法：sh tools/resource-baseline.sh [秒数] [--json] [--settle=N] [--settle-max=N] [板子IP]" >&2; exit 2 ;;
+        *)             IP="$a" ;;
     esac
 done
 case "$SECS" in *[!0-9]*|"") echo "❌ 秒数要是个正整数：$SECS" >&2; exit 2 ;; esac
 case "$SETTLE" in *[!0-9]*|"") echo "❌ --settle 要是个非负整数：$SETTLE" >&2; exit 2 ;; esac
-
-# ⚠️⚠️ **先等机器静下来再量** —— 🧪 2026-12-06 真栽过：刚 `make apply` 完就量，
-#    SD 写读到 **80 KB/s**（那是 **OTA 解包**写盘 ✗，不是被测模块的）；
-#    等余波过去再量 ⇒ **0.0 KB/s** ✓
-#    ⇒ 所以默认先静 5 秒；**刚做过 OTA/重启的**请显式给大一点（`--settle=20`）。
-#    🔁 这条属于 P3 那个"每条数都要带条件"—— **机器的状态本身就是条件之一**。
-if [ "$SETTLE" -gt 0 ]; then
-    printf '  先静 %s 秒（躲开 OTA/启动的余波）… ' "$SETTLE" >&2
-    sleep "$SETTLE"
-    echo "好" >&2
-fi
+case "$SETTLE_MAX" in *[!0-9]*|"") echo "❌ --settle-max 要是个非负整数：$SETTLE_MAX" >&2; exit 2 ;; esac
 
 ENVF=cache/provision.env
 [ -f "$ENVF" ] || { echo "❌ 读不到 $ENVF（板子地址在里面）" >&2; exit 2; }
@@ -107,16 +101,70 @@ snap() {
 # ⭐ 服务清单**从场景文件读**（⛔ 不写死 —— 同 verify-card：判据跟着场景走）
 SVCS=$(sed -n "s/^services=//p" /etc/radxa-platform/scenario 2>/dev/null | head -1 | tr "," " ")
 [ -n "$SVCS" ] || SVCS="webd"
+
+# ══ ⭐⭐ 采样**之前**：等"盘静下来"这个**事件**（⛔ 不是睡固定几秒）══════════
+# 🧪 2026-12-06 真栽过：`make apply S=audio` 刚完就量，SD 写读到 **80 KB/s** ——
+#    那是 **OTA 解包自己写的**（`tar` 往 `/` 写 22 个路径），**不是被测模块的**。
+# ⚠️⚠️ **为什么"睡固定几秒"治不了**（用户 2026-12-06 指出）：根 fs 挂的是 **`commit=120`**
+#    —— 内核攒着的脏页**最多能躺 120 秒**才落盘 ✗ ⇒ settle 短了会撞上回写、长了是白等，
+#    而且**OTA payload 一变、回写量就变**，那个秒数还得跟着改 ✗（治标不治本）
+# ⭐ 所以按"**事件优先、超时兜底**"（⭐ 这条是通用准则，见 01-准则与工作方式）：
+#     ① `sync` 把脏页**现在**推下去 → ② 轮询写扇区：连续 2 次增量 ≤ 阈值 ⇒ 静了（事件）
+#     ③ `SETTLE_MAX` 秒**只当兜底**：超了照量，但**如实说"没静下来"**
+# ⚠️ 这一段**放在板上做**（一次 ssh 做完）—— 🧪 第一版在宿主机每秒 ssh 取一个数，
+#    嵌套引号 + 往返开销 ⇒ **量了 25 秒还说没静**（而盘其实是静的 ✗）
+if [ "__SETTLE__" -gt 0 ]; then
+    echo "SETTLE_INFO 按你说的睡 __SETTLE__ 秒（固定睡眠 = 兜底手段）"
+    sleep __SETTLE__
+else
+    sync 2>/dev/null || true
+    _t0=$(date +%s); _prev=""; _quiet=0
+    while :; do
+        # ⚠️ awk 的程序用**双引号**（这段在 BOARD 的单引号串里 —— 用单引号会把串提前掐断 ✗）
+        _cur=$(awk -v d="$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -1)" \
+               "\$3==d{print \$10}" /proc/diskstats)
+        if [ -n "$_cur" ] && [ -n "$_prev" ] && [ $(( _cur - _prev )) -le __QUIET__ ]; then
+            _quiet=$((_quiet + 1)); [ "$_quiet" -ge 2 ] && break
+        else
+            _quiet=0
+        fi
+        _prev="$_cur"
+        [ $(( $(date +%s) - _t0 )) -ge __SETTLE_MAX__ ] && break
+        sleep 1
+    done
+    if [ "$_quiet" -ge 2 ]; then
+        echo "SETTLE_INFO 静了（等了 $(( $(date +%s) - _t0 )) 秒）"
+    else
+        echo "SETTLE_INFO ⚠️ __SETTLE_MAX__ 秒还没静下来 —— 照量，但这个数里可能混着别人的写盘"
+    fi
+fi
+
 snap | sed "s/^/T0 /"
 sleep __SECS__
 snap | sed "s/^/T1 /"
 '
 
+# ══ ⭐⭐ 采样**之前**：等"盘静下来"这个**事件**（⛔ 不是睡固定几秒）════════
+#
+# 🧪 2026-12-06 真栽过：`make apply S=audio` 刚完就量，SD 写读到 **80 KB/s** ——
+#    那是 **OTA 解包自己写的**（`tar` 往 `/` 写 22 个路径），**不是被测模块的**。
+#
+# ⚠️⚠️ **为什么"睡固定几秒"治不了**（用户 2026-12-06 指出的）：这块卡的根 fs 挂的是
+#     **`commit=120`** —— 内核攒着的脏页**最多能躺 120 秒**才落盘 ✗
+#     ⇒ settle 短于 120 秒可能撞上那次回写；长于 120 秒就是白等；
+#       而且**OTA payload 一变、回写量就变**，那个秒数还得跟着改 ✗（治标不治本）
+#
+# ⭐ 所以按"**事件优先、超时兜底**"来（⭐ 这条本身是条通用准则，见 01-准则与工作方式）：
+#     ① `sync`：把脏页**现在**就推下去（不躺那 120 秒）
+#     ② 轮询 `/proc/diskstats`：**连着两次采样都没写** ⇒ 认为"静了"（事件）
+#     ③ `--settle-max`（默认 30 秒）**只当兜底**：超了也量，但**如实说"没静下来"**
 # ⚠️⚠️ **进度话必须走 stderr** —— 🧪 我第一版打在 stdout，于是 `--json` 的 stdout
 #    被"量 6 秒…"污染 ⇒ 下游 `json.load` 当场炸 ✗（正是我自己定的那条 --json 规矩）
 printf '  量 %s 秒（两次采样求差）… ' "$SECS" >&2
 set +e
-RAW=$(printf '%s' "$BOARD" | sed "s/__SECS__/$SECS/" | \
+RAW=$(printf '%s' "$BOARD" | \
+      sed -e "s/__SECS__/$SECS/" -e "s/__SETTLE__/$SETTLE/" \
+          -e "s/__SETTLE_MAX__/$SETTLE_MAX/" -e "s/__QUIET__/$QUIET_SECTORS/" | \
       ssh -o BatchMode=yes -o ConnectTimeout=8 "$U@$IP" 'sh -s' 2>&1)
 rc=$?
 set -e
@@ -127,6 +175,9 @@ if [ "$rc" != 0 ] || [ -z "$RAW" ]; then
     exit 3
 fi
 echo "好了" >&2
+
+# ⭐ 把板上那几行"等盘静下来"的话转成人看的（走 stderr，⛔ 不污染 JSON 的 stdout）
+printf '%s\n' "$RAW" | sed -n 's/^SETTLE_INFO /  ⭐ 等盘静下来：/p' >&2
 
 # ── 宿主机这侧：求差 + 排版（⭐ 算术只有一处；人看的走 stdout，`--json` 走 stdout 那一个对象）──
 PY=$(cat <<'PYEOF'

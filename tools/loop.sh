@@ -157,7 +157,10 @@ SUM="$SUM  ✅ logs（$LOG_LINES 行，都在 $EVID/ 里）\n"
 #       ⭐ 这正是"逐模块搭场景"要的东西（见 docs/场景搭建-原则.md 的 P1）：
 #       每圈都留一份 ⇒ 换模块/换场景时**两个数一减**就是那个模块自己的账 ✓
 #    ⚠️ 功耗（mA）那一栏**留空**（要 PPK 硬件，用户手里暂时没有）
-#    ⚠️ 它**采样前先静 15 秒**（`--settle`）—— 🧪 刚 OTA 完就量会把**解包写盘**算进来
-step "resource" json env JSON=1 sh tools/resource-baseline.sh --secs=5 --settle=15
+#    ⚠️⚠️ **这里绝不能传 `--settle=N`（固定睡眠）** —— 🧪 2026-12-06 试过：闭环里传了 15 秒，
+#       结果落下来的 SD 写是 **165.6 KB/s**（那 15 秒盖不住 `commit=120` 的回写窗口 ✗）。
+#       ⇒ **用默认的"等盘静下来"那个事件**（`sync` + 轮询到不写为止，超时只兜底）✓
+#       ⭐ 这正是用户那条原则的用武之地：**闭环恰好是"刚 OTA 完"那个场景**
+step "resource" json env JSON=1 sh tools/resource-baseline.sh --secs=5
 
 finish 0

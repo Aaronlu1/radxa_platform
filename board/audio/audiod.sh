@@ -22,6 +22,14 @@
 #   /run/audiod/audio-status.txt 最近一次请求的状态
 #
 #   level.txt 格式：ts=<毫秒> peak=<满量程32768的绝对值> rms=<去均值后的有效值> dbfs=<分贝> n=<样本数>
+#                   [period_us=<这一圈多长> work_us=<这一圈干了多少活> idle_us=<睡了多少> busy_pct=<忙占比> cpu_pct=<烧了多少 CPU> cpu_src=<那个数是从哪读的>]
+#   ⭐ `busy_pct`（墙钟：有多少时间没在睡）和 `cpu_pct`（真烧的 CPU，含子进程）**是两个数** ——
+#      🧪 2026-12-08 实测 **30% vs 11%**，差的那截是 arecord **阻塞在驱动等音频**（不是算）。
+#   ⚠️ 后面那**一串**是 2026-12-08 加的（时序那一栏 · 见下面「忙占比」那块）——
+#      量不到的时候**整块不写**（⛔ 不写半个、也不编一个）：读者看到缺字段，
+#      就该知道「这一圈没量到」，而不是「它是 0」。
+#   ⭐⭐ `cpu_src` 是**那个 CPU 数的来源**（cgroup 路径）—— 有它，判据才能**结构上**
+#      判出"这数是不是这个服务自己的"（🧪 起因见下：我第一版**悄悄读成了根 cgroup**）。
 #   ⚠️ rms 是【去掉直流分量之后】算的 —— 这一点很要紧：
 #      我们一开始就是被"看着有信号，其实是直流偏置"骗过的
 #      （见 cmemory/00-index.md 附录 F.12）。
@@ -45,8 +53,124 @@ LAST_REQ=""        # ⭐ 已经处理过的"请求号"
 put()    { printf '%s\n' "$1" > "$2.tmp" && mv "$2.tmp" "$2"; }   # 原子：读者看不到写了一半的
 status() { put "ts=$(date +%s%3N) $1" "$STATUS"; }
 
+# ── ⭐⭐ 时序：忙占比（**低功耗那条准则在【模块层】的落点**）────────────
+#
+#   ⭐ 为什么要它：占空比（录 ON 秒 / 睡 OFF 秒）是**设计出来**的 ——
+#      而设计值必须能被**量出来核对**。⛔ 不然「我设了 20% 占空比」就只是一句话，
+#      而且以后谁把它改坏了**没有任何东西会说话**（🔁 同 `make verify` 那条：
+#      「服务 active」不等于「东西在工作」）。
+#   ⭐ 字段名**故意和 robotd 的 trace 同名**（period_us / work_us / idle_us）——
+#      以后给这个守护开 trace 出口时，同一批名字能直接搬过去，不用再翻译一遍。
+#
+#   ⚠️⚠️ **时钟用 bash 内建的 EPOCHREALTIME**（µs，**不走 fork**）：
+#      换成 `date +%s%6N` 的话，那个 fork 的开销会**落在 work_us 里** ——
+#      量出来的就是「**加了测量器的**那台机器」的数（量开销这件事自己会改被测对象）。
+#      而 EPOCHREALTIME 是**墙钟**（不是单调钟）：这块板 RTC 是坏的、NTP 可能跳它
+#      ⇒ ⭐ 每一圈都**校验**（负值 / 离谱的大值 ⇒ 四个数一起留空，⛔ 不编一个看着合理的周期）。
+#
+#   ⭐⭐ **两个口径要分开**（🧪 2026-12-08 实测：**忙占比 30%**，而**真烧的 CPU 只有 11%**）：
+#      · `busy_pct` = 这一圈**有多少时间没在睡**（墙钟口径）—— ⭐ 这就是占空比设计**直接控制**的那个数
+#      · `cpu_pct`  = 这一圈**烧了多少 CPU**（cgroup 口径，**含子进程**）
+#      ⚠️ **为什么两个数会差这么多**：work_us 里有一大截是 arecord **阻塞在驱动等音频** ——
+#         墙钟上它"占着"，可它几乎不烧 CPU。
+#      🔁 MCU 类比：在 MCU 上这两个数**几乎相等**（忙就是烧，因为没有"阻塞"这回事）；
+#         在 Linux 上会分开 —— ⭐ 这是这一层的**新事实**，而"低功耗"要看的是 `cpu_pct`
+#         （占空比是**怎么调**，CPU 是**烧多少**）。
+#
+#   🔁 MCU 类比：定时器读出（T0 在圈首、T1 在睡醒，周期 = 两次差值）+
+#      cgroup 的 `usage_usec` 就是那个**CPU 计数器**。
+CYCLE_T0=""          # 这一圈的起点（µs）
+CYCLE_CPU0=""        # 这一圈起点时的 CPU 账（µs，cgroup）
+CYCLE_IDLE=0         # 这一圈里睡了多少（µs，**直接量的** —— 见下面主循环第 ③ 步）
+PERIOD_US=""; WORK_US=""; IDLE_US=""; BUSY_PCT=""; CPU_PCT=""     # 上一圈的账（写 level 时带上）
+CPU_SRC=""           # ⭐ 那个 CPU 数是**从哪读的**（cgroup 路径）—— 见 cpu_us_now 那段注释
+
+us_now() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+        printf '%s' "${EPOCHREALTIME//[!0-9]/}"   # 去掉小数点 ⇒ 正好是 µs
+    else
+        date +%s%6N                               # 退路（多一个 fork，但也能用）
+    fi
+}
+
+# ⭐ 这个服务**自己的 CPU 账**（µs）—— 读 cgroup 的 `cpu.stat`。
+#   ⚠️ 路径**现算**（从 /proc/self/cgroup 来），⛔ 不写死 `/sys/fs/cgroup/system.slice/...`
+#      —— 那是 systemd 的布局，换个启动方式（或者跑成用户服务）就变了。
+#   ⭐ **含子进程**：arecord / od / awk 都在同一个 cgroup 里，它们烧的算在这儿 ✓
+#   ⚠️ 全用 `read` 内建（**不走 fork**）—— 每圈读两次，fork 的开销会落进 work_us 里。
+#
+#   ⚠️⚠️ **`/proc/self/cgroup` 只读【一次】**，⛔ **不要写成 `while read …; do :; done <`**：
+#      🧪 2026-12-08 实测（宿主 bash 5.2.21 / 板上 5.2.37 **都一样**）：
+#      那个循环**退出时最后那次"读空"的 read 会把变量清成空的** ✗
+#      （验过：往变量里塞哨兵 → `read -r x < /dev/null` → x 变空，返回码 1）
+#      ⭐⭐ 而这里踩的更深一层：路径一旦变空，`/sys/fs/cgroup${rel}/cpu.stat`
+#      就**退化成根 cgroup 那个文件** —— 它**读得到**！⇒ 报出来的是**整机的 CPU**
+#      （🧪 第一次就真读到了 80349805298 µs ≈ 22 小时，**看着完全合理**）✗
+#      🔁 这是那个反复出现的形状：**错的东西长得和对了的一模一样**。
+#      🙏 唯一救回来的原因：拿 `systemctl show -p CPUUsageNSec` 交叉对了一眼 ——
+#         **同一个量，换一条路量出来对不上，才发现**。
+cpu_us_now() {
+    local rel f k v
+    IFS= read -r rel < /proc/self/cgroup     # ⭐ 这文件就一行（0::/system.slice/<名字>）⇒ 读一次够
+    rel="${rel##*:}"                         # 去掉前面的 "0::" ⇒ 只剩路径
+    f="/sys/fs/cgroup${rel}/cpu.stat"
+    [ -r "$f" ] || { printf ''; return 0; }  # 读不到就说读不到（⛔ 不编一个 0）
+    while read -r k v; do
+        if [ "$k" = usage_usec ]; then
+            # ⭐⭐ **两个值一起打出来**：CPU 账 + **这个数是从哪读的**
+            #    ⚠️⚠️ **不能靠"函数里设一个全局变量"把来源带回去** ——
+            #       调用处写 `x=$(cpu_us_now)` 的话函数跑在**子 shell** 里，
+            #       它设的变量**传不出来**（🧪 这一版就是这么栽的：cpu_pct 写了、来源丢了，
+            #       而**判据当场拒绝**了那个数 —— 见 tools/verify-card.sh）。
+            printf '%s %s\n' "$v" "$rel"
+            return 0
+        fi
+    done < "$f"                              # ⚠️ 这里用循环没事：值**在循环里就返回了**，不靠它留下
+    printf ''                                # 没那个字段 ⇒ 说没有（⛔ 不编）
+}
+
+# ⭐ 把【上一圈】的账算出来 —— 周期要等那一圈**转完**才成立，所以在这儿算：
+#    ⚠️ 于是这四个数比同一行里的电平**晚一拍**（差一个周期 ≈ 1 秒，看着是同一刻）。
+#
+#    ⭐ `work_us` 是**减出来的**（= 周期 − 睡），⛔ 不是把几段工时加起来 ——
+#      这样「睡完才处理的那条请求」不会被记成 idle（🔁 同 robotd 的 idle = period − work：
+#      这个环要么在睡、要么在干活，两件互斥的事，一减就准）。
+account_cycle() {
+    local t0="$1" c1 p w cu
+    PERIOD_US=""; WORK_US=""; IDLE_US=""; BUSY_PCT=""; CPU_PCT=""
+    if [ -z "$CYCLE_T0" ]; then return 0; fi      # 第一圈没有上一圈 ⇒ 不报（⛔ 不编一个 0）
+    p=$(( t0 - CYCLE_T0 ))
+    w=$(( p - CYCLE_IDLE ))
+    if [ "$p" -lt 0 ] || [ "$w" -lt 0 ] || [ "$p" -gt 3600000 ]; then
+        echo "这一圈的时序算不出来（period=${p}µs work=${w}µs）—— 墙钟被跳了？**这几个数都不写**"
+        return 0
+    fi
+    PERIOD_US="$p"; WORK_US="$w"; IDLE_US="$CYCLE_IDLE"
+    [ "$p" -gt 0 ] && BUSY_PCT=$(( w * 100 / p ))   # ⭐ 算出来的，⛔ 不是另一次测量
+    # ⭐ CPU 占比：这一圈烧掉的那些 µs ÷ 这一圈的周期
+    #   ⚠️ 读不到 CPU 账（或者它比周期还大 —— 那说明读到的东西不对）⇒ **这个数留空**，
+    #      ⛔ 不写一个 0（"没量到"和"没烧 CPU"是两件事）
+    c1=$2
+    if [ -n "$CYCLE_CPU0" ] && [ -n "$c1" ] && [ "$p" -gt 0 ]; then
+        cu=$(( c1 - CYCLE_CPU0 ))
+        [ "$cu" -ge 0 ] && [ "$cu" -le "$p" ] && CPU_PCT=$(( cu * 100 / p ))
+    fi
+    return 0
+}
+
 write_level() {
-    put "ts=$(date +%s%3N) peak=$1 rms=$2 dbfs=$3 n=$4" "$OUT"
+    local line="ts=$(date +%s%3N) peak=$1 rms=$2 dbfs=$3 n=$4"
+    if [ -n "$PERIOD_US" ]; then
+        line="$line period_us=$PERIOD_US work_us=$WORK_US idle_us=$IDLE_US"
+        [ -n "$BUSY_PCT" ] && line="$line busy_pct=$BUSY_PCT"
+        [ -n "$CPU_PCT" ] && line="$line cpu_pct=$CPU_PCT"
+        # ⭐⭐ **把"这数是从哪读的"也写出来** —— 于是读者（判据/人）能**结构上**看出
+        #    它读的是不是【这个服务自己的】cgroup，⛔ 不用靠"数看着对不对"去猜。
+        #    🧪 起因：我第一版路径推导失败 ⇒ 悄悄读成了**根 cgroup**（报的是整机的数），
+        #       而那个数**看着完全合理**（29% vs 真值 14%）✗
+        [ -n "$CPU_SRC" ] && line="$line cpu_src=$CPU_SRC"
+    fi
+    put "$line" "$OUT"
 }
 
 # ── 读请求文件 ──────────────────────────────────────────────────
@@ -133,6 +257,17 @@ level_of() {
 
 # ⚠️ 外层循环是为了 arecord 万一死了能自己重来（拔了设备、被别的进程抢了…）
 while :; do
+    # ── 圈首：把**上一圈**的账算出来（这一圈写 level 时带上），再开这一圈 ──
+    NOW_US=$(us_now)
+    # ⚠️⚠️ **别写成 `NOW_CPU=$(cpu_us_now)`** —— 命令替换把它扔进**子 shell**，
+    #    那个函数就**只剩一个返回值**，来源（cpu_src）就丢了 ✗
+    #    ⭐ 用 `read` 接两个字段：`read` 跑在**当前 shell**，两个都留得下来 ✓
+    read -r NOW_CPU CPU_SRC < <(cpu_us_now)
+    account_cycle "$NOW_US" "$NOW_CPU"
+    CYCLE_T0="$NOW_US"
+    CYCLE_CPU0="$NOW_CPU"
+    CYCLE_IDLE=0          # ⚠️ 每条出口都得从 0 起 —— 处理请求那几支**不睡**（它们的 idle 就是 0 ✓）
+
     if has_req; then run_request; continue; fi
 
     # ① ⭐ 录【一小段】—— 有限时长，**不是连着跑**
@@ -171,8 +306,12 @@ while :; do
     # ② 录完**先看一次请求**（把「点录音」的延迟压到一个录制窗，不等睡完）
     if has_req; then run_request; continue; fi
 
-    # ③ 睡 —— ⭐ **这一觉就是低功耗准则的落点**
+    # ③ 睡 —— ⭐ **这一觉就是低功耗准则的落点**（也是上面那个「忙占比」的分母里被减掉的那半）
+    #    ⚠️ 睡多长**直接量**（前后各读一次钟）—— ⛔ 不是拿 $OFF 去填：
+    #       设的是 0.8 秒，实际可能是 0.81 秒（调度、定时器粒度都算在里面）✓
+    SLEEP_T0=$(us_now)
     sleep "$OFF"
+    CYCLE_IDLE=$(( $(us_now) - SLEEP_T0 ))
 
     # ④ 睡醒再看一次，免得白等一整个周期
     if has_req; then run_request; continue; fi

@@ -244,6 +244,77 @@ fi
 if svc_on audiod; then
     lv=$(sed -n 's/.*dbfs=\([-0-9.]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
     [ -n "$lv" ] && ok "麦克风电平" "${lv} dBFS" || no "麦克风电平" "/run/audiod/level.txt 没数据"
+
+    # ── ⭐ 音频忙占比 / CPU 占比：这个模块的【时序 / 低功耗】那一栏 ──────────
+    #   ⭐ 判的是什么：低功耗那条准则**在模块层的落点** ——
+    #      占空比是**设计出来**的（录 0.2 秒 / 睡 0.8 秒 ⇒ 名义 20%），
+    #      而这里判的是**量出来的那几个数**（🧪 2026-12-08 实测：**墙钟 30% / CPU 12%**）。
+    #   ⭐⭐ **为什么要分开成两个数**（🧪 当天量出来才发现得分开）：
+    #      · `busy_pct` = 这一圈有多少时间**没在睡**（墙钟口径）—— 占空比设计**直接控制**的那个
+    #      · `cpu_pct`  = 真烧了多少 CPU（cgroup 口径，**含子进程**）—— ⭐ 低功耗要看的是它
+    #      ⚠️ 差的那一截是 arecord **阻塞在驱动等音频**：墙钟上它"占着"，但几乎不烧 CPU。
+    #      🔁 MCU 类比：MCU 上没有"阻塞"这回事 ⇒ 那两个数几乎相等；在 Linux 上会分开。
+    #   ⚠️⚠️ **为什么这条判据住在这儿、而不是 board/specs/*.spec**：
+    #      spec 走的是 **trace 信号**，而现在**只有 robotd 会记 trace**；
+    #      audiod 是 bash 壳守护，**没有那个出口** ⇒ 它的时序判据暂时只能在这儿。
+    #      ⭐ 这就是那条**裂缝**（写在 board/specs/README.md）——
+    #      不是"忘了"，是**两个读者分开的**：spec 读信号，这条读状态文件。
+    #   ⭐ 量不到时判 **warn（没测）**，⛔ 不是 pass、也不是 fail ——
+    #      「没量到」和「量出来超标」是两件事（同那条"没测 ≠ 通过"）。
+    bp=$(sed -n 's/.*busy_pct=\([0-9]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    cp=$(sed -n 's/.*cpu_pct=\([0-9]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    csrc=$(sed -n 's/.*cpu_src=\([^ ]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    pu=$(sed -n 's/.*period_us=\([0-9]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    wu=$(sed -n 's/.*work_us=\([0-9]*\).*/\1/p' /run/audiod/level.txt 2>/dev/null | head -1)
+    if [ -z "$bp" ]; then
+        warn "音频忙占比" "level.txt 里没有 busy_pct（刚起？时钟被跳了？）⇒ **这一条没测**"
+    elif [ "$bp" -ge 50 ]; then
+        no "音频忙占比" "墙钟 ${bp}% ≥ 50%（period=${pu}µs work=${wu}µs）—— 占空比设过头了"
+    # ⚠️ **CPU 那一半没量到**（cgroup 读不到 / 两次相减算出来不合理 ⇒ 整块留空）——
+    #    放在下面那两条【来源】判据**之前**：量都量不到，就没什么"信不信"可谈。
+    elif [ -z "$cp" ]; then
+        warn "音频忙占比" "墙钟 ${bp}% ✓ —— 但 **cpu_pct 没量到**（cgroup 读不到？算出来不合理？）⇒ CPU 那一半**没测**"
+    # ⭐⭐ **先看"那数是从哪读的"**（**结构判据**，⛔ 不靠"数看着对不对"）——
+    #    🧪 2026-12-08：路径推导一失败就**悄悄读成根 cgroup**，报出来的是**整机**的 CPU
+    #    （29% vs 真值 11%）—— ⭐ **看着完全合理**，而且"差多少"还取决于机器当时有多忙
+    #    ⇒ 所以不靠容差抓它：**要求那个来源就是它自己的 cgroup**（`/audiod.service`）✓
+    #    ⚠️ 顺序要紧：**只要它写了个 cpu_pct，就必须说清来源** ——
+    #      写了数、不给来源 ⇒ 那个数**谁都不许信** ⇒ 这是 ❌，⛔ 不是"没测"。
+    #      （🧪 对着坏的那版跑红时正是这一支：它写了 cpu_pct=29，却**没写来源**）
+    elif [ -z "$csrc" ]; then
+        no "音频忙占比" "⛔ 它写了个 cpu_pct=${cp}，却**没说这个数是从哪读的** —— 这种数不许信"
+    elif [ "${csrc##*/}" != "audiod.service" ]; then
+        no "音频忙占比" "⛔ cpu_pct 是**从「$csrc」读的** —— 那不是这个服务自己的 cgroup（那是别人的账）"
+    elif [ "$cp" -ge 50 ]; then
+        no "音频忙占比" "CPU ${cp}% ≥ 50%（墙钟 ${bp}% · period=${pu}µs）—— 这个环烧得太多了"
+    else
+        # ⭐⭐ **同一个量，换条路再量一遍**（见 cmemory/10-决策日志.md 的 D-035）：
+        #   ① audiod 自己报的 `cpu_pct`（每圈一个）② systemd 记的**整段** CPU 账（含子进程）
+        #   ⚠️⚠️ 为什么要它：🧪 2026-12-08 我那条路径推导悄悄退化成**根 cgroup**，
+        #     报出来的是**整机**的 CPU（22 小时）—— ⭐ **一个看着完全合理的假数**。
+        #     救回来的唯一原因是**换一条路对不上**。⇒ 那就把这条对账**做成机械判据** ✓
+        #   ⚠️ 窗口 4 秒 + 容差 10 个点：`cpu_pct` 是**每圈取整**的，窗户和圈不对齐；
+        #     而真的坏掉时（退化成根 cgroup）差的是**几个数量级** ⇒ 容差宽一点照样抓得住。
+        cu0=$(systemctl show -p CPUUsageNSec --value audiod 2>/dev/null | tr -d '\n')
+        w0=$(cut -d' ' -f1 /proc/uptime)
+        sleep 4
+        cu1=$(systemctl show -p CPUUsageNSec --value audiod 2>/dev/null | tr -d '\n')
+        w1=$(cut -d' ' -f1 /proc/uptime)
+        two=$(awk -v a="$w0" -v b="$w1" -v x="$cu0" -v y="$cu1" 'BEGIN{
+            w = b - a; c = (y - x) / 1e9
+            if (w <= 0 || c < 0) { exit }            # 量不出来就**不打**（下面按"没测"判）
+            printf "%d", 100 * c / w }')
+        if [ -z "$two" ]; then
+            warn "音频忙占比" "墙钟 ${bp}% · CPU ${cp}% ✓ —— 但**第二条路量不到**（两条路对账没做成）"
+        else
+            d=$((two > cp ? two - cp : cp - two))
+            if [ "$d" -le 10 ]; then
+                ok "音频忙占比" "墙钟 ${bp}% · CPU ${cp}%（period=${pu}µs work=${wu}µs）—— ⭐ 两条路对得上（systemd 那条说 ${two}%）"
+            else
+                no "音频忙占比" "⭐ **两条路对不上**：audiod 自报 CPU ${cp}%，systemd 那条说 ${two}% —— ⛔ 先别信任何一个，去查那把尺子"
+            fi
+        fi
+    fi
 else
     note "音频：**本场景没装 audiod** —— 跳过"
 fi

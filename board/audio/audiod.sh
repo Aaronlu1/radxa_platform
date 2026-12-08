@@ -85,11 +85,16 @@ CYCLE_IDLE=0         # 这一圈里睡了多少（µs，**直接量的** —— 
 PERIOD_US=""; WORK_US=""; IDLE_US=""; BUSY_PCT=""; CPU_PCT=""     # 上一圈的账（写 level 时带上）
 CPU_SRC=""           # ⭐ 那个 CPU 数是**从哪读的**（cgroup 路径）—— 见 cpu_us_now 那段注释
 
-us_now() {
+# ⭐⭐ 读钟：**直接展开内建变量**，⛔ 不用「printf + 命令替换」——
+#    命令替换会 **fork 一个子 shell**，那个开销**会落进 work_us 里** ✗
+#    🧪 2026-12-08 实测：那样每圈多花 ~5-8 ms（在 camd 上量得最清楚：work_us 64 → 18 ms）。
+#    ⇒ 用法：**直接调用** clock_now，结果在 CLOCK_US 里（⛔ 别写成 x=$(clock_now)）
+CLOCK_US=""
+clock_now() {
     if [ -n "${EPOCHREALTIME:-}" ]; then
-        printf '%s' "${EPOCHREALTIME//[!0-9]/}"   # 去掉小数点 ⇒ 正好是 µs
+        CLOCK_US="${EPOCHREALTIME//[!0-9]/}"      # 去掉小数点 ⇒ 正好是 µs ✓
     else
-        date +%s%6N                               # 退路（多一个 fork，但也能用）
+        CLOCK_US=$(date +%s%6N)                   # 退路 —— 只有这一支才 fork
     fi
 }
 
@@ -109,24 +114,26 @@ us_now() {
 #      🔁 这是那个反复出现的形状：**错的东西长得和对了的一模一样**。
 #      🙏 唯一救回来的原因：拿 `systemctl show -p CPUUsageNSec` 交叉对了一眼 ——
 #         **同一个量，换一条路量出来对不上，才发现**。
+# ⭐ 这个服务自己的 CPU 账（含子进程：arecord / od / awk 都在同一个 cgroup）
+#   ⚠️⚠️ `/proc/self/cgroup` **只读一次**，⛔ 别写成 while read 循环 ——
+#      bash 5.2 在退出时那次「读空」的 read 会**把变量清空** ⇒ 路径退化成**根 cgroup** 的文件
+#      （它读得到！）⇒ 报出来的是**整机**的数，一个看着完全合理的假数 ✗
+#      （🧪 2026-12-08 真踩过，判据才因此加了「来源」那一层：见 D-035）
+#   ⭐ 用法：**直接调用** cpu_us_now ⇒ 结果在 CPU_NOW / CPU_SRC 两个全局里
+#      （⛔ 别写成 read … < <(cpu_us_now)：进程替换会 fork，开销落进 work_us 里）
+CPU_NOW=""
+CPU_SRC=""
 cpu_us_now() {
     local rel f k v
+    CPU_NOW=""; CPU_SRC=""
     IFS= read -r rel < /proc/self/cgroup     # ⭐ 这文件就一行（0::/system.slice/<名字>）⇒ 读一次够
     rel="${rel##*:}"                         # 去掉前面的 "0::" ⇒ 只剩路径
     f="/sys/fs/cgroup${rel}/cpu.stat"
-    [ -r "$f" ] || { printf ''; return 0; }  # 读不到就说读不到（⛔ 不编一个 0）
+    [ -r "$f" ] || return 0                  # 读不到就说读不到（⛔ 不编一个 0）
     while read -r k v; do
-        if [ "$k" = usage_usec ]; then
-            # ⭐⭐ **两个值一起打出来**：CPU 账 + **这个数是从哪读的**
-            #    ⚠️⚠️ **不能靠"函数里设一个全局变量"把来源带回去** ——
-            #       调用处写 `x=$(cpu_us_now)` 的话函数跑在**子 shell** 里，
-            #       它设的变量**传不出来**（🧪 这一版就是这么栽的：cpu_pct 写了、来源丢了，
-            #       而**判据当场拒绝**了那个数 —— 见 tools/verify-card.sh）。
-            printf '%s %s\n' "$v" "$rel"
-            return 0
-        fi
-    done < "$f"                              # ⚠️ 这里用循环没事：值**在循环里就返回了**，不靠它留下
-    printf ''                                # 没那个字段 ⇒ 说没有（⛔ 不编）
+        if [ "$k" = usage_usec ]; then CPU_NOW="$v"; CPU_SRC="$rel"; return 0; fi
+    done < "$f"                              # ⚠️ 这里用循环没事：值**在循环里就返回了**
+    return 0                                 # 没那个字段 ⇒ 说没有（⛔ 不编）
 }
 
 # ⭐ 把【上一圈】的账算出来 —— 周期要等那一圈**转完**才成立，所以在这儿算：
@@ -258,11 +265,11 @@ level_of() {
 # ⚠️ 外层循环是为了 arecord 万一死了能自己重来（拔了设备、被别的进程抢了…）
 while :; do
     # ── 圈首：把**上一圈**的账算出来（这一圈写 level 时带上），再开这一圈 ──
-    NOW_US=$(us_now)
+    clock_now; NOW_US="$CLOCK_US"
     # ⚠️⚠️ **别写成 `NOW_CPU=$(cpu_us_now)`** —— 命令替换把它扔进**子 shell**，
     #    那个函数就**只剩一个返回值**，来源（cpu_src）就丢了 ✗
     #    ⭐ 用 `read` 接两个字段：`read` 跑在**当前 shell**，两个都留得下来 ✓
-    read -r NOW_CPU CPU_SRC < <(cpu_us_now)
+    cpu_us_now; NOW_CPU="$CPU_NOW"     # ⭐ 直接调用 ⇒ 来源 CPU_SRC 也一起拿到了
     account_cycle "$NOW_US" "$NOW_CPU"
     CYCLE_T0="$NOW_US"
     CYCLE_CPU0="$NOW_CPU"
@@ -309,9 +316,9 @@ while :; do
     # ③ 睡 —— ⭐ **这一觉就是低功耗准则的落点**（也是上面那个「忙占比」的分母里被减掉的那半）
     #    ⚠️ 睡多长**直接量**（前后各读一次钟）—— ⛔ 不是拿 $OFF 去填：
     #       设的是 0.8 秒，实际可能是 0.81 秒（调度、定时器粒度都算在里面）✓
-    SLEEP_T0=$(us_now)
+    clock_now; SLEEP_T0="$CLOCK_US"
     sleep "$OFF"
-    CYCLE_IDLE=$(( $(us_now) - SLEEP_T0 ))
+    clock_now; CYCLE_IDLE=$(( CLOCK_US - SLEEP_T0 ))
 
     # ④ 睡醒再看一次，免得白等一整个周期
     if has_req; then run_request; continue; fi

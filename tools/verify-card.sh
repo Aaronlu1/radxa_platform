@@ -327,12 +327,69 @@ fi
 
 if svc_on camd; then
     cs=$(head -1 /run/camd/status.txt 2>/dev/null)
+    # ⭐ 「抓一帧花了多久」——`snap_us` 是 2026-12-08 加的（量不到就什么都不加，⛔ 不编数）
+    snapus=$(printf '%s\n' "$cs" | sed -n 's/.*snap_us=\([0-9]*\).*/\1/p')
+    snaptxt=""; [ -n "$snapus" ] && snaptxt=" · 抓一帧 $(( snapus / 1000 )) ms"
     case "$cs" in
         *state=never*) ok "摄像头" "还没抓过帧（页面上该是「未接入」—— **那是对的**）" ;;
-        *ok=1*)        ok "摄像头" "抓过帧了（$(echo "$cs" | grep -o 'var=[0-9.]*')）" ;;
+        *ok=1*)        ok "摄像头" "抓过帧了（$(echo "$cs" | grep -o 'var=[0-9.]*')${snaptxt}）" ;;
         "")            no "摄像头" "/run/camd/status.txt 不存在" ;;
         *)             kv "摄像头" "$cs" ;;
     esac
+    # ── ⭐ 摄像头【待机】那一栏：这个环的账 ─────────────────────────────
+    #   ⭐ 判的是什么：低功耗那条准则在模块层的落点。camd 是**按需**守护 ⇒
+    #      它 99% 的时间**没人用它** ⇒ **待机时烧多少**才是这个模块的主要账
+    #      （P4 那条：「**待机那一条最值钱**」）。
+    #   🧪 2026-12-08 实测：**待机 ~6% 的一个核** —— 而且**几乎全是「起进程」的开销**：
+    #      · 每 0.5 秒一次 sed（看一眼请求文件有没有新请求）
+    #      · 每 0.5 秒一次 sleep（它自己也是 fork+exec，实测 ~13 ms）
+    #      ⭐ 这正是 [09-软件架构 · 五] 那条「**能阻塞就别轮询**」的形状：
+    #        换成 FIFO/unix socket 上阻塞的 read ⇒ 这两样都没了，待机能到近 0。
+    #   ⚠️⚠️ **为什么这条判据住这儿而不是 board/specs/*.spec**：同 audiod ——
+    #      spec 吃的是 **trace 信号**，而这几个壳守护没有那个出口（裂缝写在 specs/README）。
+    #   ⚠️ `snap=1` 那个标记：**抓帧那一圈的账天然高**（要好几秒）⇒ 不能当待机判 ✓
+    lp=$(sed -n 's/.*busy_pct=\([0-9]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    lcp=$(sed -n 's/.*cpu_pct=\([0-9]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    lsrc=$(sed -n 's/.*cpu_src=\([^ ]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    lsnap=$(sed -n 's/.*snap=\([0-9]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    lw=$(sed -n 's/.*work_us=\([0-9]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    lper=$(sed -n 's/.*period_us=\([0-9]*\).*/\1/p' /run/camd/loop.txt 2>/dev/null | head -1)
+    if [ -z "$lp" ]; then
+        warn "摄像头待机占空比" "loop.txt 里没有 busy_pct（刚起？还没到第一次落盘？）⇒ **这一条没测**"
+    elif [ "$lsnap" = 1 ]; then
+        warn "摄像头待机占空比" "loop.txt 里那一圈**正在抓帧**（账天然高）⇒ 待机那栏**这一回没测到**"
+    elif [ "$lp" -ge 50 ]; then
+        no "摄像头待机占空比" "墙钟 ${lp}% ≥ 50%（period=${lper}µs work=${lw}µs）—— 待机烧得不正常"
+    elif [ -z "$lcp" ]; then
+        warn "摄像头待机占空比" "墙钟 ${lp}% ✓ —— 但 **cpu_pct 没量到**（cgroup 读不到？）⇒ CPU 那一半**没测**"
+    elif [ -z "$lsrc" ]; then
+        no "摄像头待机占空比" "⛔ 它写了个 cpu_pct=${lcp}，却**没说这个数是从哪读的** —— 这种数不许信"
+    elif [ "${lsrc##*/}" != "camd.service" ]; then
+        no "摄像头待机占空比" "⛔ cpu_pct 是**从「$lsrc」读的** —— 那不是这个服务自己的 cgroup（那是别人的账）"
+    elif [ "$lcp" -ge 50 ]; then
+        no "摄像头待机占空比" "CPU ${lcp}% ≥ 50%（墙钟 ${lp}% · work=${lw}µs）—— 待机烧得太多了"
+    else
+        # ⭐⭐ 同一个量换条路再量一遍（同 audiod 那条：见 cmemory/10-决策日志.md 的 D-035）
+        cu0=$(systemctl show -p CPUUsageNSec --value camd 2>/dev/null | tr -d '\n')
+        w0=$(cut -d' ' -f1 /proc/uptime)
+        sleep 4
+        cu1=$(systemctl show -p CPUUsageNSec --value camd 2>/dev/null | tr -d '\n')
+        w1=$(cut -d' ' -f1 /proc/uptime)
+        two=$(awk -v a="$w0" -v b="$w1" -v x="$cu0" -v y="$cu1" 'BEGIN{
+            w = b - a; c = (y - x) / 1e9
+            if (w <= 0 || c < 0) { exit }
+            printf "%d", 100 * c / w }')
+        if [ -z "$two" ]; then
+            warn "摄像头待机占空比" "墙钟 ${lp}% · CPU ${lcp}% ✓ —— 但**第二条路量不到**（对账没做成）"
+        else
+            ldiff=$((two > lcp ? two - lcp : lcp - two))
+            if [ "$ldiff" -le 10 ]; then
+                ok "摄像头待机占空比" "墙钟 ${lp}% · CPU ${lcp}%（period=${lper}µs work=${lw}µs · 一圈的活就是那一两次「起进程」）—— ⭐ 两条路对得上（systemd 那条说 ${two}%）"
+            else
+                no "摄像头待机占空比" "⭐ **两条路对不上**：自报 CPU ${lcp}%，systemd 那条说 ${two}% —— ⛔ 先别信任何一个，去查那把尺子"
+            fi
+        fi
+    fi
 else
     note "摄像头：**本场景没装 camd** —— 跳过"
 fi

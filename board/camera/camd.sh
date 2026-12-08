@@ -5,12 +5,28 @@
 #   **按需**抓一帧（webd 写请求文件），落成：
 #     /run/camd/frame.nv12   原始 NV12（Y 平面 + 交错 UV）
 #     /run/camd/status.txt   一行 key=value：分辨率 / 字节数 / Y 平面统计
+#     /run/camd/loop.txt     ⭐ **这个环自己的账**（时序 / 低功耗那一栏，2026-12-08 加的）——
+#                            `period_us` / `work_us` / `idle_us` / `busy_pct` / `cpu_pct` / `cpu_src`
+#                            + `snap=0|1`（这一圈有没有抓帧）。见下面「这个环的账」那段。
 #   网页那边把 Y 平面画成灰度图（webd 负责转 BMP）—— **不转就看不见**，
 #   而"看得见"正是这个平台存在的理由。
 #
 # ── 为什么是【按需】不是常开 ─────────────────────────────────────
 #   低功耗是设计准则。要看一眼才抓一帧；抓一帧 640×480 只要 0.34 秒。
 #   常开视频流会把 ISP 那条管线一直点着 —— 在电池供电的机器上没道理。
+#   ⚠️⚠️ 上面那个 0.34 秒**已经被量出来的数替换了**：🧪 2026-12-08 实测
+#      **抓一帧 ≈ 1.6 秒**（走网页那条真实的路触发，含 AE 两步、`steps=2`），单帧 ≈ 0.8 秒。
+#      ⛔ 报数只说量到的（同「日志准则」）—— 那个数是"某个条件下的一步"，
+#      而**AE 要重试几步**取决于光照，所以**它不是一个能判定的数**。
+#
+# ── ⚠️⚠️ 这个环是【轮询】的 —— 而它恰恰是费电的那种形状 ─────────────
+#   它每 `SLEEP`（默认 0.5）秒**醒一次**、跑 `sed` 看一眼请求文件。
+#   🧪 2026-12-08 实测：**没人用它的时候，它占着一个核的 6.7%** ——
+#      而一圈的"活"就是**两次 sed**（各约 18 ms，⚠️ 其中绝大部分是**起进程**的开销）。
+#   ⭐ [09-软件架构 · 五] 那条准则说的就是这个形状：**能阻塞就别轮询**
+#      （FIFO/unix socket 上 `read` 会睡着 = 0 CPU / 0 唤醒）。
+#   📌 换不换是**另一个决定**（动的是 IPC 的形状：写端要有读者才不阻塞）——
+#      这一版**只把它量出来**，让人拿着数去定（先量后定）。
 #
 # ── 请求协议：和 audiod 一模一样（文件当命令寄存器 + ts 当请求号）───
 #   webd 写 /run/webd/cam-req：  ts=<毫秒> cmd=snap
@@ -31,6 +47,8 @@ W="${CAM_W:-640}"
 H="${CAM_H:-480}"
 OUT="${CAM_OUT:-/run/camd/frame.nv12}"
 STATUS="${CAM_STATUS:-/run/camd/status.txt}"
+LOOP="${CAM_LOOP:-/run/camd/loop.txt}"
+LOOP_EVERY="${CAM_LOOP_EVERY:-30}"     # 每几圈写一次那个账（⛔ **不是每圈** —— 见下面那段）
 REQ="${CAM_REQ:-/run/webd/cam-req}"
 SLEEP="${CAM_SLEEP:-0.5}"
 # 和 webd 里那条判据同一个阈值（"画面里有没有结构"）—— 爬曝光阶梯时用它决定停不停
@@ -56,7 +74,109 @@ put()    { printf '%s\n' "$1" > "$2.tmp" && mv "$2.tmp" "$2"; }
 status() { put "ts=$(date +%s%3N) $1" "$STATUS"; }
 req_ts() { sed -n 's/^ts=\([0-9]*\).*/\1/p' "$REQ" 2>/dev/null | head -1; }
 
+# ── ⭐⭐ 「这个环的账」：时序 / 低功耗那一栏 ─────────────────────────
+#
+#   ⭐ 这一套（字段名 · 时钟 · CPU 口径 · 校验）**和 `audiod` 那份一模一样** ——
+#      照 [场景搭建-原则] 定的模板抄的，⛔ 不要在这儿另起一套写法。
+#      字段名 = `robotd` trace 里的那几个（以后要开 trace 出口能直接搬）。
+#
+#   ⭐ **为什么要量**：camd 是**按需**守护 —— 它 99% 的时间"没人用它"，
+#      所以**待机时它烧多少**才是这个模块的主要账（P4 那条：「待机那一条最值钱」）。
+#
+#   ⚠️⚠️ **写到另一个文件、而且不是每圈写**（三个理由都实测过）：
+#     · 每圈写 `status.txt` 会把「最近一次抓帧」的信息**冲掉** ✗（那是页面在看的寄存器）
+#     · 🧪 一次 `put()` 实测 **16 ms** ⇒ 每 0.5 秒写一次 = **再多烧 ~3% 的一个核**，
+#       比它自己要量的那个 6.7% 还显眼（⭐「量开销」这件事自己会改被测对象）
+#     · [09 · 五] 第 3 条：**没人看的状态就别写那么勤**
+#     ⇒ 每 `LOOP_EVERY` 圈（默认 30 ≈ 15 秒）写一次，成本摊到 ~0.1% ✓
+CYCLE_T0=""          # 这一圈的起点（µs）
+CYCLE_CPU0=""        # 这一圈起点时的 CPU 账（µs，cgroup）
+CYCLE_IDLE=0         # 这一圈里睡了多少（µs，**直接量的**）
+CYCLE_N=0            # 跑到第几圈了（只是给人一个"它在动"的数）
+CYCLE_SNAP=0         # ⭐ 这一圈**有没有抓帧** —— ⛔ 不标的话，抓帧那一圈的高账会被当成待机
+PERIOD_US=""; WORK_US=""; IDLE_US=""; BUSY_PCT=""; CPU_PCT=""; CPU_SRC=""
+
+# ⭐⭐ 读钟：**直接展开内建变量**，⛔ 不用「printf + 命令替换」——
+#    命令替换会 **fork 一个子 shell**，那个开销**会落进 work_us 里** ✗
+#    🧪 2026-12-08 实测：那样每圈多花 ~5-8 ms —— 对「待机就是主要账」的 camd 很显眼。
+#    ⇒ 用法：**直接调用** clock_now，结果在 CLOCK_US 里（⛔ 别写成 x=$(clock_now)）
+CLOCK_US=""
+clock_now() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+        CLOCK_US="${EPOCHREALTIME//[!0-9]/}"      # 去掉小数点 ⇒ 正好是 µs ✓
+    else
+        CLOCK_US=$(date +%s%6N)                   # 退路 —— 只有这一支才 fork
+    fi
+}
+
+# ⭐ 这个服务自己的 CPU 账（含子进程：v4l2-ctl / dd / od / awk 都在同一个 cgroup）
+#   ⚠️⚠️ `/proc/self/cgroup` **只读一次**，⛔ 别写成 `while read …; do :; done <`：
+#      bash 5.2 在退出时那次"读空"的 read 会**把变量清空** ⇒ 路径退化成**根 cgroup**的文件
+#      （它读得到！）⇒ 报出来的是**整机**的数，一个看着完全合理的假数 ✗
+#      （🧪 2026-12-08 在 audiod 上真踩过，判据才因此加了「来源」那一层）
+# ⭐ 这个服务自己的 CPU 账（含子进程：v4l2-ctl / dd / od / awk 都在同一个 cgroup）
+#   ⚠️⚠️ `/proc/self/cgroup` **只读一次**，⛔ 别写成 while read 循环 ——
+#      bash 5.2 在退出时那次「读空」的 read 会**把变量清空** ⇒ 路径退化成**根 cgroup** 的文件
+#      （它读得到！）⇒ 报出来的是**整机**的数，一个看着完全合理的假数 ✗
+#      （🧪 2026-12-08 在 audiod 上真踩过，判据才因此加了「来源」那一层）
+#   ⭐ 用法：**直接调用** cpu_us_now ⇒ 结果在 CPU_NOW / CPU_SRC 两个全局里
+#      （⛔ 别写成 read … < <(cpu_us_now)：进程替换会 fork，开销落进 work_us 里）
+CPU_NOW=""
+CPU_SRC=""
+cpu_us_now() {
+    local rel f k v
+    CPU_NOW=""; CPU_SRC=""
+    IFS= read -r rel < /proc/self/cgroup
+    rel="${rel##*:}"                         # 去掉前面的 "0::" ⇒ 只剩路径
+    f="/sys/fs/cgroup${rel}/cpu.stat"
+    [ -r "$f" ] || return 0                  # 读不到就说读不到（⛔ 不编一个 0）
+    while read -r k v; do
+        if [ "$k" = usage_usec ]; then CPU_NOW="$v"; CPU_SRC="$rel"; return 0; fi
+    done < "$f"
+    return 0                                 # 没那个字段 ⇒ 说没有（⛔ 不编）
+}
+
+# ⭐ 把【上一圈】的账算出来（周期要等那一圈转完才成立，所以在这儿算）
+account_cycle() {
+    local t0="$1" c1="$2" p w cu
+    PERIOD_US=""; WORK_US=""; IDLE_US=""; BUSY_PCT=""; CPU_PCT=""
+    if [ -z "$CYCLE_T0" ]; then return 0; fi      # 第一圈没有上一圈 ⇒ 不报（⛔ 不编一个 0）
+    p=$(( t0 - CYCLE_T0 ))
+    w=$(( p - CYCLE_IDLE ))
+    if [ "$p" -lt 0 ] || [ "$w" -lt 0 ] || [ "$p" -gt 3600000 ]; then
+        echo "这一圈的时序算不出来（period=${p}µs work=${w}µs）—— 墙钟被跳了？**这几个数都不写**"
+        return 0
+    fi
+    PERIOD_US="$p"; WORK_US="$w"; IDLE_US="$CYCLE_IDLE"
+    [ "$p" -gt 0 ] && BUSY_PCT=$(( w * 100 / p ))
+    if [ -n "$CYCLE_CPU0" ] && [ -n "$c1" ] && [ "$p" -gt 0 ]; then
+        cu=$(( c1 - CYCLE_CPU0 ))
+        [ "$cu" -ge 0 ] && [ "$cu" -le "$p" ] && CPU_PCT=$(( cu * 100 / p ))
+    fi
+    return 0
+}
+
+write_loop() {
+    local line="ts=$(date +%s%3N) cycle=$CYCLE_N period_us=$PERIOD_US work_us=$WORK_US idle_us=$IDLE_US busy_pct=$BUSY_PCT"
+    [ -n "$CPU_PCT" ] && line="$line cpu_pct=$CPU_PCT"
+    [ -n "$CPU_SRC" ] && line="$line cpu_src=$CPU_SRC"
+    # ⭐ **必须标出这一圈有没有抓帧** —— 抓帧那一圈的账**天然高**（要几秒），
+    #    不标的话读者（和判据）会把它当成"待机就烧这么多" ✗
+    line="$line snap=$CYCLE_SNAP"
+    put "$line" "$LOOP"
+}
+
+# ⭐ 这一帧花了多久（µs）—— 量不到就**什么都不打**（⛔ 不编一个数），
+#    读者（和判据）看到缺这个字段，就知道「这一帧的耗时没量到」。
+snap_span() {
+    [ -n "$1" ] || return 0
+    clock_now
+    printf ' snap_us=%s' "$(( CLOCK_US - $1 ))"
+}
+
 snap() {
+    local snap_t0
+    clock_now; snap_t0="$CLOCK_US"   # ⭐ 这一帧从这一刻算起（下面写进 status.txt 的 snap_us）
     status "state=capturing"
 
     # ── ⭐⭐ 软件 AE：抓住一帧 → 量平均亮度 → 按【割线法】调增益 → 再来 ──
@@ -81,7 +201,7 @@ snap() {
                 --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
                 --stream-mmap --stream-count=1 --stream-to="$OUT.tmp" 2>/dev/null; then
             rm -f "$OUT.tmp"
-            status "state=idle ok=0 error=capture-failed steps=$step"
+            status "state=idle ok=0 error=capture-failed steps=$step$(snap_span "$snap_t0")"
             return
         fi
 
@@ -154,7 +274,7 @@ snap() {
 
     mv "$OUT.tmp" "$OUT"
     bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step"
+    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step$(snap_span "$snap_t0")"
 }
 
 # ⭐ 启动时先把已有的请求号记下来，否则一重启就会把旧请求再执行一遍（同 audiod）
@@ -166,13 +286,34 @@ LAST_REQ=""
 #       页面上显示成「抓帧失败：」（`error` 还是空的，看着像出了个说不清的故障）。
 #    ⭐ 开机后 `/run` 是空的、摄像头又**按需**抓帧 —— 所以"没抓过"是**常态**，
 #      它对应的状态是「未接入」（`State::Muted`），**不是「故障」**。
-status "state=never ok=0 note=还没抓过帧"
+# ⭐⭐ 主循环 —— ⛔ **不是照 audiod 每圈都写**：这里**每圈只把账算在内存里**，
+#    每 LOOP_EVERY 圈（默认 30 ≈ 15 秒）才落一次盘（三个理由见上面「这个环的账」那段）。
 while :; do
+    # ── 圈首：把**上一圈**的账算出来（这一圈要是该写就写），再开这一圈 ──
+    clock_now; NOW_US="$CLOCK_US"
+    # ⚠️⚠️ **别写成 NOW_CPU=$(cpu_us_now)** —— 命令替换把它扔进**子 shell**，
+    #    函数里那个「来源」（cpu_src）就传不出来了（🧪 audiod 上真栽过，判据当场拒绝那个数）
+    cpu_us_now; NOW_CPU="$CPU_NOW"     # ⭐ 直接调用 ⇒ 来源 CPU_SRC 也一起拿到了
+    account_cycle "$NOW_US" "$NOW_CPU"
+    CYCLE_T0="$NOW_US"
+    CYCLE_CPU0="$NOW_CPU"
+    CYCLE_IDLE=0
+    CYCLE_N=$((CYCLE_N + 1))
+    if [ -n "$PERIOD_US" ] && [ $((CYCLE_N % LOOP_EVERY)) -eq 0 ]; then write_loop; fi
+
+    # ── 这一圈要干的活：看一眼请求文件（⭐ 这一眼就是那个 6.7% 的来源）──
     cur="$(req_ts)"
     if [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ]; then
         LAST_REQ="$cur"
         echo "收到请求：抓一帧（请求号 $cur）"
+        CYCLE_SNAP=1
         snap
+    else
+        CYCLE_SNAP=0
     fi
+
+    # ── 睡的这段**直接量**（⛔ 不拿 $SLEEP 去填：设 0.5 秒、实际可能 0.51）──
+    clock_now; SLEEP_T0="$CLOCK_US"
     sleep "$SLEEP"
+    clock_now; CYCLE_IDLE=$(( CLOCK_US - SLEEP_T0 ))
 done

@@ -53,6 +53,10 @@ REQ="${CAM_REQ:-/run/webd/cam-req}"
 SLEEP="${CAM_SLEEP:-0.5}"
 # 和 webd 里那条判据同一个阈值（"画面里有没有结构"）—— 爬曝光阶梯时用它决定停不停
 FLAT_VAR="${CAM_FLAT_VAR:-25}"
+# ⭐ 亮度统计**每几行取一整行**（1 = 全取 · 8 = 取 1/8 的行 = 60 行）
+#    🧪 2026-12-08 同一帧实测：**8 这一档和"全帧逐字节"几乎一模一样**（94.6/1710.4 vs 94.3/1710.5），
+#    而时间从 **0.37 s** 掉到 **0.079 s** ⇒ ⛔ 别为了"更准"把它改成 1（那是白花钱）
+SCAN_ROW_STEP="${CAM_SCAN_ROW_STEP:-8}"
 
 # ── ⭐⭐ 软件 AE（自适应曝光）：一个反馈环，不是"试几档挑最好" ──────────
 #   ⚠️ 为什么不用 rkaiq：参考实现**量过** —— rkaiq 做白平衡/色彩矩阵/gamma/降噪，
@@ -174,6 +178,48 @@ snap_span() {
     printf ' snap_us=%s' "$(( CLOCK_US - $1 ))"
 }
 
+# ── ⭐⭐ 亮度统计（AE 和"画面有没有结构"都要它）────────────────────────
+#
+#   🧪 2026-12-08 改的，两个理由**都量过**：
+#     · **慢**：老那种把 30 万字节**逐个转成文本**（`od -w1`，约 1 µs/字节）⇒ 实测 **0.37 s**
+#     · ⚠️ **而且偏**：它抽的是每一行**固定的那 10 列** ⇒ 画面有竖向结构时就偏
+#       （🧪 同一帧：它报 mean **97.4**，而全帧逐字节是 **94.3** —— 差 3%）
+#   现在：**每 SCAN_ROW_STEP 行取【一整行】**（默认 8 ⇒ 60 行 / 480 行）——
+#     行内**一个都不抽**（没有列偏）· 竖向铺满整幅（没有"只取顶部"那类偏）
+#     🧪 同一帧：mean 94.6 · var 1710.4（真值 94.3 / 1710.5）✓ 几乎一模一样，**0.079 s**
+#
+#   ⚠️ 用 `python3 -S`：`-S` = 不跑 site 那套初始化 ⇒ 起一次从 **91 ms 降到 65 ms**
+#      （⭐ 这个解释器启动就是它的大头，而**干活只占 ~10 ms**）
+#   ⚠️⚠️ **留退路**：没有 python3 就回到老那条 od 路（慢 + 有列偏，但至少能用）——
+#      ⭐ 而且**把"这次用的是哪条"打出来**（写进 status.txt 的 `scan=`）：
+#      ⛔ 别让读者不知道那个 mean/var 是哪把尺子量的（同 cpu_src 那条纪律）
+scan_y() {   # scan_y <文件> ⇒ 打一行：mean var 样本数 用了哪条
+    local f="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        if python3 -S -c '
+import sys
+f, W, H, step = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+raw = open(f, "rb").read(W * H)
+n = s = q = 0
+for y in range(0, H, step):
+    for v in raw[y * W:(y + 1) * W]:
+        n += 1; s += v; q += v * v
+if n == 0:
+    print("0 0 0 od"); sys.exit(0)
+m = s / n
+print("%.0f %.0f %d py%d" % (m, q / n - m * m, n, step))
+' "$f" "$W" "$H" "$SCAN_ROW_STEP" 2>/dev/null; then
+            return 0
+        fi
+        echo "python3 那条路没成（它没说话）—— 退回 od 那条" >&2
+    fi
+    # 退路：老那条（⚠️ 慢 + 有列偏）
+    dd if="$f" bs="$W" count="$H" 2>/dev/null | od -An -tu1 -v -w1 \
+        | awk 'NR % 64 == 1 { n++; s += $1; q += $1 * $1 }
+               END { if (n == 0) { print "0 0 0 od"; exit }
+                     m = s / n; printf "%.0f %.0f %d od", m, q / n - m * m, n }'
+}
+
 snap() {
     local snap_t0
     clock_now; snap_t0="$CLOCK_US"   # ⭐ 这一帧从这一刻算起（下面写进 status.txt 的 snap_us）
@@ -183,7 +229,7 @@ snap() {
     #   收敛判据是**平均亮度落在目标附近**（不是"方差够大"——那是"有没有结构"，
     #   是另一回事：一片死黑也有方差，只是很小）。
     #   ⚠️ `pg`/`pm` 是"上一点"，割线法要用它算局部斜率 —— 必须初始化（`set -u` 下引用未定义变量会直接退出）
-    local exp gain bytes mean var step=0 alpha=0.5 pg="" pm=""
+    local exp gain bytes mean var step=0 alpha=0.5 pg="" pm="" scan_n="" scan_way=""
     exp=$(v4l2-ctl -d "$DEV" --get-ctrl=exposure 2>/dev/null | sed 's/.*: *//')
     gain=$(v4l2-ctl -d "$DEV" --get-ctrl=gain 2>/dev/null | sed 's/.*: *//')
     exp="${exp:-$EXP_MAX}"; gain="${gain:-256}"
@@ -209,11 +255,7 @@ snap() {
         #    参考实现踩过这个坑：并行的第二个 v4l2-ctl 在驱动层抢资源，
         #    **间歇性地把整条 ISP 管线搞死**。
         # 抽样（每 64 个字节取 1 个）：30 万字节全喂 awk 是白费时间。
-        read -r mean var < <(dd if="$OUT.tmp" bs="$W" count="$H" 2>/dev/null \
-            | od -An -tu1 -v -w1 \
-            | awk 'NR % 64 == 1 { n++; s += $1; q += $1 * $1 }
-                   END { if (n == 0) { print "0 0"; exit }
-                         m = s / n; printf "%.0f %.0f", m, q / n - m * m }')
+        read -r mean var scan_n scan_way < <(scan_y "$OUT.tmp")
         mean="${mean:-0}"; var="${var:-0}"
 
         # 收敛了（或步数用完）→ 这一帧就是要的
@@ -274,7 +316,7 @@ snap() {
 
     mv "$OUT.tmp" "$OUT"
     bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step$(snap_span "$snap_t0")"
+    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way$(snap_span "$snap_t0")"
 }
 
 # ⭐ 启动时先把已有的请求号记下来，否则一重启就会把旧请求再执行一遍（同 audiod）

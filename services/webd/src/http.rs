@@ -193,6 +193,9 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         "/rec.wav" => serve_wav(&mut s),
         // ── 摄像头 ──
         "/cam" => action_cam(&mut s),
+        // ⭐ 「盯着看（租约）」（D-039）—— 入口只有在这儿；⛔ 以前只能**手工写请求文件**
+        "/watch" => action_watch(&mut s, &query),
+        "/watch-stop" => action_watch_stop(&mut s),
         "/cam.bmp" => serve_cam_bmp(&mut s),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
     }
@@ -232,7 +235,7 @@ fn validate_trace_url(u: &str) -> Result<(), String> {
 }
 
 /// 极简 URL 解码（`%XX` 和 `+`）—— std 里没有，够用就行。
-fn url_decode(s: &str) -> String {
+pub(crate) fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

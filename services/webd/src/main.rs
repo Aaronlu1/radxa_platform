@@ -445,6 +445,32 @@ mod tests {
         assert!(cam_status_parse("ts=1 ok=1").is_none());
     }
 
+    /// ⭐ 「盯着看（租约）」那一行的解析（2026-12-08）
+    #[test]
+    fn 租约状态能解析出来_而且负的剩余秒数要认得() {
+        let w = watch_parse("ts=1 state=watching fps=0.500 secs=10 gap_us=2000000 ends_in_s=7 frames=3 failed=0")
+            .expect("该解析成功");
+        assert_eq!(w.state, "watching");
+        assert_eq!(w.frames, 3);
+        assert_eq!(w.ends_in_s, Some(7));
+
+        // ⚠️⚠️ **负数要认得** —— "已过期 3 秒"是**事实**；
+        //    读成 0 或 None 都会让判据/页面**谎报**"还在正常看" ✗
+        let late = watch_parse("ts=1 state=watching fps=0.5 secs=6 ends_in_s=-3 frames=4")
+            .expect("负数也得解析出来");
+        assert_eq!(late.ends_in_s, Some(-3));
+
+        // ⚠️ 不在租约里时那一段**缺席** ⇒ None（⛔ 不是 0）
+        let idle = watch_parse("ts=1 state=idle reason=timeout secs=10 fps=0.5 frames=5 failed=0")
+            .expect("空闲那行也该解析");
+        assert_eq!(idle.ends_in_s, None);
+        assert_eq!(idle.reason, "timeout");
+
+        // 没有 state = 残缺，别当成"空闲"
+        assert!(watch_parse("ts=1 frames=2").is_none());
+        assert!(watch_parse("").is_none());
+    }
+
     /// ⭐ **这张卡是什么版本** —— 页脚要能一眼看到（吃过亏：残卡在旧卡上看不出来）。
     #[test]
     fn 版本戳要能解析出来_读不到就什么都不显示() {

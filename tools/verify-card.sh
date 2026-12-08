@@ -395,11 +395,14 @@ if svc_on camd; then
     #   ⛔ 判的**不是**"服务 active"，是**这一程真的按节奏抓了、而且到点自己停了** ✓
     wf=/run/camd/watch.txt
     ws=$(head -1 "$wf" 2>/dev/null)
-    wfps=$(printf '%s\n' "$ws" | sed -n 's/.*fps=\([0-9.]*\).*/\1/p')
-    wsecs=$(printf '%s\n' "$ws" | sed -n 's/.*secs=\([0-9]*\).*/\1/p')
-    wframes=$(printf '%s\n' "$ws" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
-    wleft=$(printf '%s\n' "$ws" | sed -n 's/.*ends_in_s=\([-0-9]*\).*/\1/p')
-    wreason=$(printf '%s\n' "$ws" | sed -n 's/.*reason=\([a-z]*\).*/\1/p')
+    # ⚠️⚠️ **按键【整词】取**（先 `tr ' ' '\n'`，再按**整行**精确匹配）——
+    #    原来那种 `sed 's/.*frames=\([0-9]*\).*'` 是**贪婪**的：同一行里只要有
+    #    `stream_frames=60`，它就把前面的 `frames=7` **覆盖掉** ⇒ 读成 60 ✗
+    #    （🧪 2026-12-08 判据里真栽过一次：报"交付 60 幅"，其实是 7）
+    wtok=$(printf '%s\n' "$ws" | tr ' ' '\n')
+    wval() { printf '%s\n' "$wtok" | sed -n "s/^$1=//p" | head -1; }
+    wfps=$(wval fps); wsecs=$(wval secs); wframes=$(wval frames)
+    wleft=$(wval ends_in_s); wreason=$(wval reason)
     case "$ws" in
         "")        warn "摄像头盯着看(租约)" "没有 /run/camd/watch.txt（这条路径没被跑过）⇒ **这一条没测**" ;;
         *reason=never*) warn "摄像头盯着看(租约)" "还没跑过租约 ⇒ **这一条没测**" ;;
@@ -419,12 +422,23 @@ if svc_on camd; then
             fi
             ;;
         *reason=timeout*)
+            wmode=$(wval mode); wsfps=$(wval stream_fps); wstream=$(wval stream_frames)
+            if [ "$wmode" = stream ] && [ -n "$wsfps" ]; then
+                # ⭐ **流**那条：判"**真的流起来了**" —— 用**实测到的有效 fps**，
+                #    ⛔ 不是请求里那个 fps（对流没有意义）· 下限 5 fps（保守，预期 ~12–17）
+                if awk -v f="$wsfps" 'BEGIN{ exit !(f >= 5) }'; then
+                    ok "摄像头盯着看(租约)" "⭐ **流起来了**：有效 ${wsfps} fps（原始 ${wstream} 帧档 · 交付 ${wframes} 幅）"
+                else
+                    no "摄像头盯着看(租约)" "⚠️ **流没流起来**：有效只有 ${wsfps} fps（下限 5）—— 去查那一段"
+                fi
             # ⭐ 数帧：期望 ≈ secs × fps（⚠️ 只有"超时自停"才数 —— 人按停本来就该早停）
+            else
             wexp=$(awk -v s="$wsecs" -v f="$wfps" 'BEGIN{ printf "%d", s * f }')
             if [ -n "$wexp" ] && [ "$wexp" -gt 0 ] && [ "$wframes" -lt $(( wexp * 7 / 10 )) ]; then
                 no "摄像头盯着看(租约)" "自停了，但**抓得太少**：抓了 ${wframes} 帧，期望约 ${wexp}（$(( wexp * 7 / 10 )) 是下限）"
             else
                 ok "摄像头盯着看(租约)" "⭐ **到点自停了**：${wsecs} 秒 · ${wfps} fps · 抓了 ${wframes} 帧（期望约 ${wexp}）"
+            fi
             fi
             ;;
         *reason=manual*) ok "摄像头盯着看(租约)" "人按停过（抓了 ${wframes} 帧）—— ⚠️ 早停是**对的**，所以不数帧" ;;

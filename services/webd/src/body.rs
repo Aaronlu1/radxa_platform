@@ -145,6 +145,12 @@ pub(crate) fn panel_camera() -> Panel {
 
     let (state, summary) = cam_verdict(st.as_ref());
 
+    // ⭐ 「盯着看（租约）」的状态（另一件事，见 WatchStatus 的注释）
+    let w = fs::read_to_string(CAM_WATCH_FILE)
+        .ok()
+        .and_then(|raw| watch_parse(raw.lines().next().unwrap_or("")));
+    let watching = w.as_ref().map(|x| x.state == "watching").unwrap_or(false);
+
     let age = st.as_ref().map(|s| ago_text(s.ts_ms, now_ms())).unwrap_or_default();
     let rows = vec![
         Row::new(
@@ -199,6 +205,30 @@ pub(crate) fn panel_camera() -> Panel {
             },
         )
         .hint("软件 AE（不是 rkaiq）"),
+        // ── ⭐ 「盯着看（租约）」：路径 + 判据先做的（D-037/D-039），这一行是它的**入口** ──
+        //    ⚠️ "还剩 N 秒"由**服务端算**（页面每 rate 秒刷一次 ⇒ 那是"读到那一刻"的真值）
+        Row::new(
+            "盯着看",
+            match &w {
+                Some(x) if x.state == "watching" => {
+                    let left = match x.ends_in_s {
+                        Some(s) => format!(" · 还剩 {s} 秒"),
+                        None => String::new(),
+                    };
+                    format!("在看 · {} fps{left} · 已抓 {} 帧", x.fps, x.frames)
+                }
+                Some(x) if x.reason == "timeout" => {
+                    format!("没在看（上次**到点自己停**了 · 抓了 {} 帧）", x.frames)
+                }
+                Some(x) if x.reason == "manual" => {
+                    format!("没在看（上次是人**按停**的 · 抓了 {} 帧）", x.frames)
+                }
+                Some(_) => "没在看（还没跑过）".into(),
+                None => "读不到 /run/camd/watch.txt".into(),
+            },
+        )
+        .st(if watching { State::Good } else { State::Muted })
+        .hint("有租期：到点自己停（⛔ 不用记得关）"),
     ];
 
     // ⭐ 把图**画出来** —— 平台的意义就是"看得见"。
@@ -228,12 +258,23 @@ pub(crate) fn panel_camera() -> Panel {
         state,
         summary,
         rows,
-        actions: vec![Action {
-            label: "📷 抓一帧".into(),
-            href: "/cam".into(),
-            on: st.as_ref().map(|s| s.state != "capturing").unwrap_or(true),
-            nav: false,
-        }],
+        actions: vec![
+            Action {
+                label: "📷 抓一帧".into(),
+                href: "/cam".into(),
+                on: st.as_ref().map(|s| s.state != "capturing").unwrap_or(true),
+                nav: false,
+            },
+            // ⭐ 「盯着看」—— ⚠️ 频率是**选出来的**（不是输入框），两个预设都对着"消费方"：
+            //    · 0.2 fps = 和**页面刷新（5 秒）**对齐（⛔ 拍得再快也没人看）
+            //    · 1 fps  = **单帧机制的天花板**（🧪 ~1.3 fps）
+            //    要更快 ⇒ 换**流**那条路径（还没做），⛔ 别在这里偷偷把它放开
+            Action { label: "👀 看 30 秒".into(), href: "/watch?secs=30&fps=0.2".into(), on: !watching, nav: false },
+            Action { label: "👀 看 10 秒（快）".into(), href: "/watch?secs=10&fps=1".into(), on: !watching, nav: false },
+            // ⭐ 流那条路径（同一条租约，换成 `mode=stream`）：**能到多少看实测**
+            Action { label: "🎞 看 10 秒（流式）".into(), href: "/watch?secs=10&mode=stream".into(), on: !watching, nav: false },
+            Action { label: "■ 停止看".into(), href: "/watch-stop".into(), on: watching, nav: false },
+        ],
         body,
         note: Some("软件 AE 目标亮度 90；出图另做对比度拉伸（暗场景兜底）".into()),
     }

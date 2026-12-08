@@ -71,6 +71,88 @@ pub(crate) fn action_play(s: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// 抓一帧（把请求写进 camd 的命令寄存器）。
+/// ⭐ 「盯着看（租约）」的参数 —— ⚠️⚠️ **先解析成数字、再拼请求串**：
+///    这些值来自**浏览器**（会百分号编码）⇒ 同 D-035 那条纪律：**先解码、再校验**，
+///    ⛔ 绝不把原始字符串拼进请求文件（那是"注入"那条路）
+fn watch_params(q: &str) -> Result<(u32, String, String), String> {
+    let get = |k: &str| {
+        let pfx = format!("{k}=");
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(pfx.as_str()))
+            .map(url_decode)
+            .unwrap_or_default()
+    };
+    let secs: u32 = get("secs")
+        .parse()
+        .map_err(|_| "secs 得是个整数".to_string())?;
+    if !(1..=600).contains(&secs) {
+        return Err(format!("secs 得在 1..600 之间（收到的是 {secs}）"));
+    }
+    // fps：**空 = 用 camd 的默认**（0.2）；给了就必须在 (0, 1]
+    let raw = get("fps");
+    let fps = if raw.is_empty() {
+        String::new()
+    } else {
+        let v: f64 = raw.parse().map_err(|_| "fps 得是个数".to_string())?;
+        if !(v > 0.0 && v <= 1.0) {
+            return Err(format!(
+                "fps 得在 (0, 1] 之间（收到的是 {v}）—— 🧪 单帧机制的天花板就是 1 fps"
+            ));
+        }
+        format!(" fps={v}")
+    };
+    let mode = match get("mode").as_str() {
+        "" | "snap" => String::new(),
+        "stream" => " mode=stream".to_string(),
+        other => return Err(format!("mode 不认识：{other}（只认 snap / stream）")),
+    };
+    Ok((secs, fps, mode))
+}
+
+pub(crate) fn action_watch(s: &mut TcpStream, q: &str) -> std::io::Result<()> {
+    let body = match watch_params(q) {
+        Err(msg) => render_action(
+            "⚠️ 这条请求没收下",
+            &format!("{}（⛔ 什么都不写）", html_escape(&msg)),
+            6,
+        ),
+        Ok((secs, fps, mode)) => {
+            let line = format!("ts={} cmd=watch secs={}{}{}", now_ms(), secs, fps, mode);
+            match write_request_to(CAM_REQ, &line) {
+                Ok(()) => render_action(
+                    "👀 开始看…",
+                    &format!(
+                        "看 <b>{secs} 秒</b>{}。⭐ <b>到点它会自己停</b>（⛔ 不用记得关）—— \
+                         这期间摄像头那块会跟着换帧。<br>\
+                         ⚠️ 想看得更勤，把页面右上那个**刷新间隔**调小（页面刷新多快，看到的就多快）。",
+                        fps
+                    ),
+                    2,
+                ),
+                Err(e) => render_action(
+                    "⚠️ 请求没发出去",
+                    &format!("写不了 <code>{CAM_REQ}</code>：{}", html_escape(&e.to_string())),
+                    8,
+                ),
+            }
+        }
+    };
+    respond(s, 200, "text/html; charset=utf-8", &body)
+}
+
+/// 「停止看」—— ⚠️ 它只是**提前**结束；⛔ 不靠它兜底（兜底是租约自己的超时）
+pub(crate) fn action_watch_stop(s: &mut TcpStream) -> std::io::Result<()> {
+    let body = match write_request_to(CAM_REQ, &format!("ts={} cmd=stop", now_ms())) {
+        Ok(()) => render_action("■ 停了", "已经让它别看了。", 2),
+        Err(e) => render_action(
+            "⚠️ 请求没发出去",
+            &format!("写不了 <code>{CAM_REQ}</code>：{}", html_escape(&e.to_string())),
+            8,
+        ),
+    };
+    respond(s, 200, "text/html; charset=utf-8", &body)
+}
+
 pub(crate) fn action_cam(s: &mut TcpStream) -> std::io::Result<()> {
     let body = match write_request_to(CAM_REQ, &format!("ts={} cmd=snap", now_ms())) {
         Ok(()) => render_action(

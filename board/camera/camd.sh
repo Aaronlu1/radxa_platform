@@ -65,6 +65,15 @@ WATCH_DEF_S="${CAM_WATCH_DEF_S:-30}"
 WATCH_DEF_FPS="${CAM_WATCH_DEF_FPS:-0.2}"   # ⭐ 默认和【网页 5 秒刷新】对齐
 WATCH_MAX_FPS="${CAM_WATCH_MAX_FPS:-1}"     # 🧪 单帧机制的天花板（~1.3 fps）
 
+# ── ⭐⭐ 「流」那条路（`mode=stream`）的旋钮 ───────────────────────────────
+FRAME_BYTES=$(( W * H * 3 / 2 ))            # NV12 = W×H×1.5（🧪 实测 460800 ✓）
+STREAM_FILE="${CAM_STREAM_FILE:-/run/camd/stream.raw}"   # ⚠️ 它在 /run（tmpfs）⇒ 占的是 RAM
+STREAM_CHUNK="${CAM_STREAM_CHUNK:-10}"      # 每段流几帧（⭐ 越大越快、但每段占的 RAM 也越大）
+STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
+# ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
+#    （🧪 2026-12-08 就这么崩过一次：加了 stream_chunk 却没初始化它用的这两个）
+STREAM_FRAMES=0; STREAM_US=0
+
 # ── ⭐⭐ 软件 AE（自适应曝光）：一个反馈环，不是"试几档挑最好" ──────────
 #   ⚠️ 为什么不用 rkaiq：参考实现**量过** —— rkaiq 做白平衡/色彩矩阵/gamma/降噪，
 #      但**不持续做曝光**（"启动时收敛一次，不叫自动曝光；从窗户走进走廊的机器人
@@ -251,6 +260,8 @@ print("%.0f %.0f %d py%d" % (m, q / n - m * m, n, step))
 #      这一版**不需要**互斥（⛔ 表里那行要跟着改）
 WATCH_END_US=""; WATCH_GAP_US=""; WATCH_NEXT_US=""
 WATCH_FPS=""; WATCH_TOTAL_S=""; WATCH_FRAMES=0; WATCH_FAILED=0
+WATCH_MODE=""; WATCH_FIRST=1                 # ⭐ mode=stream 时：第一件事先 snap 一次（做 AE）
+# （流那段的账用 STREAM_FRAMES / STREAM_US —— 见上面配置那一段）
 
 watch_write() {   # watch_write <state> [reason]
     local state="$1" reason="$2" left="" line
@@ -261,11 +272,19 @@ watch_write() {   # watch_write <state> [reason]
     [ -n "$WATCH_FPS" ] && line="$line fps=$WATCH_FPS secs=$WATCH_TOTAL_S gap_us=$WATCH_GAP_US"
     [ -n "$left" ] && line="$line ends_in_s=$left"
     line="$line frames=$WATCH_FRAMES failed=$WATCH_FAILED"
+    # ⭐ 流那条额外报两样：**流了多少原始帧** + **有效 fps**
+    #    （⛔ 有效 fps 是**量出来的**，不是请求里那个数 —— 请求里的 fps 对流没有意义）
+    if [ "$WATCH_MODE" = stream ]; then
+        local sfps="0"
+        [ "$STREAM_US" -gt 0 ] && sfps=$(awk -v f="$STREAM_FRAMES" -v u="$STREAM_US" \
+            'BEGIN{ printf "%.1f", f / (u / 1000000) }')
+        line="$line mode=stream stream_frames=$STREAM_FRAMES stream_fps=$sfps"
+    fi
     put "$line" "$WATCH"
 }
 
-watch_start() {   # watch_start <秒> <fps>（空则用默认）
-    local secs="$1" fps="$2" req
+watch_start() {   # watch_start <秒> <fps> <mode>（mode 空/其它 = snap；stream = 流）
+    local secs="$1" fps="$2" mode="$3" req
     [ -n "$secs" ] || secs="$WATCH_DEF_S"
     [ -n "$fps" ] || fps="$WATCH_DEF_FPS"
     req="$fps"
@@ -276,10 +295,20 @@ watch_start() {   # watch_start <秒> <fps>（空则用默认）
     WATCH_GAP_US=$(awk -v f="$fps" 'BEGIN{ printf "%d", 1000000 / f }')
     WATCH_TOTAL_S="$secs"; WATCH_FPS="$fps"
     WATCH_FRAMES=0; WATCH_FAILED=0
+    STREAM_FRAMES=0; STREAM_US=0; WATCH_FIRST=1
+    WATCH_MODE=""
+    if [ "$mode" = stream ]; then
+        WATCH_MODE="stream"
+        WATCH_GAP_US=0        # ⭐ 流是**一段接一段**（没有间隔）
+    fi
     clock_now
     WATCH_END_US=$(( CLOCK_US + secs * 1000000 ))
     WATCH_NEXT_US="$CLOCK_US"        # ⭐ 立刻抓第一帧（"点了就开始"）
-    echo "租约开始：${secs} 秒 · ${fps} fps（请求里写的 $req；上限 $WATCH_MAX_FPS）"
+    if [ "$WATCH_MODE" = stream ]; then
+        echo "租约开始（**流**）：${secs} 秒 · 每段 ${STREAM_CHUNK} 帧（⭐ 能到多少看驱动给的边际）"
+    else
+        echo "租约开始：${secs} 秒 · ${fps} fps（请求里写的 $req；上限 $WATCH_MAX_FPS）"
+    fi
     watch_write watching ""
 }
 
@@ -400,6 +429,49 @@ LAST_REQ=""
 #       页面上显示成「抓帧失败：」（`error` 还是空的，看着像出了个说不清的故障）。
 #    ⭐ 开机后 `/run` 是空的、摄像头又**按需**抓帧 —— 所以"没抓过"是**常态**，
 #      它对应的状态是「未接入」（`State::Muted`），**不是「故障」**。
+# ── ⭐⭐ 流一小段（把最新那一帧抠出来）────────────────────────────────
+#
+#   ⛔ 工具的限制：`v4l2-ctl` 把 N 帧**写进一个文件** ⇒ 只能【一段一段地流】，
+#      每段结束后抠出**最后一帧**当"最新画面"（页面看到的永远是"刚刚那一帧" ✓）
+#   ⭐ 效果：管子一直开着的那段时间里，**边际**只要 0.047 s/帧（🧪 ~21.5 fps），
+#      只有"每段开头"要再付一次开关管线的钱（0.34 s）
+#   ⚠️ 那一小段文件落在 /run（tmpfs）⇒ **占的是 RAM**（N=10 ⇒ 4.6 MB，用完就删 ✓）
+stream_chunk() {   # 成功/失败看 SNAP_OK
+    local t0 n bytes
+    SNAP_OK=0
+    clock_now; t0="$CLOCK_US"
+    status "state=capturing mode=stream"
+    if ! timeout "$STREAM_TIMEOUT" v4l2-ctl -d "$DEV" \
+            --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
+            --stream-mmap --stream-count="$STREAM_CHUNK" --stream-to="$STREAM_FILE.tmp" 2>/dev/null; then
+        rm -f "$STREAM_FILE.tmp"
+        status "state=idle ok=0 error=stream-failed"
+        return
+    fi
+    bytes=$(stat -c %s "$STREAM_FILE.tmp" 2>/dev/null || echo 0)
+    n=$(( bytes / FRAME_BYTES ))
+    if [ "$n" -lt 1 ]; then
+        # ⚠️ 一个整帧都没凑出来 ⇒ **不写电平/均值**，如实说（同"没采到样本"那条纪律）
+        rm -f "$STREAM_FILE.tmp"
+        status "state=idle ok=0 error=stream-empty bytes=$bytes"
+        return
+    fi
+    if ! tail -c "$FRAME_BYTES" "$STREAM_FILE.tmp" > "$OUT.tmp" 2>/dev/null; then
+        rm -f "$STREAM_FILE.tmp" "$OUT.tmp"
+        status "state=idle ok=0 error=stream-splice-failed"
+        return
+    fi
+    mv "$OUT.tmp" "$OUT"
+    rm -f "$STREAM_FILE.tmp"
+    read -r mean var scan_n scan_way < <(scan_y "$OUT")
+    clock_now
+    STREAM_FRAMES=$((STREAM_FRAMES + n))
+    STREAM_US=$((STREAM_US + CLOCK_US - t0))
+    bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
+    SNAP_OK=1
+    status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( CLOCK_US - t0 ))"
+}
+
 # ⭐ 启动时先写一次「还没抓过帧」—— ⚠️⚠️ **这一行不能少**：
 #    🧪 2026-12-08 我在重写主循环时**把它一起替换掉了** ⇒ 一重启就没有 `status.txt`，
 #    面板看不到"未接入"、判据还会报 ❌（⭐ 是"重写循环顺手带走一行"这类错）
@@ -430,7 +502,7 @@ while :; do
         LAST_REQ="$cur"
         case "$(req_get cmd)" in
         watch)
-            watch_start "$(req_get secs)" "$(req_get fps)"
+            watch_start "$(req_get secs)" "$(req_get fps)" "$(req_get mode)"
             ;;
         stop)
             if [ -n "$WATCH_END_US" ]; then watch_stop manual
@@ -454,7 +526,14 @@ while :; do
             watch_stop timeout
         elif [ "$CLOCK_US" -ge "$WATCH_NEXT_US" ]; then
             CYCLE_SNAP=1
-            snap
+            if [ "$WATCH_MODE" = stream ] && [ "$WATCH_FIRST" = 0 ]; then
+                stream_chunk
+            else
+                # ⚠️ 流的**第一件事**是普通 snap 一次 —— 那是为了把 AE 收敛好
+                #    （后面流出来的帧才不会全黑/过曝）
+                snap
+                WATCH_FIRST=0
+            fi
             if [ "$SNAP_OK" = 1 ]; then WATCH_FRAMES=$((WATCH_FRAMES + 1))
             else WATCH_FAILED=$((WATCH_FAILED + 1)); fi
             clock_now

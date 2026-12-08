@@ -47,6 +47,9 @@ pub(crate) const REC_SECS: u32 = 5;
 /// 摄像头：camd 抓的那一帧（原始 NV12）+ 一行状态。见 board/camera/camd.sh。
 pub(crate) const CAM_FRAME: &str = "/run/camd/frame.nv12";
 pub(crate) const CAM_STATUS_FILE: &str = "/run/camd/status.txt";
+/// ⭐ 「盯着看（租约）」的状态（camd 写的）—— ⚠️ **不是** CAM_STATUS_FILE：
+///    那个是"**最近一次抓帧**"的寄存器，租约是**另一件事**（D-039）
+pub(crate) const CAM_WATCH_FILE: &str = "/run/camd/watch.txt";
 /// 和 webd 的请求文件同一个目录（webd 只写自己家）—— 见 AUDIO_REQ 的注释。
 pub(crate) const CAM_REQ: &str = "/run/webd/cam-req";
 

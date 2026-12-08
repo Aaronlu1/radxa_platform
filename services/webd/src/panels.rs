@@ -643,6 +643,55 @@ pub(crate) fn nv12_y_to_bmp(y: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// ⭐ 「盯着看（租约）」的状态（camd 写的 `/run/camd/watch.txt` 一行）。
+///
+/// ⚠️ `ends_in_s` 是 **Option**：不在租约里时那一段**缺席** ——
+///    ⛔ 别拿 0 当"没有"（0 是"正好到点"，两件事）· ⭐ 而且**负数要认得**
+///    （"已过期 3 秒"是事实，判据正是靠它抓"该停没停"）
+#[derive(Default)]
+pub(crate) struct WatchStatus {
+    pub(crate) ts_ms: i64,
+    pub(crate) state: String,   // watching / idle
+    pub(crate) reason: String,  // never / timeout / manual
+    pub(crate) fps: f64,
+    pub(crate) secs: u64,
+    pub(crate) frames: u64,
+    pub(crate) failed: u64,
+    pub(crate) ends_in_s: Option<i64>,
+    pub(crate) mode: String,    // 空 = snap（默认）· stream
+}
+
+pub(crate) fn watch_parse(line: &str) -> Option<WatchStatus> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut w = WatchStatus::default();
+    for tok in line.split_whitespace() {
+        let (k, v) = match tok.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "ts" => w.ts_ms = v.parse().unwrap_or(0),
+            "state" => w.state = v.to_string(),
+            "reason" => w.reason = v.to_string(),
+            "fps" => w.fps = v.parse().unwrap_or(0.0),
+            "secs" => w.secs = v.parse().unwrap_or(0),
+            "frames" => w.frames = v.parse().unwrap_or(0),
+            "failed" => w.failed = v.parse().unwrap_or(0),
+            // ⚠️ 用 i64（认得负号）—— u64 会把 -3 读成解析失败 ⇒ 变成 None ⇒ 谎报"没在跑"
+            "ends_in_s" => w.ends_in_s = v.parse().ok(),
+            "mode" => w.mode = v.to_string(),
+            _ => {}
+        }
+    }
+    if w.state.is_empty() {
+        return None;
+    }
+    Some(w)
+}
+
 /// 摄像头状态（camd 写的一行）。
 #[derive(Default)]
 pub(crate) struct CamStatus {

@@ -58,6 +58,13 @@ FLAT_VAR="${CAM_FLAT_VAR:-25}"
 #    而时间从 **0.37 s** 掉到 **0.079 s** ⇒ ⛔ 别为了"更准"把它改成 1（那是白花钱）
 SCAN_ROW_STEP="${CAM_SCAN_ROW_STEP:-8}"
 
+# ── ⭐⭐ 「盯着看」（租约）的旋钮 ────────────────────────────────────────
+WATCH="${CAM_WATCH:-/run/camd/watch.txt}"
+WATCH_MAX_S="${CAM_WATCH_MAX_S:-600}"       # 再长也不给（⛔ 防忘记关）
+WATCH_DEF_S="${CAM_WATCH_DEF_S:-30}"
+WATCH_DEF_FPS="${CAM_WATCH_DEF_FPS:-0.2}"   # ⭐ 默认和【网页 5 秒刷新】对齐
+WATCH_MAX_FPS="${CAM_WATCH_MAX_FPS:-1}"     # 🧪 单帧机制的天花板（~1.3 fps）
+
 # ── ⭐⭐ 软件 AE（自适应曝光）：一个反馈环，不是"试几档挑最好" ──────────
 #   ⚠️ 为什么不用 rkaiq：参考实现**量过** —— rkaiq 做白平衡/色彩矩阵/gamma/降噪，
 #      但**不持续做曝光**（"启动时收敛一次，不叫自动曝光；从窗户走进走廊的机器人
@@ -77,6 +84,13 @@ GAIN_MAX="${CAM_GAIN_MAX:-30000}"
 put()    { printf '%s\n' "$1" > "$2.tmp" && mv "$2.tmp" "$2"; }
 status() { put "ts=$(date +%s%3N) $1" "$STATUS"; }
 req_ts() { sed -n 's/^ts=\([0-9]*\).*/\1/p' "$REQ" 2>/dev/null | head -1; }
+
+# ⭐ 读请求文件里的【某一个键】的值（同 audiod 那份的写法）——
+#    ⚠️⚠️ 原来 camd **只有 req_ts**（它以前只需要读 ts + 一个写死的 cmd=snap）；
+#    2026-12-08 加租约（要读 `secs` / `fps`）才需要它。
+#    🧪 教训：**把一份写法抄进另一个脚本时，先数清它依赖了哪些函数** ——
+#      我第一版直接用了 `req_get`，而 camd 里没有 ⇒ 它返回空 ⇒ 租约请求被当成"抓一帧" ✗
+req_get() { tr ' ' '\n' < "$REQ" 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 
 # ── ⭐⭐ 「这个环的账」：时序 / 低功耗那一栏 ─────────────────────────
 #
@@ -220,8 +234,65 @@ print("%.0f %.0f %d py%d" % (m, q / n - m * m, n, step))
                      m = s / n; printf "%.0f %.0f %d od", m, q / n - m * m, n }'
 }
 
+# ── ⭐⭐ 「盯着看」（租约）：按一个【有期限】的节奏连拍 ──────────────────
+#
+#   ⭐ 为什么是"租约"而不是"常开"：人要看的时候才开、**到点自己关** ——
+#      正是用户那两条准则的落点：
+#        · **事件优先**：有人要（请求）才开始，⛔ 不是常开
+#        · **超时兜底**：**一定自停**（⛔ 防忘记关 —— 同 trace 那条 DEFAULT_TIMEOUT_MS）
+#   ⭐ 频率**由消费方在请求里说**（`cmd=watch secs=… fps=…`）—— ⛔ camd 不写死一个常数；
+#      上限钳在 **1 fps**（🧪 单帧机制的天花板 ~1.3 fps：每帧都要开关一次管线 0.34 s）
+#   ⚠️ 默认 **0.2 fps（5 秒一帧）** —— 和**网页那条 5 秒刷新**对齐（⛔ 拍得再快也没人看，
+#      除非页面也提速 ⇒ 那时在请求里把 fps 提上去）
+#
+#   ⚠️ 这一版是【单帧】连拍（每帧照旧开关一次管线）⇒ **"设备被占住"这事不存在**：
+#      「抓一张」（`cmd=snap`）和租约**不冲突** ✓（每帧都是原子的一次抓）
+#      ⭐ 表里那条"互斥"是给**流**那条路径预备的（流才会把管线一直占着）——
+#      这一版**不需要**互斥（⛔ 表里那行要跟着改）
+WATCH_END_US=""; WATCH_GAP_US=""; WATCH_NEXT_US=""
+WATCH_FPS=""; WATCH_TOTAL_S=""; WATCH_FRAMES=0; WATCH_FAILED=0
+
+watch_write() {   # watch_write <state> [reason]
+    local state="$1" reason="$2" left="" line
+    clock_now
+    if [ -n "$WATCH_END_US" ]; then left=$(( (WATCH_END_US - CLOCK_US) / 1000000 )); fi
+    line="ts=$(date +%s%3N) state=$state"
+    [ -n "$reason" ] && line="$line reason=$reason"
+    [ -n "$WATCH_FPS" ] && line="$line fps=$WATCH_FPS secs=$WATCH_TOTAL_S gap_us=$WATCH_GAP_US"
+    [ -n "$left" ] && line="$line ends_in_s=$left"
+    line="$line frames=$WATCH_FRAMES failed=$WATCH_FAILED"
+    put "$line" "$WATCH"
+}
+
+watch_start() {   # watch_start <秒> <fps>（空则用默认）
+    local secs="$1" fps="$2" req
+    [ -n "$secs" ] || secs="$WATCH_DEF_S"
+    [ -n "$fps" ] || fps="$WATCH_DEF_FPS"
+    req="$fps"
+    secs=$(awk -v s="$secs" -v d="$WATCH_DEF_S" -v m="$WATCH_MAX_S" \
+        'BEGIN{ if (s+0 <= 0) s=d; if (s > m) s=m; printf "%d", s }')
+    fps=$(awk -v f="$fps" -v d="$WATCH_DEF_FPS" -v m="$WATCH_MAX_FPS" \
+        'BEGIN{ if (f+0 <= 0) f=d; if (f > m) f=m; printf "%.3f", f }')
+    WATCH_GAP_US=$(awk -v f="$fps" 'BEGIN{ printf "%d", 1000000 / f }')
+    WATCH_TOTAL_S="$secs"; WATCH_FPS="$fps"
+    WATCH_FRAMES=0; WATCH_FAILED=0
+    clock_now
+    WATCH_END_US=$(( CLOCK_US + secs * 1000000 ))
+    WATCH_NEXT_US="$CLOCK_US"        # ⭐ 立刻抓第一帧（"点了就开始"）
+    echo "租约开始：${secs} 秒 · ${fps} fps（请求里写的 $req；上限 $WATCH_MAX_FPS）"
+    watch_write watching ""
+}
+
+watch_stop() {   # watch_stop <原因>（timeout = 自停 · manual = 人按停）
+    local reason="$1"
+    WATCH_END_US=""; WATCH_NEXT_US=""
+    watch_write idle "$reason"
+    echo "租约结束（$reason）：这一程抓了 $WATCH_FRAMES 帧（失败 $WATCH_FAILED）"
+}
+
 snap() {
     local snap_t0
+    SNAP_OK=0          # ⭐ 给调用方看的（租约要数"成了几帧、废了几帧"）
     clock_now; snap_t0="$CLOCK_US"   # ⭐ 这一帧从这一刻算起（下面写进 status.txt 的 snap_us）
     status "state=capturing"
 
@@ -315,6 +386,7 @@ snap() {
     done
 
     mv "$OUT.tmp" "$OUT"
+    SNAP_OK=1          # ⭐ 到这儿才算成了（失败那几条出口留着 0）
     bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
     status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way$(snap_span "$snap_t0")"
 }
@@ -332,6 +404,9 @@ LAST_REQ=""
 #    🧪 2026-12-08 我在重写主循环时**把它一起替换掉了** ⇒ 一重启就没有 `status.txt`，
 #    面板看不到"未接入"、判据还会报 ❌（⭐ 是"重写循环顺手带走一行"这类错）
 status "state=never ok=0 note=还没抓过帧"
+# ⭐ 租约那个文件也**启动就写一行**（⛔ 别让它"没有"）—— 读者才分得清
+#    "**还没跑过租约**"和"**文件怎么没了**"（🧪 上一轮就是栽在"文件没了"上）
+watch_write idle never
 
 # ⭐⭐ 主循环 —— ⛔ **不是照 audiod 每圈都写**：这里**每圈只把账算在内存里**，
 #    每 LOOP_EVERY 圈（默认 30 ≈ 15 秒）才落一次盘（三个理由见上面「这个环的账」那段）。
@@ -348,15 +423,45 @@ while :; do
     CYCLE_N=$((CYCLE_N + 1))
     if [ -n "$PERIOD_US" ] && [ $((CYCLE_N % LOOP_EVERY)) -eq 0 ]; then write_loop; fi
 
-    # ── 这一圈要干的活：看一眼请求文件（⭐ 这一眼就是那个 6.7% 的来源）──
+    # ── 这一圈要干的活 ①：看一眼请求文件（⭐ 这一眼就是待机那 ~4% 的来源）──
+    CYCLE_SNAP=0
     cur="$(req_ts)"
     if [ -n "$cur" ] && [ "$cur" != "$LAST_REQ" ]; then
         LAST_REQ="$cur"
-        echo "收到请求：抓一帧（请求号 $cur）"
-        CYCLE_SNAP=1
-        snap
-    else
-        CYCLE_SNAP=0
+        case "$(req_get cmd)" in
+        watch)
+            watch_start "$(req_get secs)" "$(req_get fps)"
+            ;;
+        stop)
+            if [ -n "$WATCH_END_US" ]; then watch_stop manual
+            else echo "收到停止，但没在租约里（请求号 $cur）"; fi
+            ;;
+        *)
+            echo "收到请求：抓一帧（请求号 $cur）"
+            CYCLE_SNAP=1
+            snap
+            ;;
+        esac
+    fi
+
+    # ── 这一圈要干的活 ②：租约（盯着看）—— 到点了抓一帧；**到期就自己停** ──
+    #    ⭐ 超时兜底：到点自停（⛔ 防忘记关）；⛔ 不靠"人记得关"
+    #    ⚠️ 排下一帧用**【上一帧的应到时刻 + 间隔】**（不漂）：
+    #       如果那一帧本来就抓得慢、已经过点了，就**重新对齐**（⛔ 不追赶、不补拍）
+    if [ -n "$WATCH_END_US" ]; then
+        clock_now
+        if [ "$CLOCK_US" -ge "$WATCH_END_US" ]; then
+            watch_stop timeout
+        elif [ "$CLOCK_US" -ge "$WATCH_NEXT_US" ]; then
+            CYCLE_SNAP=1
+            snap
+            if [ "$SNAP_OK" = 1 ]; then WATCH_FRAMES=$((WATCH_FRAMES + 1))
+            else WATCH_FAILED=$((WATCH_FAILED + 1)); fi
+            clock_now
+            WATCH_NEXT_US=$(( WATCH_NEXT_US + WATCH_GAP_US ))
+            [ "$WATCH_NEXT_US" -lt "$CLOCK_US" ] && WATCH_NEXT_US=$(( CLOCK_US + WATCH_GAP_US ))
+            watch_write watching ""
+        fi
     fi
 
     # ── 睡的这段**直接量**（⛔ 不拿 $SLEEP 去填：设 0.5 秒、实际可能 0.51）──

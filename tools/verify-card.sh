@@ -390,6 +390,46 @@ if svc_on camd; then
             fi
         fi
     fi
+    # ── ⭐ 「盯着看（租约）」这条路径（D-037 第一批）：文件在不在 · 会不会自停 · 帧数对不对 ──
+    #   ⭐ 这条路径的两条准则：**事件优先**（有人要才开始）+ **超时兜底**（一定自停）
+    #   ⛔ 判的**不是**"服务 active"，是**这一程真的按节奏抓了、而且到点自己停了** ✓
+    wf=/run/camd/watch.txt
+    ws=$(head -1 "$wf" 2>/dev/null)
+    wfps=$(printf '%s\n' "$ws" | sed -n 's/.*fps=\([0-9.]*\).*/\1/p')
+    wsecs=$(printf '%s\n' "$ws" | sed -n 's/.*secs=\([0-9]*\).*/\1/p')
+    wframes=$(printf '%s\n' "$ws" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+    wleft=$(printf '%s\n' "$ws" | sed -n 's/.*ends_in_s=\([-0-9]*\).*/\1/p')
+    wreason=$(printf '%s\n' "$ws" | sed -n 's/.*reason=\([a-z]*\).*/\1/p')
+    case "$ws" in
+        "")        warn "摄像头盯着看(租约)" "没有 /run/camd/watch.txt（这条路径没被跑过）⇒ **这一条没测**" ;;
+        *reason=never*) warn "摄像头盯着看(租约)" "还没跑过租约 ⇒ **这一条没测**" ;;
+        *state=watching*)
+            # ⭐ **该停没停**：租约是有期限的，`ends_in_s` 明显过了点还在 watching ⇒ ❌
+            #    （⚠️ 留 5 秒余量：判据可能正巧在到期那一刻读）
+            # ⚠️⚠️ 两道都要有（🧪 我给自己找的坏版本就是第 1 道溜过去的那种）：
+            #   ① **"还剩"不可能大于"总时长"** —— 🧪 坏版本把期限设成"永不"（天文数），
+            #      于是它永远在 watching，而 `ends_in_s` 是个巨大的**正数** ⇒ 只看"过期"是抓不到的 ✗
+            #   ② 明显过了点还在 watching
+            if [ -n "$wleft" ] && [ -n "$wsecs" ] && [ "$wleft" -gt "$wsecs" ]; then
+                no "摄像头盯着看(租约)" "⛔ **期限不对**：ends_in_s=${wleft} > secs=${wsecs} —— 还剩比总时长还长，等于**不会自停**"
+            elif [ -n "$wleft" ] && [ "$wleft" -lt -5 ]; then
+                no "摄像头盯着看(租约)" "⛔ **该自停没自停**：还在 watching，而 ends_in_s=${wleft}（已过期 ${wleft} 秒）"
+            else
+                ok "摄像头盯着看(租约)" "租约在跑：fps=${wfps} · 已抓 ${wframes} 帧 · 还剩 ${wleft} 秒（⭐ 到点会自停）"
+            fi
+            ;;
+        *reason=timeout*)
+            # ⭐ 数帧：期望 ≈ secs × fps（⚠️ 只有"超时自停"才数 —— 人按停本来就该早停）
+            wexp=$(awk -v s="$wsecs" -v f="$wfps" 'BEGIN{ printf "%d", s * f }')
+            if [ -n "$wexp" ] && [ "$wexp" -gt 0 ] && [ "$wframes" -lt $(( wexp * 7 / 10 )) ]; then
+                no "摄像头盯着看(租约)" "自停了，但**抓得太少**：抓了 ${wframes} 帧，期望约 ${wexp}（$(( wexp * 7 / 10 )) 是下限）"
+            else
+                ok "摄像头盯着看(租约)" "⭐ **到点自停了**：${wsecs} 秒 · ${wfps} fps · 抓了 ${wframes} 帧（期望约 ${wexp}）"
+            fi
+            ;;
+        *reason=manual*) ok "摄像头盯着看(租约)" "人按停过（抓了 ${wframes} 帧）—— ⚠️ 早停是**对的**，所以不数帧" ;;
+        *)               kv "摄像头盯着看(租约)" "$ws" ;;
+    esac
 else
     note "摄像头：**本场景没装 camd** —— 跳过"
 fi

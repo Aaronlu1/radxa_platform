@@ -278,7 +278,10 @@ pub(crate) fn panel_camera() -> Panel {
             Action { label: "■ 停止看".into(), href: "/watch-stop".into(), on: watching, nav: false },
         ],
         body,
-        note: Some("软件 AE 目标亮度 90；出图另做对比度拉伸（暗场景兜底）".into()),
+        // ⚠️ 面板 note 有**硬规矩**（`页面文案不许写成说明书` 那条测试盯着）：
+        //    **≤48 字、不许换行** —— 解释一律进 docs/ ✓
+        // ⭐ 所以"这张图 5 秒一换、要看流去点那个按钮"只能**挤成一行** ✓
+        note: Some("软件 AE 目标亮度 90；这张图 5 秒一换，要看流点「🎬」".into()),
     }
 }
 

@@ -95,7 +95,7 @@ JPG_SCALE="${CAM_JPG_SCALE:-2}"       # 2 ⇒ 320×240（够看 + 便宜 ✓）
 JPG_QUALITY="${CAM_JPG_QUALITY:-75}"
 # ⭐ 「人看」那条在跑时，环的节拍可以**收紧**（不然 2 Hz 的流看着一顿一顿 ✓）
 #   ⚠️ 代价要算清：收得多紧，**环自己的开销（~18 ms/拍）+ 每帧编码（~12–48 ms）**就乘几倍 ✓
-LIVE_HZ="${CAM_LIVE_HZ:-4}"
+LIVE_HZ="${CAM_LIVE_HZ:-6}"
 JPG_BYTES=""; JPG_US=""       # 最近一次编码的账（⛔ 取不到就留空）
 STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
 # ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
@@ -693,8 +693,14 @@ while :; do
                         WATCH_FRAMES=$((WATCH_FRAMES + 1))
                         STREAM_TICK=$((STREAM_TICK + 1))
                         jpeg_publish          # ⭐ 「人看」那条的成品（每拍一张 ✓）
-                        # ⚠️ 扫描不每拍做（每拍 = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
+                        # ⚠️⚠️ 这两样是**每一拍都要付的钱**，而它们**没人看那么勤** ⇒ 摊开做：
+                        #    🧪 量出来的账：周期 = 工作 125 ms + 睡 250 ms ⇒ 只有 2.6 张/秒 ✗
+                        #    ① 状态文件（一次 put ≈ 16 ms）⇒ 每 4 张写一次（页面 5 秒才刷 ✓）
+                        #    ② 亮度扫描（79 ms）⇒ 每 16 拍（~4 秒）一次 ✓
                         if [ $((STREAM_TICK % 4)) -eq 0 ]; then
+                            watch_write watching ""
+                        fi
+                        if [ $((STREAM_TICK % 16)) -eq 0 ]; then
                             read -r mean var scan_n scan_way < <(scan_y "$OUT")
                             status "state=idle ok=1 cam_mode=$MODE mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}${JPG_BYTES:+ jpg_bytes=$JPG_BYTES}${JPG_US:+ jpg_us=$JPG_US}"
                         fi
@@ -716,7 +722,8 @@ while :; do
                 WATCH_NEXT_US=$(( WATCH_NEXT_US + WATCH_GAP_US ))
                 [ "$WATCH_NEXT_US" -lt "$CLOCK_US" ] && WATCH_NEXT_US=$(( CLOCK_US + WATCH_GAP_US ))
             fi
-            watch_write watching ""
+            # ⚠️ 流模式下**不在这儿写**（它每 4 张自己写一次 ✓）—— 那一次 put ≈ 16 ms ✗
+            [ "$WATCH_MODE" = stream ] || watch_write watching ""
         fi
     fi
 

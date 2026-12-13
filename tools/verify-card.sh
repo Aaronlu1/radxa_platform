@@ -379,6 +379,28 @@ if svc_on camd; then
         fi
     fi
 
+    # ── ⭐ 摄像头【模式】（0.3）：**这台相机现在归谁用** · 降级顺序写着没有 ──────
+    #   ⭐ 模式 ∈ {human, algo, both}；⚠️ **降级顺序**是**策略**（不够用时先舍哪条）
+    #      —— ⛔ 策略不能空着：空着就等于"到时候随便舍" ✗
+    mf=/run/camd/mode.txt
+    ms=$(head -1 "$mf" 2>/dev/null)
+    if [ -z "$ms" ]; then
+        warn "摄像头模式" "没有 mode.txt（这版没带？）⇒ **这一条没测**"
+    else
+        mmode=$(printf '%s\n' "$ms" | sed -n 's/.* mode=\([a-z]*\).*/\1/p')
+        mdeg=$(printf '%s\n' "$ms" | sed -n 's/.* degrade=\([a-z,]*\).*/\1/p')
+        msrc=$(printf '%s\n' "$ms" | sed -n 's/.* source=\([a-z]*\).*/\1/p')
+        case "$mmode" in
+            human|algo|both)
+                case "$mdeg" in
+                    human,algo|algo,human)
+                        ok "摄像头模式" "模式=${mmode}（谁定的：${msrc}）· 降级顺序=${mdeg}（⭐ 不够用时先舍哪个）" ;;
+                    *) no "摄像头模式" "⛔ **降级顺序没写/不认识**：${mdeg:-（空）} —— 它是策略，⛔ 不能空着" ;;
+                esac ;;
+            *) no "摄像头模式" "⛔ 模式不认识：${mmode:-（空）}（只认 human / algo / both）" ;;
+        esac
+    fi
+
     # ── ⭐ 摄像头【待机】那一栏：这个环的账 ─────────────────────────────
     #   ⭐ 判的是什么：低功耗那条准则在模块层的落点。camd 是**按需**守护 ⇒
     #      它 99% 的时间**没人用它** ⇒ **待机时烧多少**才是这个模块的主要账

@@ -75,6 +75,14 @@ STREAM_RAM_MAX_MB="${CAM_STREAM_RAM_MAX_MB:-32}"   # ⭐ **硬顶**：一段最�
 #    ⚠️ 是**单调时基**（和 /proc/uptime 同一把尺子 ✓）· ⚠️ ts-src-eof = 帧**结束**的时刻
 TS_FILE="${CAM_TS_FILE:-/run/camd/v4l2-verbose.txt}"
 FRAME_TS_US=""       # 最近发布那一帧的时间戳（µs，单调）—— ⛔ 取不到就留空
+
+# ── ⭐⭐ 模式（0.3）：**这台相机现在归谁用** ────────────────────────────
+MODE_FILE="${CAM_MODE_FILE:-/run/camd/mode.txt}"
+MODE="${CAM_MODE:-both}"                    # 代码默认 ✓（配置能覆盖 ⇒ D-023 那三层）
+# ⚠️ **降级顺序**：不够用时**先舍哪条**（⭐ 这是【策略】，不是实现细节）
+#    默认 human,algo = 先舍「人看」、保「算法」（算法那条喂决策 ⇒ 更安全相关）
+#    ⛔ 但这是**用户的事**：改它只改这一处，而且它写进状态、被判据盯着 ✓
+DEGRADE_ORDER="${CAM_DEGRADE_ORDER:-human,algo}"
 STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
 # ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
 #    （🧪 2026-12-08 就这么崩过一次：加了 stream_chunk 却没初始化它用的这两个）
@@ -272,6 +280,12 @@ WATCH_END_US=""; WATCH_GAP_US=""; WATCH_NEXT_US=""
 WATCH_FPS=""; WATCH_TOTAL_S=""; WATCH_FRAMES=0; WATCH_FAILED=0
 WATCH_MODE=""; WATCH_FIRST=1                 # ⭐ mode=stream 时：第一件事先 snap 一次（做 AE）
 # （流那段的账用 STREAM_FRAMES / STREAM_US —— 见上面配置那一段）
+
+# ⭐ 模式的"配置寄存器"：启动写一行、`cmd=mode` 改它
+#    ⚠️ `source=` 记的是**谁定的**（default=配置 / req=请求）—— 切换要**有记录** ✓
+mode_write() {   # mode_write <default|req>
+    put "ts=$(date +%s%3N) mode=$MODE source=$1 degrade=$DEGRADE_ORDER" "$MODE_FILE"
+}
 
 watch_write() {   # watch_write <state> [reason]
     local state="$1" reason="$2" left="" line
@@ -541,7 +555,7 @@ stream_finish_chunk() {   # 收一段的账 —— ⚠️ 只在它【已经退�
         bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
         FRAME_TS_US=""
         if _ts=$(frame_ts_of "$TS_FILE" "$n"); then FRAME_TS_US="$_ts"; fi
-        status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
+        status "state=idle ok=1 cam_mode=$MODE stream=1 w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
     else
         status "state=idle ok=0 error=stream-empty"
         WATCH_FAILED=$((WATCH_FAILED + 1))
@@ -556,6 +570,7 @@ status "state=never ok=0 note=还没抓过帧"
 # ⭐ 租约那个文件也**启动就写一行**（⛔ 别让它"没有"）—— 读者才分得清
 #    "**还没跑过租约**"和"**文件怎么没了**"（🧪 上一轮就是栽在"文件没了"上）
 watch_write idle never
+mode_write default
 
 # ⚠️ 兜底：脚本一退出就把后台那支流收掉（systemd 也会杀整个 cgroup，但⛔ 别指望它）
 trap 'stream_kill' EXIT
@@ -582,7 +597,30 @@ while :; do
         LAST_REQ="$cur"
         case "$(req_get cmd)" in
         watch)
-            watch_start "$(req_get secs)" "$(req_get fps)" "$(req_get mode)"
+            # ⚠️ **algo 模式下拒收** —— 这台相机现在归算法用 ⇒ 人那条先不开
+            #    （⛔ 这不是走过场：模式得**真的**管住点东西 ✓）
+            if [ "$MODE" = algo ]; then
+                echo "⛔ 现在是 algo 模式（相机归算法用）—— 「盯着看」先不开；要看得切回 human/both"
+            else
+                watch_start "$(req_get secs)" "$(req_get fps)" "$(req_get mode)"
+            fi
+            ;;
+        mode)
+            # ⚠️ 用 `value=` 这个键（⛔ 别复用 `mode=` —— 会和 watch 的 mode= 撞车 ✗）
+            _m="$(req_get value)"
+            case "$_m" in
+                human|algo|both)
+                    MODE="$_m"
+                    echo "模式切到：$_m（降级顺序仍按 $DEGRADE_ORDER）"
+                    # ⚠️ 切到 algo ⇒ **正在跑的人看那条要停**（⛔ 不然模式是句空话）
+                    if [ "$MODE" = algo ] && [ -n "$WATCH_END_US" ]; then
+                        echo "⚠️ 切到 algo：把在跑的租约停掉（人看那条不归它了）"
+                        watch_stop manual
+                    fi
+                    mode_write req
+                    ;;
+                *) echo "⛔ 模式不认识：${_m:-（空）}（只认 human / algo / both）" ;;
+            esac
             ;;
         stop)
             if [ -n "$WATCH_END_US" ]; then watch_stop manual

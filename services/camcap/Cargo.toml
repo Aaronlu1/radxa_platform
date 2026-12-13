@@ -1,0 +1,10 @@
+[package]
+name = "camcap"
+version = "0.1.0"
+edition = "2021"
+description = "从 stdin 读 NV12 帧流，在一个进程里出「最新 raw 帧 + 灰度 JPEG + 状态」"
+
+# ⭐ 只依赖 core（JPEG 编码器在 core::jpeg ✓ 纯逻辑）
+#    ⛔ 不碰设备、不碰平台 —— 设备那头由上游的 v4l2-ctl 拿着（这样它能在宿主机上测 ✓）
+[dependencies]
+robot-core = { path = "../../core" }

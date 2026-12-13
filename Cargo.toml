@@ -27,6 +27,7 @@ members = [
     "services/webd",        # 网页控制台
     "services/pm-probe",    # ⭐ 电源管理实验台（睡眠态 / 调频；给 PPK 量功耗）
     "services/camjpeg",
+    "services/camcap",
 ]
 
 # ⚠️ 产物统一落在**根目录的 `target/`**（各成员不再有各自的 target/）——

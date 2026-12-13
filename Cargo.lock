@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "camcap"
+version = "0.1.0"
+dependencies = [
+ "robot-core",
+]
+
+[[package]]
 name = "camjpeg"
 version = "0.1.0"
 dependencies = [

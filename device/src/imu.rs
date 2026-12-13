@@ -16,7 +16,11 @@ use robot_core::ImuReading;
 ///    （那会让下游收到「明明姿势未知却报直立」这种**最坏的谎**）。
 pub fn imu_line(ts_ms: u128, id: u8, r: Option<&ImuReading>) -> String {
     let Some(r) = r else {
-        return format!("ts={ts_ms} ok=0 id={id} error=no-answer");
+        // ⭐ 连"没读到"这一行也带单调戳 —— 它记的是**这次尝试**的时刻 ✓
+        return format!(
+            "ts={ts_ms} ok=0 id={id} error=no-answer mono_us={}",
+            crate::clock::mono_us()
+        );
     };
     let g = r.gyro;
     let mut line = format!(
@@ -36,6 +40,9 @@ pub fn imu_line(ts_ms: u128, id: u8, r: Option<&ImuReading>) -> String {
         " gxb={:.4} gyb={:.4} gzb={:.4}",
         r.gravity[0], r.gravity[1], r.gravity[2]
     ));
+    // ⭐ **单调戳（开机以来的 µs）**：给**跨进程对齐**用（帧 ↔ IMU ↔ 舵机）
+    //    ⛔ 不是给人看"多久以前"的 —— 那个是 `ts=`（墙钟）✓ 两件事别混（见 clock.rs）
+    line.push_str(&format!(" mono_us={}", crate::clock::mono_us()));
     line
 }
 
@@ -133,13 +140,18 @@ mod tests {
     fn 那一行的格式() {
         // 没读到 → 如实说没读到（不是编一行 0）
         let l = imu_line(1796115981368, 200, None);
-        assert_eq!(l, "ts=1796115981368 ok=0 id=200 error=no-answer");
+        // ⚠️ 不硬比整行：`mono_us` 是**运行时**的值 ⇒ 比"形状 + 键都在"才是契约 ✓
+        assert!(
+            l.starts_with("ts=1796115981368 ok=0 id=200 error=no-answer"),
+            "{l}"
+        );
+        assert!(l.contains("mono_us="), "每一行都要带单调戳（对齐靠它）：{l}");
 
         // 正常 → 该有的字段一个不少
         let d: [u8; 12] = [226, 255, 16, 0, 255, 255, 154, 29, 106, 24, 47, 174];
         let r = parse_imu(&d).unwrap();
         let l = imu_line(1, 200, Some(&r));
-        for k in ["ts=1", "ok=1", "id=200", "gx=", "gy=", "gz=", "quat_zero=0", "qx=", "qy=", "qz=", "qw=", "gxb=", "gyb=", "gzb="] {
+        for k in ["ts=1", "ok=1", "id=200", "gx=", "gy=", "gz=", "quat_zero=0", "qx=", "qy=", "qz=", "qw=", "gxb=", "gyb=", "gzb=", "mono_us="] {
             assert!(l.contains(k), "少了 {k}：{l}");
         }
 

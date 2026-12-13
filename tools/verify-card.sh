@@ -237,6 +237,29 @@ if svc_on robotd; then
         *缺*)  no "舵机面板" "$sum" ;;
         *)     ok "舵机面板" "$sum" ;;
     esac
+
+    # ── ⭐ IMU 时间戳（0.1b）：和摄像头那条**成对** —— 两条判的都是"**同一把单调尺子**" ──
+    #   ⚠️ 为什么这两条要紧："给算法用"那条路要**和 IMU/舵机/ToF 联动** ⇒ **时间对齐是地基**；
+    #      而墙钟会被 NTP 跳 ⇒ ⛔ 不能用（🔁 trace 那条"绝不用墙钟" · [D-042]）
+    #   ⭐ 判法同摄像头那条：**戳必须 ≤ 开机以来的秒数 + 60**（采集不可能在未来 ✓）
+    #      —— 墙钟是 17 亿秒 ⇒ 必然超标 ⇒ 一眼逮住 ✓
+    #   ⚠️ 而且 IMU **本来就该新鲜**（robotd 5 Hz 在写）⇒ 比相机（可能几小时没用）多判一道 ≤5 秒 ✓
+    mus=$(sed -n 's/.*mono_us=\([0-9]*\).*/\1/p' /run/robotd/imu.txt 2>/dev/null | head -1)
+    if [ -z "$mus" ]; then
+        warn "IMU 时间戳" "imu.txt 里没有 mono_us（这版没带？）⇒ **这一条没测**"
+    else
+        mu=$(cut -d' ' -f1 /proc/uptime)
+        if awk -v m="$mus" -v u="$mu" 'BEGIN{ exit !(m >= 0 && m/1000000 <= u + 60) }'; then
+            mage=$(awk -v m="$mus" -v u="$mu" 'BEGIN{ printf "%.2f", u - m/1000000 }')
+            if awk -v a="$mage" 'BEGIN{ exit !(a >= -1 && a <= 5) }'; then
+                ok "IMU 时间戳" "⭐ 单调时基 ✓ 且**新鲜**（${mage} 秒前）—— 和摄像头帧戳**同一把尺子** ⇒ 可对齐"
+            else
+                no "IMU 时间戳" "单调时基 ✓ 但**不新鲜**（${mage} 秒前）—— 它不是 5 Hz 在写吗？"
+            fi
+        else
+            no "IMU 时间戳" "⛔ 那个戳和系统**不是同一把单调尺子**（${mus}µs ≈ $((mus / 1000000)) 秒，而开机才 ${mu} 秒）—— 会不会是墙钟？"
+        fi
+    fi
 else
     note "机身 IMU / 舵机总线：**本场景没装 robotd** —— 跳过（⛔ 这不是故障）"
 fi

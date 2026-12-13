@@ -401,6 +401,30 @@ if svc_on camd; then
         esac
     fi
 
+    # ── ⭐ 摄像头 JPEG（「人看」那条的**成品**，1.1b）─────────────────────
+    #   ⚠️ 它是**按需产出**的：开机后没人用过相机 ⇒ 就没有这张图
+    #      ⇒ 那时判 **warn（没测）**，⛔ 不是故障（同 P5：拔掉模块要如实说"没有"）
+    jf=/run/camd/frame.jpg
+    if [ ! -s "$jf" ]; then
+        warn "摄像头 JPEG" "还没有 /run/camd/frame.jpg（开机后没人用过相机？）⇒ **这一条没测**"
+    else
+        jb=$(stat -c %s "$jf")
+        jh=$(od -An -tx1 -N2 "$jf" 2>/dev/null | tr -d ' \n')
+        je=$(tail -c 2 "$jf" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        jus=$(sed -n 's/.*jpg_us=\([0-9]*\).*/\1/p' /run/camd/status.txt 2>/dev/null | head -1)
+        if [ "$jh" = ffd8 ] && [ "$je" = ffd9 ]; then
+            if [ -n "$jus" ] && [ "$jus" -gt 100000 ]; then
+                no "摄像头 JPEG" "编码 ${jus}µs 超了 100 ms 预算 —— 软件编码不该这么慢（定点 DCT？更小的 scale？）"
+            elif [ -n "$jus" ]; then
+                ok "摄像头 JPEG" "${jb} 字节（SOI/EOI ✓）· 编码 $((jus / 1000)) ms（预算 100 ms）"
+            else
+                ok "摄像头 JPEG" "${jb} 字节（SOI/EOI ✓）—— ⚠️ 编码耗时这一栏没读到"
+            fi
+        else
+            no "摄像头 JPEG" "头尾标记不对（${jh}…${je}）—— 这**不是**一张完整 JPEG"
+        fi
+    fi
+
     # ── ⭐ 摄像头【待机】那一栏：这个环的账 ─────────────────────────────
     #   ⭐ 判的是什么：低功耗那条准则在模块层的落点。camd 是**按需**守护 ⇒
     #      它 99% 的时间**没人用它** ⇒ **待机时烧多少**才是这个模块的主要账

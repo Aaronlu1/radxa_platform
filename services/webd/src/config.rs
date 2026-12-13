@@ -50,6 +50,8 @@ pub(crate) const CAM_STATUS_FILE: &str = "/run/camd/status.txt";
 /// ⭐ 「盯着看（租约）」的状态（camd 写的）—— ⚠️ **不是** CAM_STATUS_FILE：
 ///    那个是"**最近一次抓帧**"的寄存器，租约是**另一件事**（D-039）
 pub(crate) const CAM_WATCH_FILE: &str = "/run/camd/watch.txt";
+/// ⭐ 「人看」那条的成品：camd 每拍编出来的一张**灰度 JPEG**（1.1b）
+pub(crate) const CAM_JPG: &str = "/run/camd/frame.jpg";
 /// 和 webd 的请求文件同一个目录（webd 只写自己家）—— 见 AUDIO_REQ 的注释。
 pub(crate) const CAM_REQ: &str = "/run/webd/cam-req";
 

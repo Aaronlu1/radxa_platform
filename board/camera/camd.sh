@@ -83,6 +83,20 @@ MODE="${CAM_MODE:-both}"                    # 代码默认 ✓（配置能覆盖
 #    默认 human,algo = 先舍「人看」、保「算法」（算法那条喂决策 ⇒ 更安全相关）
 #    ⛔ 但这是**用户的事**：改它只改这一处，而且它写进状态、被判据盯着 ✓
 DEGRADE_ORDER="${CAM_DEGRADE_ORDER:-human,algo}"
+
+# ── ⭐⭐ 「人看」那条路的成品：一张 JPEG（1.1b）────────────────────────
+#   ⭐ 为什么要 JPEG：🧪 现在内联的是 **BMP（没压缩）**，半分辨率灰度就 ~103 KB ✗；
+#      换成灰度 JPEG **7.2 KB**（小 14 倍 ✓，同一帧上比过 ✓）
+#   ⚠️ 编码是**软件的**（`camjpeg`，CPU）—— 🧪 320×240 大约 **12–48 ms/帧** ⇒ 这是笔要算的账 ✓
+#   ⚠️ 没有 `camjpeg` 这个可执行文件时：**什么都不产出**（⛔ 不编一个假的 ✓ 状态里也就没有那两个字段）
+JPG="${CAM_JPG:-/run/camd/frame.jpg}"
+JPG_BIN="${CAM_JPEG_BIN:-camjpeg}"
+JPG_SCALE="${CAM_JPG_SCALE:-2}"       # 2 ⇒ 320×240（够看 + 便宜 ✓）
+JPG_QUALITY="${CAM_JPG_QUALITY:-75}"
+# ⭐ 「人看」那条在跑时，环的节拍可以**收紧**（不然 2 Hz 的流看着一顿一顿 ✓）
+#   ⚠️ 代价要算清：收得多紧，**环自己的开销（~18 ms/拍）+ 每帧编码（~12–48 ms）**就乘几倍 ✓
+LIVE_HZ="${CAM_LIVE_HZ:-4}"
+JPG_BYTES=""; JPG_US=""       # 最近一次编码的账（⛔ 取不到就留空）
 STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
 # ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
 #    （🧪 2026-12-08 就这么崩过一次：加了 stream_chunk 却没初始化它用的这两个）
@@ -281,6 +295,24 @@ WATCH_FPS=""; WATCH_TOTAL_S=""; WATCH_FRAMES=0; WATCH_FAILED=0
 WATCH_MODE=""; WATCH_FIRST=1                 # ⭐ mode=stream 时：第一件事先 snap 一次（做 AE）
 # （流那段的账用 STREAM_FRAMES / STREAM_US —— 见上面配置那一段）
 
+# ⭐ 把当前那一帧编成 JPEG（给「人看」那条用）
+#   ⚠️ 先写 `.tmp` 再 `mv` ⇒ 读者永远看不到半张图 ✓（同状态文件的规矩 ✓）
+#   ⚠️ 工具不在就**什么都不做**（状态里那两个字段也就没有 ✓ —— 读者看到缺字段 = "没这回事" ✓）
+jpeg_publish() {
+    JPG_BYTES=""; JPG_US=""
+    command -v "$JPG_BIN" >/dev/null 2>&1 || return 0
+    [ -s "$OUT" ] || return 0
+    local line
+    line=$("$JPG_BIN" "$OUT" "$W" "$H" "$JPG_SCALE" "$JPG_QUALITY" "$JPG.tmp" 2>/dev/null) || {
+        rm -f "$JPG.tmp"
+        return 0
+    }
+    mv "$JPG.tmp" "$JPG"
+    JPG_BYTES=$(printf '%s\n' "$line" | sed -n 's/.*bytes=\([0-9]*\).*/\1/p')
+    JPG_US=$(printf '%s\n' "$line" | sed -n 's/.*us=\([0-9]*\).*/\1/p')
+    return 0
+}
+
 # ⭐ 模式的"配置寄存器"：启动写一行、`cmd=mode` 改它
 #    ⚠️ `source=` 记的是**谁定的**（default=配置 / req=请求）—— 切换要**有记录** ✓
 mode_write() {   # mode_write <default|req>
@@ -383,6 +415,7 @@ snap() {
         fi
         FRAME_TS_US=""
         if _ts=$(frame_ts_of "$TS_FILE" 1); then FRAME_TS_US="$_ts"; fi
+        jpeg_publish
 
         # ⭐ 亮度从【同一帧】里量 —— **不为了测光再开一次摄像头**。
         #    参考实现踩过这个坑：并行的第二个 v4l2-ctl 在驱动层抢资源，
@@ -450,7 +483,7 @@ snap() {
     mv "$OUT.tmp" "$OUT"
     SNAP_OK=1          # ⭐ 到这儿才算成了（失败那几条出口留着 0）
     bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}$(snap_span "$snap_t0")"
+    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}${JPG_BYTES:+ jpg_bytes=$JPG_BYTES}${JPG_US:+ jpg_us=$JPG_US}$(snap_span "$snap_t0")"
 }
 
 # ⭐ 启动时先把已有的请求号记下来，否则一重启就会把旧请求再执行一遍（同 audiod）
@@ -555,7 +588,8 @@ stream_finish_chunk() {   # 收一段的账 —— ⚠️ 只在它【已经退�
         bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
         FRAME_TS_US=""
         if _ts=$(frame_ts_of "$TS_FILE" "$n"); then FRAME_TS_US="$_ts"; fi
-        status "state=idle ok=1 cam_mode=$MODE stream=1 w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
+        jpeg_publish
+        status "state=idle ok=1 cam_mode=$MODE stream=1 w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}${JPG_BYTES:+ jpg_bytes=$JPG_BYTES}${JPG_US:+ jpg_us=$JPG_US}"
     else
         status "state=idle ok=0 error=stream-empty"
         WATCH_FAILED=$((WATCH_FAILED + 1))
@@ -658,10 +692,11 @@ while :; do
                     if stream_publish_latest; then
                         WATCH_FRAMES=$((WATCH_FRAMES + 1))
                         STREAM_TICK=$((STREAM_TICK + 1))
+                        jpeg_publish          # ⭐ 「人看」那条的成品（每拍一张 ✓）
                         # ⚠️ 扫描不每拍做（每拍 = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
                         if [ $((STREAM_TICK % 4)) -eq 0 ]; then
                             read -r mean var scan_n scan_way < <(scan_y "$OUT")
-                            status "state=idle ok=1 mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
+                            status "state=idle ok=1 cam_mode=$MODE mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}${JPG_BYTES:+ jpg_bytes=$JPG_BYTES}${JPG_US:+ jpg_us=$JPG_US}"
                         fi
                     fi
                 else
@@ -687,6 +722,12 @@ while :; do
 
     # ── 睡的这段**直接量**（⛔ 不拿 $SLEEP 去填：设 0.5 秒、实际可能 0.51）──
     clock_now; SLEEP_T0="$CLOCK_US"
-    sleep "$SLEEP"
+    # ⭐ 「人看」那条在跑（流模式）⇒ 节拍收紧到 1/LIVE_HZ（不然 2 Hz 的流一顿一顿 ✓）
+    #    ⚠️ 这一觉短了，环自己的开销 + 编码开销就按同样的倍数涨 —— ⛔ 别把它调得太小 ✓
+    SLEEP_NOW="$SLEEP"
+    if [ -n "$WATCH_END_US" ] && [ "$WATCH_MODE" = stream ]; then
+        SLEEP_NOW=$(awk -v hz="$LIVE_HZ" 'BEGIN{ s = 1 / (hz > 0 ? hz : 4); printf "%.3f", s }')
+    fi
+    sleep "$SLEEP_NOW"
     clock_now; CYCLE_IDLE=$(( CLOCK_US - SLEEP_T0 ))
 done

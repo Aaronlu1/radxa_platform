@@ -197,6 +197,10 @@ pub(crate) fn handle(mut s: TcpStream) -> std::io::Result<()> {
         "/watch" => action_watch(&mut s, &query),
         "/watch-stop" => action_watch_stop(&mut s),
         "/cam.bmp" => serve_cam_bmp(&mut s),
+        // ⭐ 「人看」那条流（1.1b）：MJPEG 多部分流 + 一个专门的看流页
+        //    ⚠️ 鉴权自动走 `?token=`（`<img>` 加不了请求头）· ⛔ 别把流嵌进面板那个区（会被反复重开）
+        "/cam.mjpg" => serve_cam_mjpg(&mut s),
+        "/live" => serve_live_page(&mut s),
         _ => respond(&mut s, 404, "text/plain; charset=utf-8", "not found\n"),
     }
 }

@@ -273,6 +273,8 @@ pub(crate) fn panel_camera() -> Panel {
             Action { label: "👀 看 10 秒（快）".into(), href: "/watch?secs=10&fps=1".into(), on: !watching, nav: false },
             // ⭐ 流那条路径（同一条租约，换成 `mode=stream`）：**能到多少看实测**
             Action { label: "🎞 看 10 秒（流式）".into(), href: "/watch?secs=10&mode=stream".into(), on: !watching, nav: false },
+            // ⭐ 「看流」：**换一页**去看 MJPEG（⛔ 不能嵌在这个区里 —— 它每 5 秒被换掉 ✗）
+            Action { label: "🎬 看流（JPEG）".into(), href: "/live".into(), on: true, nav: true },
             Action { label: "■ 停止看".into(), href: "/watch-stop".into(), on: watching, nav: false },
         ],
         body,

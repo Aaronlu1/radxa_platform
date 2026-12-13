@@ -158,16 +158,27 @@ fn dct8(block: &[f32; 64]) -> [f32; 64] {
         }
     }
     let cu = |u: usize| if u == 0 { 1.0 / std::f32::consts::SQRT_2 } else { 1.0 };
-    let mut out = [0f32; 64];
-    for v in 0..8 {
+    // ⭐ **可分离**：先对每一【行】做 1 维 DCT，再对每一【列】做 1 维 ✓
+    //    🧪 原来是朴素四重循环（每块 64×64 = **4096 次**乘加 ✗）⇒ 这样是 **1024 次**（快 4 倍 ✓），
+    //    而数学上**完全一样**（二维 DCT 就是两个一维的直积 ✓）—— 两个 0.5 乘起来就是那个 1/4 ✓
+    let mut tmp = [0f32; 64];
+    for y in 0..8 {
         for u in 0..8 {
             let mut s = 0f32;
-            for y in 0..8 {
-                for x in 0..8 {
-                    s += block[y * 8 + x] * c[u][x] * c[v][y];
-                }
+            for x in 0..8 {
+                s += block[y * 8 + x] * c[u][x];
             }
-            out[v * 8 + u] = 0.25 * cu(u) * cu(v) * s;
+            tmp[y * 8 + u] = 0.5 * cu(u) * s;
+        }
+    }
+    let mut out = [0f32; 64];
+    for u in 0..8 {
+        for v in 0..8 {
+            let mut s = 0f32;
+            for y in 0..8 {
+                s += tmp[y * 8 + u] * c[v][y];
+            }
+            out[v * 8 + u] = 0.5 * cu(v) * s;
         }
     }
     out

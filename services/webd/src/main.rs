@@ -471,6 +471,29 @@ mod tests {
         assert!(watch_parse("").is_none());
     }
 
+    /// ⭐ MJPEG 的一个 part：**形状就是契约**（浏览器就认这几样）
+    /// ⚠️ 这一条**一个转义序列都没写** —— 用字节数表达 CRLF ✓
+    ///    （🧪 反斜杠 r n 那种写法，在"多层工具调用 → 文件"的路上**每层少一个反斜杠** ✗，
+    ///      写进 Rust 就成了真换行 ⇒ 字面量被劈开 ✗ —— 这一族已经栽了 10 次）
+    #[test]
+    fn mjpeg的part形状对() {
+        let p = mjpeg_part("B", &[0xFF, 0xD8, 0xFF, 0xD9], 12345);
+        let crlf = [0x0Du8, 0x0A];
+        let with_crlf = |head: &[u8]| {
+            let mut w = head.to_vec();
+            w.extend_from_slice(&crlf);
+            w
+        };
+        let has = |needle: &[u8]| p.windows(needle.len()).any(|x| x == needle);
+        assert!(p.starts_with(&with_crlf(b"--B")), "part 要以 --B + CRLF 开头");
+        assert!(has(&with_crlf(b"Content-Type: image/jpeg")), "要有 Content-Type");
+        assert!(has(&with_crlf(b"Content-Length: 4")), "要有 Content-Length");
+        let mut mono = with_crlf(b"X-Frame-Mono-Us: 12345");
+        mono.extend_from_slice(&crlf);
+        assert!(has(&mono), "要带采集时刻，而且头和数据之间要空一行");
+        assert_eq!(&p[p.len() - 4..], &[0xFF, 0xD9, 0x0D, 0x0A], "part 结尾要跟 CRLF");
+    }
+
     /// ⭐ **这张卡是什么版本** —— 页脚要能一眼看到（吃过亏：残卡在旧卡上看不出来）。
     #[test]
     fn 版本戳要能解析出来_读不到就什么都不显示() {

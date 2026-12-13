@@ -708,6 +708,11 @@ pub(crate) struct CamStatus {
     pub(crate) gain: u32,
     pub(crate) exp: u32,
     pub(crate) tries: u32,
+    /// ⭐ 这一帧的**采集时刻**（µs，**单调时基** —— 和 IMU 的 `mono_us` 同一把尺子 ✓）
+    /// ⚠️ 它和 `ts_ms`（墙钟、给人看"多久以前"）是**两件事** —— 见 [D-042]
+    pub(crate) frame_ts_us: u64,
+    /// ⭐ 这一帧编成 JPEG 花了多久（µs）—— 软件编码，这是笔要算的账 ✓
+    pub(crate) jpg_us: u64,
 }
 
 pub(crate) fn cam_status_parse(line: &str) -> Option<CamStatus> {
@@ -735,6 +740,8 @@ pub(crate) fn cam_status_parse(line: &str) -> Option<CamStatus> {
             "gain" => s.gain = v.parse().unwrap_or(0),
             "exp" => s.exp = v.parse().unwrap_or(0),
             "steps" => s.tries = v.parse().unwrap_or(0), // camd 的软件 AE 收敛用了几步
+            "frame_ts_us" => s.frame_ts_us = v.parse().unwrap_or(0),
+            "jpg_us" => s.jpg_us = v.parse().unwrap_or(0),
             _ => {}
         }
     }

@@ -68,11 +68,16 @@ WATCH_MAX_FPS="${CAM_WATCH_MAX_FPS:-1}"     # 🧪 单帧机制的天花板（~1
 # ── ⭐⭐ 「流」那条路（`mode=stream`）的旋钮 ───────────────────────────────
 FRAME_BYTES=$(( W * H * 3 / 2 ))            # NV12 = W×H×1.5（🧪 实测 460800 ✓）
 STREAM_FILE="${CAM_STREAM_FILE:-/run/camd/stream.raw}"   # ⚠️ 它在 /run（tmpfs）⇒ 占的是 RAM
-STREAM_CHUNK="${CAM_STREAM_CHUNK:-10}"      # 每段流几帧（⭐ 越大越快、但每段占的 RAM 也越大）
+STREAM_CHUNK="${CAM_STREAM_CHUNK:-50}"     # 每段流几帧（⭐ 越大越接近边际 ~21 fps；但那段占 RAM）
+STREAM_RAM_MAX_MB="${CAM_STREAM_RAM_MAX_MB:-32}"   # ⭐ **硬顶**：一段最多占多少 MB（在 /run = 内存）
 STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
 # ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
 #    （🧪 2026-12-08 就这么崩过一次：加了 stream_chunk 却没初始化它用的这两个）
 STREAM_FRAMES=0; STREAM_US=0
+STREAM_PID=""        # 后台那支 v4l2-ctl（⭐ 它在流，主循环**不阻塞**）
+STREAM_T0=""         # 这一段什么时候开的（µs）
+STREAM_CAP=""        # 这一段最多几帧（按 RAM 硬顶算出来）
+STREAM_TICK=0        # 发布了几拍（决定"多久扫一次亮度"）
 
 # ── ⭐⭐ 软件 AE（自适应曝光）：一个反馈环，不是"试几档挑最好" ──────────
 #   ⚠️ 为什么不用 rkaiq：参考实现**量过** —— rkaiq 做白平衡/色彩矩阵/gamma/降噪，
@@ -314,6 +319,9 @@ watch_start() {   # watch_start <秒> <fps> <mode>（mode 空/其它 = snap；st
 
 watch_stop() {   # watch_stop <原因>（timeout = 自停 · manual = 人按停）
     local reason="$1"
+    # ⚠️⚠️ **一定要先杀后台那支流** —— 不然租约结束了它还在流（占着设备、烧着电）✗
+    stream_kill
+    rm -f "$STREAM_FILE.tmp"
     WATCH_END_US=""; WATCH_NEXT_US=""
     watch_write idle "$reason"
     echo "租约结束（$reason）：这一程抓了 $WATCH_FRAMES 帧（失败 $WATCH_FAILED）"
@@ -436,40 +444,78 @@ LAST_REQ=""
 #   ⭐ 效果：管子一直开着的那段时间里，**边际**只要 0.047 s/帧（🧪 ~21.5 fps），
 #      只有"每段开头"要再付一次开关管线的钱（0.34 s）
 #   ⚠️ 那一小段文件落在 /run（tmpfs）⇒ **占的是 RAM**（N=10 ⇒ 4.6 MB，用完就删 ✓）
-stream_chunk() {   # 成功/失败看 SNAP_OK
-    local t0 n bytes
-    SNAP_OK=0
-    clock_now; t0="$CLOCK_US"
-    status "state=capturing mode=stream"
-    if ! timeout "$STREAM_TIMEOUT" v4l2-ctl -d "$DEV" \
-            --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
-            --stream-mmap --stream-count="$STREAM_CHUNK" --stream-to="$STREAM_FILE.tmp" 2>/dev/null; then
-        rm -f "$STREAM_FILE.tmp"
-        status "state=idle ok=0 error=stream-failed"
-        return
+# ⭐⭐ 一次流到底（0.2）：**后台开一段 → 主循环每拍发布最新帧 → 段结束收账**
+#
+#   ⚠️ 为什么后台跑：一段 ~2.7 秒，在前台等就把主循环**卡住**了
+#      （租约超时判不了、画面刷不了、请求收不到）✗
+#   ⚠️ 为什么发布取**倒数第二帧**：最后那帧**可能正写到一半** ✗（撕裂 = 看着像花屏）
+#      ⇒ 取倒数第二帧 = **保证完整**（代价：晚一帧）
+#   ⭐ `dd bs=帧大小 skip=N count=1` 是 **O(1) 定位**（不是从头扫）✓
+#   ⚠️ 亮度扫描**不每拍做**（0.079 s × 2/s = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
+stream_frames_of() {   # 那个文件里现在有几个【整帧】
+    local n
+    n=$(stat -c %s "$STREAM_FILE.tmp" 2>/dev/null || echo 0)
+    printf '%s' $(( n / FRAME_BYTES ))
+}
+
+stream_start_chunk() {
+    local cap
+    cap=$(( STREAM_RAM_MAX_MB * 1024 * 1024 / FRAME_BYTES ))
+    [ "$cap" -lt 1 ] && cap=1
+    STREAM_CAP="$STREAM_CHUNK"
+    if [ "$STREAM_CAP" -gt "$cap" ]; then
+        STREAM_CAP="$cap"
+        echo "这一段按 RAM 硬顶砍到 ${STREAM_CAP} 帧（上限 ${STREAM_RAM_MAX_MB} MB）"
     fi
-    bytes=$(stat -c %s "$STREAM_FILE.tmp" 2>/dev/null || echo 0)
-    n=$(( bytes / FRAME_BYTES ))
-    if [ "$n" -lt 1 ]; then
-        # ⚠️ 一个整帧都没凑出来 ⇒ **不写电平/均值**，如实说（同"没采到样本"那条纪律）
-        rm -f "$STREAM_FILE.tmp"
-        status "state=idle ok=0 error=stream-empty bytes=$bytes"
-        return
-    fi
-    if ! tail -c "$FRAME_BYTES" "$STREAM_FILE.tmp" > "$OUT.tmp" 2>/dev/null; then
-        rm -f "$STREAM_FILE.tmp" "$OUT.tmp"
-        status "state=idle ok=0 error=stream-splice-failed"
-        return
-    fi
-    mv "$OUT.tmp" "$OUT"
     rm -f "$STREAM_FILE.tmp"
-    read -r mean var scan_n scan_way < <(scan_y "$OUT")
-    clock_now
-    STREAM_FRAMES=$((STREAM_FRAMES + n))
-    STREAM_US=$((STREAM_US + CLOCK_US - t0))
-    bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-    SNAP_OK=1
-    status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( CLOCK_US - t0 ))"
+    clock_now; STREAM_T0="$CLOCK_US"
+    timeout "$STREAM_TIMEOUT" v4l2-ctl -d "$DEV" \
+        --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
+        --stream-mmap --stream-count="$STREAM_CAP" --stream-to="$STREAM_FILE.tmp" 2>/dev/null &
+    STREAM_PID=$!
+}
+
+stream_publish_latest() {   # 把"最新的【完整】帧"摆到 $OUT（成功看返回值）
+    local have
+    have=$(stream_frames_of)
+    [ "$have" -ge 2 ] || return 1
+    if ! dd if="$STREAM_FILE.tmp" bs="$FRAME_BYTES" skip=$((have - 2)) count=1 \
+            of="$OUT.tmp" 2>/dev/null; then
+        rm -f "$OUT.tmp"; return 1
+    fi
+    [ -s "$OUT.tmp" ] || { rm -f "$OUT.tmp"; return 1; }
+    mv "$OUT.tmp" "$OUT"
+    return 0
+}
+
+stream_kill() {   # ⚠️ 收工一定要调（不然租约结束了它还在流 ✗）
+    if [ -n "$STREAM_PID" ]; then
+        kill "$STREAM_PID" 2>/dev/null
+        wait "$STREAM_PID" 2>/dev/null
+        STREAM_PID=""
+    fi
+}
+
+stream_finish_chunk() {   # 收一段的账 —— ⚠️ 只在它【已经退出】时调
+    local n t1 bytes
+    [ -n "$STREAM_PID" ] || return 0
+    wait "$STREAM_PID" 2>/dev/null
+    STREAM_PID=""
+    n=$(stream_frames_of)
+    clock_now; t1="$CLOCK_US"
+    if [ "$n" -ge 1 ]; then
+        STREAM_FRAMES=$((STREAM_FRAMES + n))
+        STREAM_US=$((STREAM_US + t1 - STREAM_T0))
+        dd if="$STREAM_FILE.tmp" bs="$FRAME_BYTES" skip=$((n - 1)) count=1 \
+           of="$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT"
+        read -r mean var scan_n scan_way < <(scan_y "$OUT")
+        bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
+        status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))"
+    else
+        status "state=idle ok=0 error=stream-empty"
+        WATCH_FAILED=$((WATCH_FAILED + 1))
+    fi
+    rm -f "$STREAM_FILE.tmp" "$OUT.tmp"
 }
 
 # ⭐ 启动时先写一次「还没抓过帧」—— ⚠️⚠️ **这一行不能少**：
@@ -479,6 +525,9 @@ status "state=never ok=0 note=还没抓过帧"
 # ⭐ 租约那个文件也**启动就写一行**（⛔ 别让它"没有"）—— 读者才分得清
 #    "**还没跑过租约**"和"**文件怎么没了**"（🧪 上一轮就是栽在"文件没了"上）
 watch_write idle never
+
+# ⚠️ 兜底：脚本一退出就把后台那支流收掉（systemd 也会杀整个 cgroup，但⛔ 别指望它）
+trap 'stream_kill' EXIT
 
 # ⭐⭐ 主循环 —— ⛔ **不是照 audiod 每圈都写**：这里**每圈只把账算在内存里**，
 #    每 LOOP_EVERY 圈（默认 30 ≈ 15 秒）才落一次盘（三个理由见上面「这个环的账」那段）。
@@ -509,9 +558,14 @@ while :; do
             else echo "收到停止，但没在租约里（请求号 $cur）"; fi
             ;;
         *)
-            echo "收到请求：抓一帧（请求号 $cur）"
-            CYCLE_SNAP=1
-            snap
+            # ⚠️ **流在跑时拒收"抓一张"** —— 设备只有一个主人（现在后台那支占着它）✗
+            if [ -n "$STREAM_PID" ] && kill -0 "$STREAM_PID" 2>/dev/null; then
+                echo "⚠️ 流正在跑，这一下「抓一张」先跳过（设备只有一个主人；要抓就先「停止看」）"
+            else
+                echo "收到请求：抓一帧（请求号 $cur）"
+                CYCLE_SNAP=1
+                snap
+            fi
             ;;
         esac
     fi
@@ -526,19 +580,38 @@ while :; do
             watch_stop timeout
         elif [ "$CLOCK_US" -ge "$WATCH_NEXT_US" ]; then
             CYCLE_SNAP=1
-            if [ "$WATCH_MODE" = stream ] && [ "$WATCH_FIRST" = 0 ]; then
-                stream_chunk
+            if [ "$WATCH_MODE" = stream ]; then
+                # ⭐ 流：**后台一段段地流**，主循环只做两件事：
+                #    ① 正在流 —— 每拍把最新的一帧完整帧发布出去（画面才新鲜 ✓）
+                #    ② 这一段完了 —— 收账，**立刻开下一段**（gap=0 ⇒ 段与段之间不空转）
+                if [ -n "$STREAM_PID" ] && kill -0 "$STREAM_PID" 2>/dev/null; then
+                    CYCLE_SNAP=1
+                    if stream_publish_latest; then
+                        WATCH_FRAMES=$((WATCH_FRAMES + 1))
+                        STREAM_TICK=$((STREAM_TICK + 1))
+                        # ⚠️ 扫描不每拍做（每拍 = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
+                        if [ $((STREAM_TICK % 4)) -eq 0 ]; then
+                            read -r mean var scan_n scan_way < <(scan_y "$OUT")
+                            status "state=idle ok=1 mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1"
+                        fi
+                    fi
+                else
+                    stream_finish_chunk
+                    # ⚠️ 第一段之前先做一次普通 snap —— 把 AE 收敛好，后面流出来的才不过曝/全黑
+                    if [ "$WATCH_FIRST" = 1 ]; then
+                        snap
+                        WATCH_FIRST=0
+                        WATCH_FRAMES=$((WATCH_FRAMES + 1))
+                    fi
+                    stream_start_chunk
+                fi
             else
-                # ⚠️ 流的**第一件事**是普通 snap 一次 —— 那是为了把 AE 收敛好
-                #    （后面流出来的帧才不会全黑/过曝）
-                snap
-                WATCH_FIRST=0
+                if [ "$SNAP_OK" = 1 ]; then WATCH_FRAMES=$((WATCH_FRAMES + 1))
+                else WATCH_FAILED=$((WATCH_FAILED + 1)); fi
+                clock_now
+                WATCH_NEXT_US=$(( WATCH_NEXT_US + WATCH_GAP_US ))
+                [ "$WATCH_NEXT_US" -lt "$CLOCK_US" ] && WATCH_NEXT_US=$(( CLOCK_US + WATCH_GAP_US ))
             fi
-            if [ "$SNAP_OK" = 1 ]; then WATCH_FRAMES=$((WATCH_FRAMES + 1))
-            else WATCH_FAILED=$((WATCH_FAILED + 1)); fi
-            clock_now
-            WATCH_NEXT_US=$(( WATCH_NEXT_US + WATCH_GAP_US ))
-            [ "$WATCH_NEXT_US" -lt "$CLOCK_US" ] && WATCH_NEXT_US=$(( CLOCK_US + WATCH_GAP_US ))
             watch_write watching ""
         fi
     fi

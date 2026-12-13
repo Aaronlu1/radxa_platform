@@ -70,6 +70,11 @@ FRAME_BYTES=$(( W * H * 3 / 2 ))            # NV12 = W×H×1.5（🧪 实测 460
 STREAM_FILE="${CAM_STREAM_FILE:-/run/camd/stream.raw}"   # ⚠️ 它在 /run（tmpfs）⇒ 占的是 RAM
 STREAM_CHUNK="${CAM_STREAM_CHUNK:-50}"     # 每段流几帧（⭐ 越大越接近边际 ~21 fps；但那段占 RAM）
 STREAM_RAM_MAX_MB="${CAM_STREAM_RAM_MAX_MB:-32}"   # ⭐ **硬顶**：一段最多占多少 MB（在 /run = 内存）
+# ⭐ 帧时间戳（0.1a）：抓的时候加 --verbose，让它把**每帧的时间戳**吐进这份
+#    🧪 那行长这样：cap dqbuf: 0 seq: 1 bytesused: 460800 ts: 751277.254099 field: Any (ts-monotonic, ts-src-eof)
+#    ⚠️ 是**单调时基**（和 /proc/uptime 同一把尺子 ✓）· ⚠️ ts-src-eof = 帧**结束**的时刻
+TS_FILE="${CAM_TS_FILE:-/run/camd/v4l2-verbose.txt}"
+FRAME_TS_US=""       # 最近发布那一帧的时间戳（µs，单调）—— ⛔ 取不到就留空
 STREAM_TIMEOUT="${CAM_STREAM_TIMEOUT:-20}"
 # ⚠️⚠️ 这两个**必须初始化**：`set -u` 下在函数里引用未定义的变量 = **脚本直接退出**
 #    （🧪 2026-12-08 就这么崩过一次：加了 stream_chunk 却没初始化它用的这两个）
@@ -351,13 +356,19 @@ snap() {
 
     while :; do
         step=$((step + 1))
+        rm -f "$TS_FILE"
         if ! timeout 15 v4l2-ctl -d "$DEV" \
                 --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
-                --stream-mmap --stream-count=1 --stream-to="$OUT.tmp" 2>/dev/null; then
+                --stream-mmap --stream-count=1 --stream-to="$OUT.tmp" --verbose \
+                2> "$TS_FILE"; then
             rm -f "$OUT.tmp"
+            # ⚠️ **把工具自己的原话留下来**（日志准则：报错只许说知道的事实、⛔ 不猜原因）
+            echo "v4l2-ctl 失败了，它自己说：$(tail -1 "$TS_FILE" 2>/dev/null)"
             status "state=idle ok=0 error=capture-failed steps=$step$(snap_span "$snap_t0")"
             return
         fi
+        FRAME_TS_US=""
+        if _ts=$(frame_ts_of "$TS_FILE" 1); then FRAME_TS_US="$_ts"; fi
 
         # ⭐ 亮度从【同一帧】里量 —— **不为了测光再开一次摄像头**。
         #    参考实现踩过这个坑：并行的第二个 v4l2-ctl 在驱动层抢资源，
@@ -425,7 +436,7 @@ snap() {
     mv "$OUT.tmp" "$OUT"
     SNAP_OK=1          # ⭐ 到这儿才算成了（失败那几条出口留着 0）
     bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way$(snap_span "$snap_t0")"
+    status "state=idle ok=1 w=$W h=$H bytes=$bytes mean=$mean var=$var gain=$gain exp=$exp steps=$step samples=$scan_n scan=$scan_way${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}$(snap_span "$snap_t0")"
 }
 
 # ⭐ 启动时先把已有的请求号记下来，否则一重启就会把旧请求再执行一遍（同 audiod）
@@ -452,6 +463,18 @@ LAST_REQ=""
 #      ⇒ 取倒数第二帧 = **保证完整**（代价：晚一帧）
 #   ⭐ `dd bs=帧大小 skip=N count=1` 是 **O(1) 定位**（不是从头扫）✓
 #   ⚠️ 亮度扫描**不每拍做**（0.079 s × 2/s = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
+# ⭐ 取【第 seq 帧】的时间戳（µs，单调时基）—— 取不到就【失败】（⛔ 不编一个数）
+frame_ts_of() {   # frame_ts_of <verbose 文件> <seq>
+    local f="$1" s="$2" t
+    [ -f "$f" ] || return 1
+    t=$(awk -v s="$s" '
+        { hit = 0
+          for (i = 1; i <= NF; i++) if ($i == "seq:" && $(i+1)+0 == s) hit = 1
+          if (hit) for (i = 1; i <= NF; i++) if ($i == "ts:") { print $(i+1); exit } }' "$f" 2>/dev/null)
+    [ -n "$t" ] || return 1
+    awk -v t="$t" 'BEGIN{ if (t <= 0) exit 1; printf "%d", t * 1000000 }' || return 1
+}
+
 stream_frames_of() {   # 那个文件里现在有几个【整帧】
     local n
     n=$(stat -c %s "$STREAM_FILE.tmp" 2>/dev/null || echo 0)
@@ -469,9 +492,12 @@ stream_start_chunk() {
     fi
     rm -f "$STREAM_FILE.tmp"
     clock_now; STREAM_T0="$CLOCK_US"
+    rm -f "$TS_FILE"
+    # ⚠️ 加了 --verbose 之后：**帧数据照样进那个文件** ✓，每帧那行进 stderr ⇒ 收进 TS_FILE ✓
     timeout "$STREAM_TIMEOUT" v4l2-ctl -d "$DEV" \
         --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
-        --stream-mmap --stream-count="$STREAM_CAP" --stream-to="$STREAM_FILE.tmp" 2>/dev/null &
+        --stream-mmap --stream-count="$STREAM_CAP" --stream-to="$STREAM_FILE.tmp" --verbose \
+        2> "$TS_FILE" &
     STREAM_PID=$!
 }
 
@@ -485,6 +511,9 @@ stream_publish_latest() {   # 把"最新的【完整】帧"摆到 $OUT（成功�
     fi
     [ -s "$OUT.tmp" ] || { rm -f "$OUT.tmp"; return 1; }
     mv "$OUT.tmp" "$OUT"
+    # ⭐ 发布的是【倒数第二帧】⇒ seq = (have-2) + 1（seq 从 1 起 ✓）
+    FRAME_TS_US=""
+    if _ts=$(frame_ts_of "$TS_FILE" "$((have - 1))"); then FRAME_TS_US="$_ts"; fi
     return 0
 }
 
@@ -510,7 +539,9 @@ stream_finish_chunk() {   # 收一段的账 —— ⚠️ 只在它【已经退�
            of="$OUT.tmp" 2>/dev/null && mv "$OUT.tmp" "$OUT"
         read -r mean var scan_n scan_way < <(scan_y "$OUT")
         bytes=$(stat -c %s "$OUT" 2>/dev/null || echo 0)
-        status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))"
+        FRAME_TS_US=""
+        if _ts=$(frame_ts_of "$TS_FILE" "$n"); then FRAME_TS_US="$_ts"; fi
+        status "state=idle ok=1 mode=stream w=$W h=$H bytes=$bytes mean=$mean var=$var chunk_frames=$n samples=$scan_n scan=$scan_way chunk_us=$(( t1 - STREAM_T0 ))${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
     else
         status "state=idle ok=0 error=stream-empty"
         WATCH_FAILED=$((WATCH_FAILED + 1))
@@ -592,7 +623,7 @@ while :; do
                         # ⚠️ 扫描不每拍做（每拍 = 16% 一个核 ✗）⇒ 每 4 拍（~2 秒）一次
                         if [ $((STREAM_TICK % 4)) -eq 0 ]; then
                             read -r mean var scan_n scan_way < <(scan_y "$OUT")
-                            status "state=idle ok=1 mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1"
+                            status "state=idle ok=1 mode=stream w=$W h=$H bytes=$FRAME_BYTES mean=$mean var=$var samples=$scan_n scan=$scan_way live=1${FRAME_TS_US:+ frame_ts_us=$FRAME_TS_US}"
                         fi
                     fi
                 else

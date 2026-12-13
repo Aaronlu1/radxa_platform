@@ -1,0 +1,10 @@
+[package]
+name = "camjpeg"
+version = "0.1.0"
+edition = "2021"
+description = "把 camd 那一帧（NV12 的 Y 平面）编成**灰度 JPEG** 的薄壳工具"
+
+# ⭐ 它只依赖 core（编码器住在 core::jpeg —— 那是**纯逻辑**，宿主机可测 ✓）
+#    ⛔ 不碰设备、不碰平台（同 servoprobe 那条线）
+[dependencies]
+robot-core = { path = "../../core" }

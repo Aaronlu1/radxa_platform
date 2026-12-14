@@ -1,0 +1,39 @@
+# 让 /dev/dma_heap/* 属于 video 组（0660）—— VPU 硬编要的那块**物理连续内存**是从这儿申请的
+#
+# ── 为什么需要这一条 ⚠️⚠️ ──────────────────────────────────────────
+#   MPP（Rockchip 的媒体处理库）申请缓冲走的是 **dma-heap** 那套 ioctl ✓
+#   ⭐ 但**"内核支持" ≠ "权限对"** ——
+#     🧪 2026-12-14 实测：这套镜像上 `/dev/dma_heap/{system,system-uncached,reserved}`
+#        默认权限是 **`crw------- root root`** ✗
+#        （节点在 ✓、内核也配了 `CONFIG_DMABUF_HEAPS_SYSTEM=y` ✓ —— 就差权限 ✗）
+#     → 于是**非 root 的用户**打不开它 ⇒ `mpi_enc_test` 当场失败，它自己的原话是：
+#        `mpp_dma_heap: os_allocator_dma_heap_open open dma heap type 0 system failed!`
+#        ⇒ `failed to get mpp buffer group ret -1` ✗
+#        （**换成 root 一跑就通** ✓ ⇒ 这就是"只差权限"的证据 ✓）
+#
+#   ⚠️ **症状极具欺骗性**（同 [99-i2c-group.rules] 那条是同一类）：
+#      MPP 的"可用性检查"**只看目录** —— 源码 `osal/mpp_runtime.c` 那行是
+#      `access("/dev/dma_heap", F_OK | R_OK)`，而**目录**是 0755 ⇒ **它以为能用** ✓
+#      ⇒ 它是**先以为能用、再去 open 时失败** ✗ —— 报错发生在很深的地方，
+#        看着像"库没编好" ✗（🧪 我们第一反应也是那个，量过才发现是权限 ✓）
+#      （对照：`/dev/video*` 是 `root:video 0660` ✓ —— 那是 Debian 自带规则给的；
+#        **dma_heap 没有这条规则**，所以得我们自己加 ✓）
+#
+# ⭐ 组名的选择**要对上权限模型**（见 cmemory/12-安全检查表「每个守护进它那个设备的组」）：
+#    这里用 **`video`** —— 因为「人看」那条路的守护（`camd`）**已经在 video 组** ✓
+#    （🧪 2026-12-14 实测 `video:x:44:camd,k` ✓）；以后那个用 VPU 的硬编工具若另起用户，
+#    **也要把它放进 video** ✓（⛔ 别新起一个只给 dma_heap 用的组 —— 那会多一层没人管的权限）
+#
+# ⭐ 换平台时：**先 `ls -l /dev/dma_heap/` 看一眼属组**，并确认内核里有没有
+#    `CONFIG_DMABUF_HEAPS_*` —— ⛔ 别假设它跟 `/dev/video*` 一样 ✓
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"
+
+# ── ⚠️⚠️ 还有【第二个】节点：MPP 真正下命令去开的是 `/dev/mpp_service` ──────────
+#   🧪 2026-14 实测：**只装上面那条**之后再跑，**错误就换了** ——
+#     `vcodec_service: open vcodec_service /dev/mpp_service failed` ✗
+#     ⇒ `hal_h264e_vepu541_init mpp_dev_init failed ret: -1` ⇒ `mpp_init failed ret -1` ✗
+#   （`/dev/mpp_service` 也是 `crw------- root root` ✗ · `SUBSYSTEM=mpp_class` ✓）
+#   ⇒ ⭐⭐ **一个"权限不对"的设备，会以第二个、第三个【不同的】错误出现在你面前** ——
+#      🔁 **别以为修了一个就完了**（同 [99-i2c-group.rules] 那条教训 ✓）
+#   ⚠️ 它**不是** dma-heap 那一类：子系统叫 **`mpp_class`** ✓（⛔ 别想当然照抄上一行的 SUBSYSTEM ✗）
+SUBSYSTEM=="mpp_class", GROUP="video", MODE="0660"

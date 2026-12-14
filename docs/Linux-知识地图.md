@@ -183,6 +183,37 @@
 - ⚙️ `ip a` · `nmcli device` · `iw list` · `nmcli device wifi hotspot`
 - ⬜ **待补**：AP 降级方案（见架构文档第六节）
 
+## 2.15 🆕 名字解析（DNS）：**同一件事住在【两层】里** —— `resolv.conf` / `systemd-resolved` / `netplan`
+
+- **MCU 类比** 🔁：I2C 从机地址是**编译进固件的常数**（`#define TEMP_ADDR 0x48`）——
+  你写代码时就知道"0x48 是谁" ✓。**网络里不行**：每台机器的"地址"（IP）是 4 个字节、还可能变，
+  而人是按**名字**记东西的（`deb.debian.org`）⇒ 所以要一本「**名字 → 地址**」的翻译表 ✓
+  ⚠️ **而那张表不在你板子上** —— 它在**网络另一头的一台服务器上**（DNS 服务器）
+  ⇒ 你还得先知道「**去问谁**」（那台服务器的 IP）—— ⭐ **"DNS 配置"说的就是这件事** ✓
+  🔁 有点像个**两级查表**：先用 IP 找到"查表员"，再让查表员把名字翻成 IP ✓
+- **Linux 把这件事分成两层**（⭐ 这一条是**真踩过坑才记住的** —— 见 [D-046](../cmemory/10-决策日志.md)）：
+
+| 层 | 谁 | 管什么 | MCU 类比 |
+|---|---|---|---|
+| **配置层** | **netplan**（`/etc/netplan/*.yaml` 里的 `nameservers:`）| ⭐ **问谁**（你信任哪台 DNS 服务器）| 你**把从机地址填进配置寄存器** |
+| ⭐ **执行层** | **`/etc/resolv.conf`** | ⭐ **谁去问** —— **每个程序（glibc）真正读的就是它** | **驱动真正去读的那个寄存器** |
+
+- **中间那个"翻译官"：`systemd-resolved`** —— 它收下配置层的值，生成一份标准格式的 resolv.conf ✓
+  ⭐ **正常状态下 `/etc/resolv.conf` 是一条【软链】**：`→ /run/systemd/resolve/stub-resolv.conf`
+  （目标在 `/run` 里 = **每次开机由 resolved 现生成** ⇒ 所以链子是"活"的 ✓）
+- ⚠️⚠️ **本仓库真踩过的坑**：组镜像时为了让构建用的 chroot 能解析域名，把那个文件
+  **照搬了宿主机（WSL）那份**（指向 `172.18.x.x`）⇒ 打进了卡里 ⇒ 板子上 **glibc 只读这个文件**
+  ⇒ **解析全挂** ✗（`apt-get update` 报 `getaddrinfo … Device or resource busy`）
+  —— 而 netplan 里**明明配着对的 DNS**，**配了却没人去问它** ✗
+  ⇒ 🔁 **教训**：`resolv.conf` 是**执行层**，⛔ **不是"配置该写"的地方** —— 要改 DNS 就改 **netplan** ✓
+  （⛔ 也别在 `resolv.conf` 里**写死**某个服务器地址：DNS 是"**这台机器所在网段**"的事实 ⇒ 写死就"换网即废" ✗）
+- ⭐ **它和时钟是同一件事的两面**：**DNS ✗ ⇒ NTP 同步不了 ✗ ⇒ 时钟不对 ✗ ⇒ https/TLS 全挂 ✗ ⇒ apt ✗**
+  ⛔ 别把"时钟不对"当成另一件独立的事 —— 那多半是**DNS 的下游后果** ✓
+  （🔁 类比：MCU 里外设没上电，你看到的是"中断老不来"，但根因在电源那一层 ✓）
+- ⚙️ `getent hosts <域名>`（解析一次试试 —— ⭐ **最快的判据**）· `resolvectl status`（看 resolved 的上游是谁）·
+  `resolvectl query <域名>` · `timedatectl`（看时钟/NTP 同步了没有）· `readlink /etc/resolv.conf`（看它是文件还是软链 ✓）
+- ⬜ **待补**：`dig` / `nslookup` —— **本板没有这两个**，我用 `getent` / `resolvectl` 代替的 ✓
+
 ---
 
 # 三、模块索引（**学到哪补到哪**）

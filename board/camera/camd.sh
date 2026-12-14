@@ -106,6 +106,20 @@ STREAM_T0=""         # 这一段什么时候开的（µs）
 STREAM_CAP=""        # 这一段最多几帧（按 RAM 硬顶算出来）
 STREAM_TICK=0        # 发布了几拍（决定"多久扫一次亮度"）
 
+# ── ⭐⭐ V2：把 `camcap` 接进【流】那条路（2026-12-13）────────────────────
+#   ⭐ 第一性：这条路的上限就是**每拍起进程**（🧪 97–107 ms/拍 ⇒ ~5 帧/秒 那个天花板）。
+#      ⇒ 只有**高帧率**那条路值得换架构。而「盯着看」按 1 fps / 5 秒一帧时**离天花板远着呢**
+#      ⇒ 那条**不动** ✓（⛔ 别为了"统一"把本来够用又简单的那条也换掉）
+#   ⭐ camcap 干的事：上游 v4l2-ctl 长命地流到 stdout，它从 **stdin** 读帧，
+#      在一台进程里出「最新 raw + 灰度 JPEG + 状态」⇒ 每帧只剩纯计算（编码 ~4–15 ms ✓）
+#   ⛔ **它不在就退回老办法**（老的每帧 fork 那套**留着** = 回退路 ✓）
+CAP_BIN="${CAM_CAP_BIN:-camcap}"
+CAP_JOB=""        # ⚠️ 管道那个作业号（收工要连它下面的两个孩子一起收 —— 见 cap_kill）
+CAP_T0=""         # 这条流什么时候开的（µs）
+CAP_TO=""         # timeout 的秒数（租约秒数 + 余量）
+CAP_USED=0        # 这一程走的是不是 camcap 那条（1 = 是）
+CAP_TIMEOUT_PAD="${CAM_CAP_TIMEOUT_PAD:-5}"
+
 # ── ⭐⭐ 软件 AE（自适应曝光）：一个反馈环，不是"试几档挑最好" ──────────
 #   ⚠️ 为什么不用 rkaiq：参考实现**量过** —— rkaiq 做白平衡/色彩矩阵/gamma/降噪，
 #      但**不持续做曝光**（"启动时收敛一次，不叫自动曝光；从窗户走进走廊的机器人
@@ -353,24 +367,37 @@ watch_start() {   # watch_start <秒> <fps> <mode>（mode 空/其它 = snap；st
     WATCH_FRAMES=0; WATCH_FAILED=0
     STREAM_FRAMES=0; STREAM_US=0; WATCH_FIRST=1
     WATCH_MODE=""
+    CAP_USED=0
     if [ "$mode" = stream ]; then
         WATCH_MODE="stream"
         WATCH_GAP_US=0        # ⭐ 流是**一段接一段**（没有间隔）
+        # ⭐ V2：人看那条改走 camcap（一台进程里出图）—— ⛔ 它不在就退回老那条 ✓
+        if cap_available; then
+            CAP_USED=1
+            CAP_TO=$(( secs + CAP_TIMEOUT_PAD ))
+        else
+            echo "⚠️ 没有 $CAP_BIN ⇒ 人看那条退回老办法（每拍 fork 一次 camjpeg）：慢，但能用 ✓"
+        fi
     fi
     clock_now
     WATCH_END_US=$(( CLOCK_US + secs * 1000000 ))
     WATCH_NEXT_US="$CLOCK_US"        # ⭐ 立刻抓第一帧（"点了就开始"）
     if [ "$WATCH_MODE" = stream ]; then
-        echo "租约开始（**流**）：${secs} 秒 · 每段 ${STREAM_CHUNK} 帧（⭐ 能到多少看驱动给的边际）"
+        if [ "$CAP_USED" = 1 ]; then
+            echo "租约开始（**流** · $CAP_BIN）：${secs} 秒（在一台进程里出图；「每段 N 帧」那套不用了）"
+        else
+            echo "租约开始（**流**）：${secs} 秒 · 每段 ${STREAM_CHUNK} 帧（⭐ 能到多少看驱动给的边际）"
+        fi
     else
         echo "租约开始：${secs} 秒 · ${fps} fps（请求里写的 $req；上限 $WATCH_MAX_FPS）"
     fi
     watch_write watching ""
 }
 
-watch_stop() {   # watch_stop <原因>（timeout = 自停 · manual = 人按停）
+watch_stop() {   # watch_stop <原因>（timeout = 自停 · manual = 人按停 · cap-died = camcap 那条自己退了）
     local reason="$1"
-    # ⚠️⚠️ **一定要先杀后台那支流** —— 不然租约结束了它还在流（占着设备、烧着电）✗
+    # ⚠️⚠️ **一定要先杀后台那支**（camcap 那条也算）—— 不然租约结束了它还在流 ✗
+    cap_kill
     stream_kill
     rm -f "$STREAM_FILE.tmp"
     WATCH_END_US=""; WATCH_NEXT_US=""
@@ -572,6 +599,64 @@ stream_kill() {   # ⚠️ 收工一定要调（不然租约结束了它还在�
     fi
 }
 
+# ── ⭐⭐ V2：camcap 那条的三个函数 ─────────────────────────────────────
+#
+#   ⭐ 它和 camd 的分工：`/dev/video0` 归上游 `v4l2-ctl`（长命地流到 stdout），
+#      camcap 从 stdin 读帧。⛔ **这一段里 camd 不碰相机、也不写 status.txt**
+#      —— 一个文件一个写者 ✓（camd 只**读**它那份状态来收账 ✓）
+cap_available() { command -v "$CAP_BIN" >/dev/null 2>&1; }
+
+# ⭐ 起它（🧪 这条形状就是上个窗口量出「原始帧 20.5 fps · 出图 ~10 fps」的那条 ✓）
+#    ⚠️⚠️ 收工**不能只 kill 那个作业号**：管道里那两个是**作业的子进程**，
+#       杀了作业它俩会被 init 收养、继续占着设备并烧电 ✗ ⇒ 先 pkill -P 杀孩子、再杀作业 ✓
+#    ⭐ 自愈：上游挂了 ⇒ camcap 读到 EOF 自己退 ✓；camcap 挂了 ⇒ 上游拿到 EPIPE 也退 ✓
+#    ⚠️ `timeout` 只是**兜底**（租约秒数 + 余量）：万一 camd 被 kill -9，也得有个上限
+cap_start() {
+    rm -f "$TS_FILE"
+    clock_now; CAP_T0="$CLOCK_US"
+    { timeout "$CAP_TO" v4l2-ctl -d "$DEV" \
+        --set-fmt-video="width=$W,height=$H,pixelformat=NV12" \
+        --stream-mmap --stream-to=- --verbose 2> "$TS_FILE" \
+      | "$CAP_BIN" "$W" "$H" "$OUT" "$JPG" "$STATUS" "$JPG_SCALE" "$LIVE_HZ" "$JPG_QUALITY" "$TS_FILE"
+    } &
+    CAP_JOB=$!
+    echo "人看那条改走 $CAP_BIN：出图上限 ${LIVE_HZ}/秒（老那条是每拍 fork 一次 camjpeg）"
+}
+
+cap_kill() {   # ⚠️ 收工一定要调（不然租约结束了它还在流：占着设备、烧着电 ✗）
+    [ -n "$CAP_JOB" ] || return 0
+    if command -v pkill >/dev/null 2>&1; then pkill -P "$CAP_JOB" 2>/dev/null; fi
+    kill "$CAP_JOB" 2>/dev/null
+    wait "$CAP_JOB" 2>/dev/null
+    CAP_JOB=""
+    return 0
+}
+
+# ⭐ 设备只有一个主人：老家那条流 或 camcap 在跑 ⇒ 「抓一张」要拒收
+cam_busy() {
+    if [ -n "$STREAM_PID" ] && kill -0 "$STREAM_PID" 2>/dev/null; then return 0; fi
+    if [ -n "$CAP_JOB" ] && kill -0 "$CAP_JOB" 2>/dev/null; then return 0; fi
+    return 1
+}
+
+# ⭐ 收账：从 camcap 自己写的那份状态里读 `frames=`，并折算成 watch.txt 要的
+#    `stream_frames=` / `stream_fps=`（⭐ 复用 watch_write 那套写法 ⇒ ⛔ 不另起一套）
+#    ⚠️ 取键**按键整词取**（tr 切词 + sed 锚 ^）—— ⛔ 别用贪婪 sed：
+#       "同一行后面还有 stream_frames=" 那个坑上个窗口刚栽过 ✗
+cap_stats() {
+    local n
+    STREAM_FRAMES=0; STREAM_US=0
+    [ -s "$STATUS" ] || return 0
+    n=$(tr ' ' '\n' < "$STATUS" 2>/dev/null | sed -n 's/^frames=//p' | head -1)
+    [ -n "$n" ] || return 0
+    STREAM_FRAMES="$n"
+    clock_now
+    if [ -n "$CAP_T0" ] && [ "$CLOCK_US" -gt "$CAP_T0" ]; then
+        STREAM_US=$(( CLOCK_US - CAP_T0 ))
+    fi
+    return 0
+}
+
 stream_finish_chunk() {   # 收一段的账 —— ⚠️ 只在它【已经退出】时调
     local n t1 bytes
     [ -n "$STREAM_PID" ] || return 0
@@ -607,7 +692,7 @@ watch_write idle never
 mode_write default
 
 # ⚠️ 兜底：脚本一退出就把后台那支流收掉（systemd 也会杀整个 cgroup，但⛔ 别指望它）
-trap 'stream_kill' EXIT
+trap 'stream_kill; cap_kill' EXIT
 
 # ⭐⭐ 主循环 —— ⛔ **不是照 audiod 每圈都写**：这里**每圈只把账算在内存里**，
 #    每 LOOP_EVERY 圈（默认 30 ≈ 15 秒）才落一次盘（三个理由见上面「这个环的账」那段）。
@@ -661,9 +746,9 @@ while :; do
             else echo "收到停止，但没在租约里（请求号 $cur）"; fi
             ;;
         *)
-            # ⚠️ **流在跑时拒收"抓一张"** —— 设备只有一个主人（现在后台那支占着它）✗
-            if [ -n "$STREAM_PID" ] && kill -0 "$STREAM_PID" 2>/dev/null; then
-                echo "⚠️ 流正在跑，这一下「抓一张」先跳过（设备只有一个主人；要抓就先「停止看」）"
+            # ⚠️ **流在跑时拒收"抓一张"** —— 设备只有一个主人（老家那条流 或 camcap 占着它）✗
+            if cam_busy; then
+                echo "⚠️ 流正在跑（老家那条或 camcap），这一下「抓一张」先跳过（要抓就先「停止看」）"
             else
                 echo "收到请求：抓一帧（请求号 $cur）"
                 CYCLE_SNAP=1
@@ -683,7 +768,33 @@ while :; do
             watch_stop timeout
         elif [ "$CLOCK_US" -ge "$WATCH_NEXT_US" ]; then
             CYCLE_SNAP=1
-            if [ "$WATCH_MODE" = stream ]; then
+            if [ "$CAP_USED" = 1 ]; then
+                # ── camcap 那条：camd 这一拍**只做两件事**（活都在它里面 ✓）──
+                #    ① 起它 —— ⚠️ 起之前先做一次普通 snap，把**软件 AE 先收敛好**
+                #       （⛔ 不收敛就流：出来的是过曝/全黑的画面 —— 同老那条流路径的做法 ✓）
+                #    ② 收它的账 —— 判据要 watch.txt 里的 `mode=stream` + `stream_fps` ✓
+                #       ⛔ camd 这一拍**不写 status.txt**（那是 camcap 的活：一个文件一个写者 ✓）
+                if [ -z "$CAP_JOB" ]; then
+                    if [ "$WATCH_FIRST" = 1 ]; then
+                        snap
+                        WATCH_FIRST=0
+                        WATCH_FRAMES=$((WATCH_FRAMES + 1))
+                    fi
+                    cap_start
+                elif ! kill -0 "$CAP_JOB" 2>/dev/null; then
+                    # ⚠️ 它自己退了（上游挂了 / 设备出错）⇒ 这一程就到这儿，
+                    #    ⛔ 不假装还在看 —— 原因写进 watch.txt（reason=cap-died ✓）
+                    echo "⚠️ camcap 那支管道退出了（上游或它自己先走）—— 这一程到此"
+                    watch_stop cap-died
+                else
+                    CYCLE_SNAP=1
+                    cap_stats
+                    WATCH_FRAMES="$STREAM_FRAMES"
+                    STREAM_TICK=$((STREAM_TICK + 1))
+                    # ⚠️ 状态文件每 4 拍写一次（一次 put ≈ 16 ms；页面 5 秒才刷一次 ✓）
+                    if [ $((STREAM_TICK % 4)) -eq 0 ]; then watch_write watching ""; fi
+                fi
+            elif [ "$WATCH_MODE" = stream ]; then
                 # ⭐ 流：**后台一段段地流**，主循环只做两件事：
                 #    ① 正在流 —— 每拍把最新的一帧完整帧发布出去（画面才新鲜 ✓）
                 #    ② 这一段完了 —— 收账，**立刻开下一段**（gap=0 ⇒ 段与段之间不空转）

@@ -381,6 +381,8 @@ elif [ -x "$MNT/usr/sbin/i2cdetect" ]; then
 else
     install -m 755 "$QB" "$MNT/usr/bin/"
     # ⚠️ chroot 里的 /etc/resolv.conf 常常是指向 /run/… 的坏软链 → apt 解析不了域名
+    # ⚠️⚠️ 但这份是**宿主机**的 —— 而宿主机是 WSL ⇒ 它指向 172.18.x.x，**板子上根本到不了** ✗
+    #    ⛔ 所以它 **绝不许留在卡里**：收尾那一段会把它**换回 resolved 的软链** ✓（见 D-046）
     if [ -L "$MNT/etc/resolv.conf" ] || [ ! -s "$MNT/etc/resolv.conf" ]; then
         rm -f "$MNT/etc/resolv.conf"
         cp /etc/resolv.conf "$MNT/etc/resolv.conf"
@@ -561,6 +563,21 @@ hostnamectl set-hostname "$HOSTNAME"
 echo "provisioning done: \$(date -Is) host=\$(hostname)" > /root/.provisioned
 EOF
 chmod 755 "$MNT/root/provisioning.sh"
+
+# ── ⭐⭐ 出卡之前：把 /etc/resolv.conf 交回 systemd-resolved（[D-046]）────────────
+#
+#   ⚠️ 上面为了让 chroot 里能 apt，把它**照搬了宿主机那份**（宿主机是 WSL ⇒ 那份指向 172.18.x.x，
+#      板子上**根本到不了** ✗）⇒ 直接打进卡里 ⇒ **每张新卡都没有 DNS**、**装不了任何包** ✗
+#      🧪 2026-12-14 实测过：那张卡上 `apt-get update` 报 `getaddrinfo … Device or resource busy` ✗
+#   ⭐ 正解：做成**软链**交给 systemd-resolved（= Debian **本来该有的样子** ✓）——
+#      它会把 **netplan / DHCP 给的那些 DNS** 供出来 ✓ ⇒ ⛔ 这里**不写死任何地址**
+#      （DNS 是"**这台机器所在网段**"的事实 ⇒ 写死就"换网即废" ✗ —— 见 01-准则的「通用 vs 特有」）
+#   ⭐ 判据（在板上、一烧出来就能跑）：`getent hosts <任意域名>` 能解析 ✓
+#      （🧪 2026-12-14 板上实测：坏的时候报"解析不了"，换回软链后**当场能解析** ✓）
+case "$(readlink "$MNT/etc/resolv.conf" 2>/dev/null)" in
+/run/systemd/resolve/*) : ;;   # ⭐ 已经是"交给 resolved"那一类 ⇒ **别动它** ✓（幂等）
+*) ln -sf /run/systemd/resolve/stub-resolv.conf "$MNT/etc/resolv.conf" ;;
+esac
 
 umount -R "$MNT"; rmdir "$MNT"; MNT=""
 # ⚠️ fsck 要对【分区】跑，不能对整个镜像跑（那前面是分区表，不是 ext4）

@@ -585,28 +585,22 @@ cat > "$MNT/etc/apt/apt.conf.d/99-no-auto-upgrade" <<'APTCONF'
 APT::Periodic::Enable "0";
 APTCONF
 
-# ── ⭐⭐ 主机密钥：**这张镜像专属的一把**（[D-048] ②）────────────────────
+# ── ⭐⭐ 主机密钥：**不绑这张镜像** —— 改成【绑这块板子】（[D-048] ② · 用户 2026-15 定）──
 #
-#   🧪 2026-15 量到的两件事：
+#   🧪 走过来的路（记下来，免得又走回去）：
 #     ① 基线里那把是**构建容器**生成的（垃圾 ✗ —— 注释字段写着 `root@7537e8a5b975` ✓）
-#     ② **卡上那把是首启那一步【在卡上】重新生成的** ✗
-#        （把镜像里那份与卡上跑起来之后那份**对指纹** ⇒ 不一样 ✓ 坐实）
-#   ⭐ 需求（第一性）：**同一张 `.img` 反复烧 ⇒ 永远同一把** ✓ ——
-#      这靠"每次烧完手工推一把"**做不到** ✗ ⇒ **只能落在镜像这一层** ✓
-#   ⭐ 做法：组卡这一刻**现生成**一把（无口令 ✓ —— 主机密钥要能无人值守地用 ✓）
-#      ⇒ 同一张 .img 反复烧**不变** ✓；重新 `make image` 才换（那是你的一次有记录动作 ✓）；
-#         卡与卡之间仍**各不相同** ✓（"发给别人"那种分发场景 ⇒ 到时再加"按卡个性化" ✓ 见 D-044）
-#   ⚠️ 还要**压过** firstrun 的重生成 ✗ ⇒ 另存一份"待用"，
-#      由 `board/hostkeys` 那个 oneshot 单元（排在 firstrun **之后** ✓）放回 ✓
-#   ⛔ 私钥**不进版本库** ✓（它只活在**这张 .img** 里 ✓）
-#   ⚠️ 只做 **ed25519** —— 客户端**优先协商**的就是它 ✓（ecdsa/rsa 换不换不影响这一点 ✓）
-rm -f "$MNT/etc/ssh/ssh_host_ed25519_key" "$MNT/etc/ssh/ssh_host_ed25519_key.pub"
-ssh-keygen -q -t ed25519 -N '' -C 'board@radxa_platform' -f "$MNT/etc/ssh/ssh_host_ed25519_key"
-install -d -m 755 "$MNT/usr/local/share/board-ssh-host-keys"
-install -m 600 "$MNT/etc/ssh/ssh_host_ed25519_key"     "$MNT/usr/local/share/board-ssh-host-keys/"
-install -m 644 "$MNT/etc/ssh/ssh_host_ed25519_key.pub" "$MNT/usr/local/share/board-ssh-host-keys/"
-printf '    ⭐ 这张镜像的主机密钥指纹（ed25519）：%s\n' \
-    "$(ssh-keygen -lf "$MNT/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null | awk '{print $2}')"
+#     ② 然后试过"**每张镜像一把**" ⇒ ⚠️ **每次 `make image` 都要换一把** ✗
+#        ⇒ 恰恰制造了"known_hosts 老要清"那件事 ✗，而安全上**一点没多** ✓
+#     ③ ⭐ 第一性看：主机密钥的用途是**标识【这块板子】**
+#        ⇒ 就该**绑机器**，⛔ 不该绑构建产物 ✓
+#   ⭐ 所以现在：**镜像里不放钥匙** ✓（让首启那一步照旧生成它自己的 ✓）——
+#      烧完卡，由宿主机**推一把"这块板的"**上去（`sh tools/board-key.sh <板子IP>` ✓ ·
+#      私钥留在 `cache/` 凭据区 ✓ 不进版本库 ✓）
+#      ⇒ ⭐ 重烧不变 ✓ · **换镜像也不变** ✓✓ · **镜像发给别人不自带钥匙** ✓✓
+#   ⚠️ `board/hostkeys` 那个单元**留着**：它只在"镜像里带了待用那份"时才动手 ✓
+#      —— 现在镜像不带 ⇒ 它**空转**（无害 ✓；将来若换回"绑镜像"那套它还在 ✓）
+#   📌 判据（板上）：`ssh-keyscan -t ed25519 <板子> | ssh-keygen -lf -` == 宿主机 `cache/board-ssh/` 那份 ✓
+#      （⚠️ 烧完、**还没推**之前，它仍是首启生成的那把 —— 推完才该是我们那把 ✓）
 
 # ── ⭐⭐ 出卡之前：把 /etc/resolv.conf 交回 systemd-resolved（[D-046]）────────────
 #

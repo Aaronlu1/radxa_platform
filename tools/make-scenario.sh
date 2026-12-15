@@ -124,6 +124,7 @@ if [ "$(mach_get log.sd)" = off ]; then
     SERVICES="$SERVICES radxa-log-ram"
 fi
 BINS="$(scen_get tools)"
+LIBS="$(scen_get libs)"
 # ⭐⭐ 场景写的是 **角色名**（`modules = audio head-imu`），
 #    这里把它**展开成型号** —— `角色 → 型号` 的表在 machine.conf（`kernel.module.<角色>`）。
 #    ⚠️ 为什么要这层：场景**不该知道型号**（型号属这台机器，见 board/README 〇）；
@@ -297,6 +298,42 @@ for b in $BINS; do
     install -m 755 "$PREBUILT/$b" "$STAGE/usr/local/bin/$b"
     n_file=$((n_file + 1))
     printf '    %-24s → /usr/local/bin/\n' "$b"
+done
+
+# ── 第三方运行库（`libs =`）→ /usr/lib/ ────────────────────────────
+#
+#   ⭐ **为什么单开这一类**：`tools=` 那条路**硬绑死** `/usr/local/bin` + `755`
+#      （见它上面那行 `install -m 755 … "$STAGE/usr/local/bin/$b"`）——
+#      一个 `.so` 走那条路**会装错地方** ✗（动态链接器只在 /usr/lib 那些地方找 ✓）
+#   ⭐ 源头仍走 **`cache/prebuilt/`**（同 `tools=` 那条纪律 ✓：**声明的必须在 prebuilt 里**，
+#      不存在就当场失败 ✓）—— ⛔ **不在这里编东西**（那是 `make build` 的活 ✓）
+#   ⚠️⚠️ **文件名 ≠ 运行时找的那个名字**（🧪 2026-14 实测过）：
+#      真文件叫 `librockchip_mpp.so.0`，而它的 **SONAME 是 `librockchip_mpp.so.1`**
+#      （程序 `NEEDED` 要的也是 `.so.1` ✗）⇒ **只装 `.so.0` 的话运行时找不到** ✗
+#      ⇒ 所以场景里要**明写出那条软链**（两个名字并列写在一格里 ✓）
+#   ⭐ 写法（空格分隔多项 · 每项 `源文件名[=运行时要找的名字]` —— 照 `env.<服务>` 的 `K=V` 习惯 ✓）：
+#        libs = librockchip_mpp.so.0=librockchip_mpp.so.1
+echo
+echo "==> 第三方运行库（cache/prebuilt/ → /usr/lib/）"
+for l in $LIBS; do
+    src="${l%%=*}"; link=""
+    case "$l" in *=*) link="${l#*=}" ;; esac
+    if [ ! -f "$PREBUILT/$src" ]; then
+        echo "❌ 场景 $NAME 声明了运行库「$src」，但 $PREBUILT/$src 不存在" >&2
+        echo "   → 先把编好的库放进 cache/prebuilt/（配方见 board/mpp/README.md），或从场景里去掉。" >&2
+        exit 1
+    fi
+    # ⚠️ 用 `-D`（它会建好上级目录 ✓）：🧪 第一版没写 ⇒ 当场报
+    #    `install: cannot create regular file '…/usr/lib/…': No such file or directory` ✗
+    #    （`/usr/local/bin` 那条路之所以不用，是因为它在更早的步骤里已经被建好了 ✓）
+    install -D -m 644 "$PREBUILT/$src" "$STAGE/usr/lib/$src"
+    n_file=$((n_file + 1))
+    if [ -n "$link" ]; then
+        ln -sf "$src" "$STAGE/usr/lib/$link"
+        printf '    %-28s → /usr/lib/ ＋软链 %s\n' "$src" "$link"
+    else
+        printf '    %-28s → /usr/lib/\n' "$src"
+    fi
 done
 
 # ── 内核模块 ──────────────────────────────────────────────────────

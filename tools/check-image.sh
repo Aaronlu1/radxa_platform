@@ -159,11 +159,13 @@ if [ -n "$SCEN_MODS" ]; then
     done
 fi
 
-# ── ⭐ 卡里的二进制 == cache/prebuilt/ 里那份（防装了个【旧的】进去）──
+# ── ⭐ 卡里的二进制 / 运行库 == cache/prebuilt/ 里那份（防装了个【旧的】进去）──
 #    清单**从卡里现读**：凡是 cache/prebuilt/ 里有同名的，就该逐字节相同。
-echo "   · 卡里的二进制 == cache/prebuilt/ 里那份"
+#    ⭐ `/usr/lib` 也扫（2026-15 加）：第三方运行库走场景的 `libs =` 那条路进卡 ✓
+#       ⚠️ 那里面绝大多数文件在 prebuilt 里**没有同名**的 ⇒ 自动跳过 ✓（不拖慢、不误报 ✓）
+echo "   · 卡里的二进制 / 运行库 == cache/prebuilt/ 里那份"
 n_bin=0
-for b in "$M"/usr/local/bin/* "$M"/usr/local/sbin/*; do
+for b in "$M"/usr/local/bin/* "$M"/usr/local/sbin/* "$M"/usr/lib/*; do
     [ -f "$b" ] || continue
     n="$(basename "$b")"
     [ -f "cache/prebuilt/$n" ] || continue          # 不是从 prebuilt 来的（比如 .sh 脚本）

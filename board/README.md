@@ -157,13 +157,16 @@ services/<工具>/          ⭐ Cargo 项目（Rust）—— **不在这层**
 
 ### 怎么写一个场景
 
-`board/scenarios/<名字>.conf`，**五个键**（值按空格分隔）：
+`board/scenarios/<名字>.conf`，**六个键**（值按空格分隔）：
 
 ```
 desc           = 一句话（写进包的元数据）
 services       = board/machine.conf 里的**systemd 服务名**
 kernel_modules = ⭐ **内核模块的【角色】名**（型号在 machine.conf 的 `kernel.module.<角色>`）
 tools          = cache/prebuilt/ 里的**命令行工具**（不是服务的那些：探针、调试工具）
+libs           = ⭐ **第三方运行库** → `/usr/lib/`（也取自 cache/prebuilt/）
+                 ⚠️ 写法是 `源文件名[=运行时要找的名字]` —— 两个名字往往不一样 ✗
+                 （🧪 `librockchip_mpp.so.0` 的 SONAME 是 `librockchip_mpp.so.1` ⇒ 两个都写 ✓）
 env.<服务>     = ⭐ 本场景对这条服务的**覆盖**（格式同 machine.conf：`K=V K2=V2`）
 ```
 

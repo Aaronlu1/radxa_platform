@@ -51,12 +51,32 @@ cmake --build /home/k/mpp-build -j"$(nproc)"
 # 装（⚠️ 目标目录还没定 —— 见下面"还没做的"）
 ```
 
-## ⏳ 还没做的（**"进卡"那半**）
+## ✅ "进卡"这一半：**做完了**（用户 2026-14 拍板走 A）
 
-- ⚠️⚠️ **这个库还没进卡**：`cache/prebuilt/` 里**没有它** ✗
-  （对照：`librknnrt.so` **在** `cache/prebuilt/` ✓ —— 但 ⭐ **没有任何场景的 `tools=` 列出它** ✗
-   ⇒ 也就是说 **NPU 那套"第三方库怎么进卡"我还没找到现成机制** ✓ 这点我不编 ✓）
-  ⇒ ② 本体做出来那一天，得先把"**第三方 `.so` 怎么进场景包**"这条定下来 ✓
-- ⏳ **② 本体**（把这条硬编路接进 camd / webd 的对外形状）还没做 ✓
+- ⭐⭐ **给场景包加了一类角色 `libs =`**（[make-scenario.sh](../../tools/make-scenario.sh)）——
+  因为 `tools=` 那条路**硬绑死** `/usr/local/bin` + `755` ✗，一个 `.so` 走那条路**会装错地方** ✗
+  · 写法：`源文件名[=运行时要找的名字]`（照 `env.<服务>` 的 `K=V` 习惯 ✓ · 空格分隔多项 ✓）
+  · 源头仍走 **`cache/prebuilt/`** ✓（同 `tools=` 那条纪律：**声明的必须在 prebuilt 里，不在就当场失败** ✓）
+  · 场景那一行：`libs = librockchip_mpp.so.0=librockchip_mpp.so.1` ✓（见 [camera.conf](../scenarios/camera.conf)）
+  · 判据：`tools/check-image.sh` 的"卡里 == prebuilt"那一段**扩到 `/usr/lib`** ✓
+- 🧪 **验过（出一次场景包）**：包里的 `/usr/lib/` 是
+  `librockchip_mpp.so.0`（**3116648 字节** ✓ 真文件）+ **软链 `librockchip_mpp.so.1 -> librockchip_mpp.so.0`** ✓
+  ⚠️ **第一版就有 bug**（`install` 不会替你建 `/usr/lib` ⇒ 当场报 `No such file or directory` ✗）
+  ⇒ 改用仓库惯用的 `install -D` ✓（🔁 **这正是"真跑一次"的价值** ✓）
+- ⚠️ **`cache/prebuilt/` 里那份 `.so` 是从【板上编完 scp 回来】的**（来源 (i) ✓）——
+  命令记在这儿，**所以它是可复现的** ✓：
+  ```
+  # 板上：按"② 板上编 + 装"那一节编出来之后
+  scp k@<板子>:/home/k/mpp-build/mpp/librockchip_mpp.so.0 cache/prebuilt/
+  ```
+  ⚠️ 它**不在 `make prebuilt` 的清单里**（那份清单是从 workspace 成员反推的 ✗，MPP 不是我们的 crate ✓）
+  ⇒ 也就是说 **`cache/prebuilt/` 里会有一样东西是"手工放进去的"** ✗ ⇒ ⭐ 后来的人看这一节 ✓
+
+## ⏳ 还没做的
+
+- ⏳ **② 本体**（把这条硬编路接进 camd / webd 的对外形状）—— 现在卡上那份库**还没有东西链接它** ✓
 - ⚠️ 同一类还漏着的设备：**`/dev/rga` 仍是 `crw------- root root`** ✗
   （② 的**编码**不用它 ✓，但 **2.2 双流/缩放**要它 ✓）⇒ 到那一步再补一条规则 ✓
+- ⚠️ NPU 那处**同款的洞**：`librknnrt.so` 在 `cache/prebuilt/` ✓ 但**没有任何场景声明它** ✗
+  ⇒ ⭐ 现在**有地方可以声明了**（`libs =` ✓）—— 只是**没有哪个场景需要它**（没有 npu 场景 ✓）
+  ⇒ 到"用 NPU 那个场景"出现时，直接写一行 `libs = librknnrt.so` ✓

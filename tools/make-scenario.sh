@@ -123,6 +123,13 @@ SERVICES="$(scen_get services)"
 if [ "$(mach_get log.sd)" = off ]; then
     SERVICES="$SERVICES radxa-log-ram"
 fi
+# ⭐ SSH 主机密钥那个单元也是**机器事实**（[D-048] ②）—— ⚠️ 同理**在这里自动加**，
+#    ⛔ 不让每个场景的 `services` 都去写一遍 ✓（那会让"换台机器不改场景"这条规矩破功：
+#      它**不是**"这张卡干什么"，而是"**每张卡的主机密钥都该是这张镜像专属的那把**" ✓）
+#    ⚠️ 它**没有开关**（不像上面 `radxa-log-ram` 那样看 `log.sd`）：无条件加 ✓
+#    🔁 为什么必须先有它：🧪 量到 **firstrun 会在卡上重新生成主机密钥** ✗ ⇒
+#       组卡时生成的那把会被顶掉 ⇒ 同一张 .img 反复烧就换了钥匙 ✗（详见 board/hostkeys/）
+SERVICES="$SERVICES hostkeys"
 BINS="$(scen_get tools)"
 LIBS="$(scen_get libs)"
 # ⭐⭐ 场景写的是 **角色名**（`modules = audio head-imu`），

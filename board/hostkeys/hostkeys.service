@@ -1,0 +1,19 @@
+[Unit]
+Description=把这块板的 SSH 主机密钥放回（压过 armbian-firstrun 的重生成 · D-048）
+# ⚠️ ⛔ 这里不写 Documentation= —— 出处就在本目录那个脚本的开头注释里 ✓
+#    （⚠️ 而且 systemd 的 unit 文件**不支持行尾 # 注释**：那样它会被当成值的一部分 ✗）
+# ⚠️⚠️ **必须排在 firstrun 之后** —— 它才是"在卡上重新生成密钥"的那个 ✗
+#    🧪 量到的证据在 board/hostkeys/restore-host-keys.sh 的开头 ✓
+After=armbian-firstrun.service
+Wants=armbian-firstrun.service
+# ⚠️ ⛔ 不写 Before=ssh.service：firstrun 发生在后面，那样会**成环** ✗
+#    ⇒ 顺序上只管"在 firstrun 之后"，重启 ssh 那一步交给脚本自己做 ✓
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/restore-host-keys.sh
+# ⚠️ 它是**一锤子**的事（开机把密钥摆对），⛔ 不需要常驻、也不需要重启策略 ✓
+
+[Install]
+WantedBy=multi-user.target

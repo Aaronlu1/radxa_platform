@@ -585,6 +585,29 @@ cat > "$MNT/etc/apt/apt.conf.d/99-no-auto-upgrade" <<'APTCONF'
 APT::Periodic::Enable "0";
 APTCONF
 
+# ── ⭐⭐ 主机密钥：**这张镜像专属的一把**（[D-048] ②）────────────────────
+#
+#   🧪 2026-15 量到的两件事：
+#     ① 基线里那把是**构建容器**生成的（垃圾 ✗ —— 注释字段写着 `root@7537e8a5b975` ✓）
+#     ② **卡上那把是首启那一步【在卡上】重新生成的** ✗
+#        （把镜像里那份与卡上跑起来之后那份**对指纹** ⇒ 不一样 ✓ 坐实）
+#   ⭐ 需求（第一性）：**同一张 `.img` 反复烧 ⇒ 永远同一把** ✓ ——
+#      这靠"每次烧完手工推一把"**做不到** ✗ ⇒ **只能落在镜像这一层** ✓
+#   ⭐ 做法：组卡这一刻**现生成**一把（无口令 ✓ —— 主机密钥要能无人值守地用 ✓）
+#      ⇒ 同一张 .img 反复烧**不变** ✓；重新 `make image` 才换（那是你的一次有记录动作 ✓）；
+#         卡与卡之间仍**各不相同** ✓（"发给别人"那种分发场景 ⇒ 到时再加"按卡个性化" ✓ 见 D-044）
+#   ⚠️ 还要**压过** firstrun 的重生成 ✗ ⇒ 另存一份"待用"，
+#      由 `board/hostkeys` 那个 oneshot 单元（排在 firstrun **之后** ✓）放回 ✓
+#   ⛔ 私钥**不进版本库** ✓（它只活在**这张 .img** 里 ✓）
+#   ⚠️ 只做 **ed25519** —— 客户端**优先协商**的就是它 ✓（ecdsa/rsa 换不换不影响这一点 ✓）
+rm -f "$MNT/etc/ssh/ssh_host_ed25519_key" "$MNT/etc/ssh/ssh_host_ed25519_key.pub"
+ssh-keygen -q -t ed25519 -N '' -C 'board@radxa_platform' -f "$MNT/etc/ssh/ssh_host_ed25519_key"
+install -d -m 755 "$MNT/usr/local/share/board-ssh-host-keys"
+install -m 600 "$MNT/etc/ssh/ssh_host_ed25519_key"     "$MNT/usr/local/share/board-ssh-host-keys/"
+install -m 644 "$MNT/etc/ssh/ssh_host_ed25519_key.pub" "$MNT/usr/local/share/board-ssh-host-keys/"
+printf '    ⭐ 这张镜像的主机密钥指纹（ed25519）：%s\n' \
+    "$(ssh-keygen -lf "$MNT/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null | awk '{print $2}')"
+
 # ── ⭐⭐ 出卡之前：把 /etc/resolv.conf 交回 systemd-resolved（[D-046]）────────────
 #
 #   ⚠️ 上面为了让 chroot 里能 apt，把它**照搬了宿主机那份**（宿主机是 WSL ⇒ 那份指向 172.18.x.x，

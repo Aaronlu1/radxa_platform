@@ -564,6 +564,27 @@ echo "provisioning done: \$(date -Is) host=\$(hostname)" > /root/.provisioned
 EOF
 chmod 755 "$MNT/root/provisioning.sh"
 
+# ── ⭐⭐ 关掉卡上的【自动升级】（2026-15 加 · [D-048]）──────────────────
+#
+#   ⚠️ 起因是**量出来的**，不是想出来的：这套镜像上 apt 的定时器**是开的** ——
+#      🧪 板上实测：`apt-daily.timer`（**21 天** update ✓）· `apt-daily-upgrade.timer`
+#      （**7 天** upgrade ✓，而且**当天 34 分钟前刚跑过一次** ✗）；配置里写着
+#      `APT::Periodic::Update-Package-Lists "21"` / `Unattended-Upgrade "7"` ✓
+#   ⚠️⚠️ **它是静默的**：以前 DNS 坏着（D-046）⇒ 这些定时器**一直在失败**，谁都没发现 ✓；
+#      ⭐ DNS 一修好 ⇒ **卡会真的开始自己联网升级** ✗ ⇒ 装上来的包**版本自己会漂** ✗
+#      ⇒ 与「**可复现 / 可判定**」直接冲突 ✗
+#      （⚠️ 而且 [drift.sh] 把 `/etc/apt/…` 与 `/var/lib/apt/lists` **列进了忽略名单** ✗ ⇒ 漂了也看不见 ✗）
+#   ⭐ 判：**"升级"这件事挪到【构建期】**（照 `i2c-tools` 那条：`make-image` 的 chroot 里 apt ✓ 已 baked ✓）——
+#      卡上⛔ **不该有"自己会变"的东西** ✓（这是「通用 vs 特有」+「先量后定」的落点 ✓）
+#   ⚠️ 它**只关"定时自动"**：`APT::Periodic::Enable "0"` 是 `apt.systemd.daily` 自己认的开关 ✓
+#      ⇒ 手工敲 `apt-get` 照旧能用 ✓（要修卡的时候不会把自己锁死 ✓）；
+#      定时器本身还在、到点还是会 fire —— 只是那支脚本一进门就退出 ✓（无害 ✓）
+cat > "$MNT/etc/apt/apt.conf.d/99-no-auto-upgrade" <<'APTCONF'
+// ⭐ 关掉"定时自动升级"（为什么见 tools/make-image.sh 里那段注释 · 决策 D-048）
+// ⚠️ 手工敲 apt-get 不受影响 ✓；真要升级就在【构建期】升 ✓
+APT::Periodic::Enable "0";
+APTCONF
+
 # ── ⭐⭐ 出卡之前：把 /etc/resolv.conf 交回 systemd-resolved（[D-046]）────────────
 #
 #   ⚠️ 上面为了让 chroot 里能 apt，把它**照搬了宿主机那份**（宿主机是 WSL ⇒ 那份指向 172.18.x.x，

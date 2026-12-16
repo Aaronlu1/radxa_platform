@@ -1,7 +1,9 @@
 # S3 仿真结果 —— 控制环该多快？
 
 脚本：`balance.py`（纯标准库 + 已装的 numpy 没用到，刻意如此）
-运行：`cd ~/radxa_platform/p3-app/control-loop-sim && uv run python balance.py`
+运行：`cd sim && uv run python balance.py`（在**仓库根**跑 —— ⛔ 不写死别人家的目录；
+🔁 原来写的是 `~/radxa_platform/p3-app/control-loop-sim`，那个路径**早就不存在了** ✗ ——
+和 `tools/selfcheck.sh` 里那个 `p1-base/` 是**同一类死指针**）
 
 ---
 

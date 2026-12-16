@@ -26,9 +26,24 @@ mkdir -p "$KEYDIR"
 chmod 700 "$KEYDIR"
 if [ ! -f "$KEY" ]; then
     echo "==> cache/board-ssh/ 里还没有钥匙 ⇒ **现生成一把【这块板专属】的** ✓（以后不再变 ✓）"
-    ssh-keygen -q -t ed25519 -N '' -C 'board@radxa_platform' -f "$KEY"
+    # ⭐ 注释字段 = **这台机器的名字**（`board/machine.conf` 的 `machine.name` · [D-049]）——
+    #    ⛔ 不再写死 `radxa_platform`（消费者那儿钥匙会写着别人的名字）
+    #    ⚠️ 它**只在"这次生成"时生效** —— 已经生成的那把不会跟着变（要换就删掉 `cache/board-ssh/` 重新生成 ✓）
+    KEYCOMMENT="${MACHINE_NAME:-$(sed -n 's/^machine\.name *= *//p' "$HERE/board/machine.conf" 2>/dev/null | head -1)}"
+    [ -n "$KEYCOMMENT" ] || KEYCOMMENT=board@radxa_platform
+    ssh-keygen -q -t ed25519 -N '' -C "$KEYCOMMENT" -f "$KEY"
 fi
 printf '    这块板的指纹：%s\n' "$(ssh-keygen -lf "$KEY.pub" | awk '{print $2}')"
+
+# ⭐⭐ 上推之前**先自证这对钥匙配得上**（⚠️ 这道检查是拿"失联"换来的）：
+#    sshd 若因为"私钥/.pub 配不上"而起不来 ⇒ **这块板子在远端 ⇒ 没有任何通道能进去了** ✗
+#    （要人到机器旁边才救得回来 —— 所以这道自证必须在上推【之前】做 ✓）
+PUB="$(ssh-keygen -y -f "$KEY" 2>/dev/null | awk '{print $1, $2}')" \
+    || { echo "❌ 读不出私钥（$KEY）⇒ ⛔ 不推" >&2; exit 1; }
+GEN="$(awk '{print $1, $2}' "$KEY.pub")"
+[ "$PUB" = "$GEN" ] \
+    || { echo "❌ 私钥和 $KEY.pub 配不上 ⇒ ⛔ 不推（推上去 sshd 起不来 = 这块板子失联 ✗）" >&2; exit 1; }
+echo "    自证过：私钥 ↔ .pub 配得上 ✓（推上去 ssh 起得来的前提 ✓）"
 
 echo "==> 送上去（⛔ 私钥只走这一趟 ssh ✓）"
 scp -q -o BatchMode=yes "$KEY"     "$U@$IP:/tmp/ssh_host_ed25519_key"

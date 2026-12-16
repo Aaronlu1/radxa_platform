@@ -153,7 +153,7 @@ def to_win_path(p):
 
     ⚠️⚠️ **前缀必须是 `\\\\wsl$\\<发行版>`，⛔ 不用 `wslpath -w` 默认给的 `\\\\wsl.localhost\\…`**：
        🧪 2026-12-05 查了你这台 VS Code 的窗口记录（`workspaceStorage/*/workspace.json`）——
-       本仓库那个窗口的 URI 是 `file://wsl%24/Ubuntu-24.04/home/k/radxa_platform`，
+       本仓库那个窗口的 URI 是 `file://wsl%24/<发行版>/<仓库绝对路径>`，
        **用的就是 `wsl$` 这种写法**。给它一个 `wsl.localhost` 形式的路径，
        它有可能是**另一个位置** ⇒ 又变成"新开一个窗口 + trust 提示" ✗（同用户 12-05 报的那条）。
        ⭐ 所以前缀**自己拼**（`wslpath` 只会给 `wsl.localhost` 那种）。
@@ -438,7 +438,7 @@ def main():
     #    🧪 2026-12-05 用户报："为什么不是当前根目录（cache/trace_demo）里 ——
     #       现在从外面的目录打开会有 trust 问题，默认打开的方式也不对，都是目录引起的"
     #    ⭐ 根因：`~/traces` **在 VS Code 那个窗口的文件夹之外**（你的窗口开的是
-    #      `\\\\wsl$\\Ubuntu-24.04\\home\\k\\radxa_platform`）⇒ 打开里面的文件 =
+    #      `\\\\wsl$\\<发行版>\\<仓库绝对路径>`）⇒ 打开里面的文件 =
     #      **另开一个窗口 + "是否信任此文件夹"** ✗
     #    ⇒ 放进仓库里：① 落在**同一个窗口**（无 trust 提示、不开新窗）
     #                ② `cache/` **本来就不进版本库**（.gitignore）✓ 不会污染 git

@@ -518,6 +518,28 @@ BUILD_DIRTY=\"no\"
 ").as_deref(), Some("v1.2.3 · "));
     }
 
+    /// ⭐ **这台机器叫什么**（网页副标题那一行）—— 值来自卡里的 `NAME`（[D-049]）。
+    ///    🧪 立这条碑的原因：那儿原先**写死**着 `"Radxa Zero 3w"` ⇒ 消费者装上去，
+    ///    页面上写着**别人的板名**，而分层判据 B 条一直是绿的（它只认芯片型号）。
+    #[test]
+    fn 卡名要从版本戳里读_读不到就不显示() {
+        let s = "# 注释
+NAME=\"Radxa Zero 3w\"
+VERSION=\"0.1.0\"
+";
+        assert_eq!(parse_release_name(s).as_deref(), Some("Radxa Zero 3w"));
+        // ⚠️ 读不到 → None ⇒ 页面上那一行**不出现**（⛔ 不编一个名字出来）
+        assert_eq!(parse_release_name("VERSION=\"0.1.0\"
+"), None);
+        // ⚠️ 空值也算**没配**（⛔ 不显示一个空名字）
+        assert_eq!(parse_release_name("NAME=\"\"
+"), None);
+        assert_eq!(parse_release_name(""), None);
+        // ⚠️ 名字里带空格 / 中文都要一字不差地留下来
+        assert_eq!(parse_release_name("NAME=\"小鸭子 robot 1 号\"
+").as_deref(), Some("小鸭子 robot 1 号"));
+    }
+
     /// ⭐⭐ 这条是给一个**真踩过的坑**立的碑：**"还没抓过帧"不是"抓帧失败"**。
     ///
     /// 🧪 症状：开机后摄像头那块一直显示「故障」，点一次「抓取」就好了。

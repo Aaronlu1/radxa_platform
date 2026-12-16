@@ -110,19 +110,40 @@ pub(crate) fn card_version() -> Option<String> {
 /// ⚠️ 判据在这儿而不是在文件读取那儿：**能脱机验的就别上板**。
 ///    ⚠️ 读不到 `VERSION`（或它是空的）→ `None`，**不编**。
 pub(crate) fn parse_release(s: &str) -> Option<String> {
-    let get = |k: &str| {
-        let pfx = format!("{k}=\"");
-        s.lines()
-            .find_map(|l| l.strip_prefix(pfx.as_str()))
-            .map(|v| v.trim_end_matches('"').to_string())
-    };
-    let ver = get("VERSION").filter(|v| !v.is_empty())?;
-    let commit = get("BUILD_ID").unwrap_or_default();
-    let dirty = get("BUILD_DIRTY").unwrap_or_default();
+    let ver = release_field(s, "VERSION").filter(|v| !v.is_empty())?;
+    let commit = release_field(s, "BUILD_ID").unwrap_or_default();
+    let dirty = release_field(s, "BUILD_DIRTY").unwrap_or_default();
     Some(format!(
         "v{ver} · {commit}{}",
         if dirty == "yes" { "（脏）" } else { "" }
     ))
+}
+
+/// 从 `/etc/radxa-platform-release` 里**取一个字段**（格式 `KEY="value"`）。
+/// ⚠️ 取不到 → `None`（⛔ 不编默认值 —— 同 `parse_release` 那条）。
+pub(crate) fn release_field(s: &str, k: &str) -> Option<String> {
+    let pfx = format!("{k}=\"");
+    s.lines()
+        .find_map(|l| l.strip_prefix(pfx.as_str()))
+        .map(|v| v.trim_end_matches('"').to_string())
+}
+
+/// ⭐ **这台机器（这个消费者）叫什么** —— 读 `/etc/radxa-platform-release` 的 `NAME`。
+///
+/// ⭐ 页面副标题（"硬件主控"）那一行就是它。**原先写死 `"Radxa Zero 3w"`** ✗ ——
+///    消费者把这一套装到自己那台机器人上，页面上还写着别人的板名。
+///    值来自 `board/machine.conf` 的 `machine.name` ⇒ **一处写、多处读** ✓
+///    （[D-049]：出处是 `SuperDuck` 的回传单 §1.2；那条是"判据漏掉的那一处"）
+/// ⚠️ 读不到 → `None` ⇒ **页面那一行不出现**（⛔ 不编一个名字出来 —— 同 `card_version` 那条）。
+pub(crate) fn card_name() -> Option<String> {
+    let s = fs::read_to_string("/etc/radxa-platform-release").ok()?;
+    parse_release_name(&s)
+}
+
+/// `card_name` 的**解析**（纯函数 —— 好测，同 `parse_release` 那条"能脱机验的就别上板"）。
+/// ⚠️ 空值（`NAME=""`）也算**没配** → `None`（⛔ 不显示一个空名字）。
+pub(crate) fn parse_release_name(s: &str) -> Option<String> {
+    release_field(s, "NAME").filter(|v| !v.trim().is_empty())
 }
 
 /// 读一条**机器特有的配置**。

@@ -509,12 +509,22 @@ chmod 640 "$MNT/etc/webd.auth"
 chown 0:4 "$MNT/etc/webd.auth" 2>/dev/null || true   # root:adm（webd 服务在那个组里）
 echo "    /etc/webd.auth（640 root:adm）"
 
+# ⭐ 卡名 = **这台机器的显示名**（`board/machine.conf` 的 `machine.name` · [D-049]）——
+#    ⛔ 不再写死 `radxa_platform`：换一块板 / 换一个消费者，**改那一行**，别的都跟着读它 ✓
+#    （谁读它：网页副标题 · USB 的三个身份串 —— 见 machine.conf 一·七）
+#    ⚠️ 读不到就**退回老值**并**当场说一声**（⛔ 不去猜一个名字出来 —— 同 kernel.version 那条）
+MACHINE_NAME="$(conf_get machine.name)"
+if [ -z "$MACHINE_NAME" ]; then
+    echo "⚠️ board/machine.conf 里没有 machine.name ⇒ 这张卡的 NAME 退回 radxa_platform（老行为）" >&2
+    MACHINE_NAME=radxa_platform
+fi
+
 # ⭐ 版本戳进镜像 —— 开机后 `cat /etc/radxa-platform-release` 就知道这是哪张卡。
 #    格式仿 /etc/os-release（KEY=value，能被 shell source）。
 {
     echo "# 这张卡是什么版本 —— 由 tools/make-image.sh 构建时写入，**别手改**"
     echo "# 格式仿 /etc/os-release（KEY=value）"
-    echo "NAME=\"radxa_platform\""
+    echo "NAME=\"$MACHINE_NAME\""
     echo "VERSION=\"$VER\""
     echo "VERSION_ID=\"$VER\""
     echo "SCENARIO=\"$S\""          # ⭐ 这张卡是哪个场景（"多个 demo"靠它分辨）
@@ -597,8 +607,12 @@ APTCONF
 #      烧完卡，由宿主机**推一把"这块板的"**上去（`sh tools/board-key.sh <板子IP>` ✓ ·
 #      私钥留在 `cache/` 凭据区 ✓ 不进版本库 ✓）
 #      ⇒ ⭐ 重烧不变 ✓ · **换镜像也不变** ✓✓ · **镜像发给别人不自带钥匙** ✓✓
-#   ⚠️ `board/hostkeys` 那个单元**留着**：它只在"镜像里带了待用那份"时才动手 ✓
-#      —— 现在镜像不带 ⇒ 它**空转**（无害 ✓；将来若换回"绑镜像"那套它还在 ✓）
+#   ⚠️ `board/hostkeys` 那个单元**已拆**（2026-12-15 用户定 —— 连同 `board/hostkeys/` 目录、
+#      machine.conf 那一行、make-scenario 里自动加它那段一起拆 ✓）：
+#      🧪 拆之前核过新镜像（`…-5635936.img`）：镜像里**不带待用那把** ⇒ 那单元**空转**
+#      （脚本找不到 `/usr/local/share/board-ssh-host-keys/` ⇒ 打印一句就退出 ✓）——
+#      ⛔ 不"留着以防万一"：**"看着在跑、其实没做事"的单元**正是这一路撞的假象形状 ✓
+#      （将来若真要换回"绑镜像"那套：回归上面 ①②③，把它重新接回来即可 ✓）
 #   📌 判据（板上）：`ssh-keyscan -t ed25519 <板子> | ssh-keygen -lf -` == 宿主机 `cache/board-ssh/` 那份 ✓
 #      （⚠️ 烧完、**还没推**之前，它仍是首启生成的那把 —— 推完才该是我们那把 ✓）
 

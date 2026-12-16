@@ -36,31 +36,38 @@ PLATFORM="/dev/ttyS /dev/i2c- /dev/video /dev/snd/pcm ttyS i2c- plughw:"
 
 bad=0
 
-# $1=目录 $2=这条规矩叫什么 $3=token 列表
+# $1=目录 $2=这条规矩叫什么 $3=token 列表（**按空格切**）
 check_dir() {
-    dir="$1"; label="$2"; toks="$3"
+    for tok in $3; do
+        scan_dir "$1" "$2" "$tok"
+    done
+}
+
+# 扫【一个】token —— ⚠️ 单独一个函数，因为**token 可以带空格**（例：`Radxa Zero 3w`）：
+#   上面那层是按空格切的 ⇒ 一个带空格的名字会被切成三段、**每段单独去查** ✗（B2 那条要用它）
+# $1=目录 $2=这条规矩叫什么 $3=**一个** token
+scan_dir() {
+    dir="$1"; label="$2"; tok="$3"
     files=$(find "$dir" -name '*.rs' 2>/dev/null)
     [ -n "$files" ] || return 0
-    for tok in $toks; do
-        hits=$(printf '%s\n' $files | xargs awk -v tok="$tok" '
-            # ⚠️⚠️ `FNR == 1` 这一行**不能少**：awk 的变量**跨文件不清零** ——
-            #    少了它，第一个带 `#[cfg(test)]` 的文件会把**后面所有文件**都跳掉
-            #    （🧪 踩过：core/src/lib.rs 里有测试 → panel.rs 整份被跳过 → 假"干净"）
-            FNR == 1 { t = 0 }
-            /#\[cfg\(test\)\]/ { t = 1 }
-            t { next }
-            {
-                line = $0
-                sub(/\/\/.*$/, "", line)          # 去掉注释（// · /// · //! 都算）
-                if (index(tolower(line), tolower(tok)) > 0)
-                    printf "        %s:%d: %s\n", FILENAME, FNR, $0
-            }')
-        if [ -n "$hits" ]; then
-            printf '  ⛔ %s 里出现了平台事实「%s」：\n' "$label" "$tok"
-            printf '%s\n' "$hits"
-            bad=1
-        fi
-    done
+    hits=$(printf '%s\n' $files | xargs awk -v tok="$tok" '
+        # ⚠️⚠️ `FNR == 1` 这一行**不能少**：awk 的变量**跨文件不清零** ——
+        #    少了它，第一个带 `#[cfg(test)]` 的文件会把**后面所有文件**都跳掉
+        #    （🧪 踩过：core/src/lib.rs 里有测试 → panel.rs 整份被跳过 → 假"干净"）
+        FNR == 1 { t = 0 }
+        /#\[cfg\(test\)\]/ { t = 1 }
+        t { next }
+        {
+            line = $0
+            sub(/\/\/.*$/, "", line)          # 去掉注释（// · /// · //! 都算）
+            if (index(tolower(line), tolower(tok)) > 0)
+                printf "        %s:%d: %s\n", FILENAME, FNR, $0
+        }')
+    if [ -n "$hits" ]; then
+        printf '  ⛔ %s 里出现了不许写死的「%s」：\n' "$label" "$tok"
+        printf '%s\n' "$hits"
+        bad=1
+    fi
 }
 
 echo "== 分层体检：事实对象只许出现在它该在的层 =="
@@ -77,6 +84,21 @@ echo "── B · services/ 里不许有芯片/型号/板名 ──"
 echo "   （要读设备名就**从配置读** —— 见 board/machine.conf 的 drop-in 机制）"
 check_dir services "services" "$FACTS"
 [ "$bad" = "$before" ] && echo "  ✅ 干净"
+
+before=$bad
+echo
+echo "── B2 · services/ 里也不许出现【这台机器的显示名】──"
+echo "   （值从 board/machine.conf 的 machine.name 读 —— 一份数据两处用）"
+#   ⚠️ 为什么单列一条：B 那条的 token 表是**芯片 / 型号** ⇒ ⛔ 它**抓不到"给人看的名字"** ✗
+#      🧪 活证据：services/webd/src/render.rs 原先把板名「Radxa Zero 3w」**写死**在网页副标题上，
+#         而 B 条一直是绿的 —— 2026-12-15 `SuperDuck` 的回传单把它抓出来（[D-049] §1.5）
+MNAME="$(sed -n 's/^machine\.name *= *//p' board/machine.conf 2>/dev/null | head -1)"
+if [ -z "$MNAME" ]; then
+    echo "   ⚠️ machine.conf 里没有 machine.name ⇒ 这条**跳过**（⛔ 不编一个名字去查）"
+else
+    scan_dir services "services" "$MNAME"
+    [ "$bad" = "$before" ] && echo "  ✅ 干净"
+fi
 
 echo
 echo "── C · 依赖方向 ──"

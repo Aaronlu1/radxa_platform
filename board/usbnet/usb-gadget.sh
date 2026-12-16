@@ -41,6 +41,12 @@ FUNCS=${USBNET_FUNCS:-rndis}
 #      换宿主机再换这个值：Windows → `rndis`（在盒驱动，兼容面最广）· Linux/macOS → `ecm`
 # ⚠️ MAC 要**固定**：不然宿主机每次重插都当成一张新网卡（Windows 上尤其烦）
 MAC_BASE=${USBNET_MAC:-02:11:22:33:44}
+# ⭐ **这台机器叫什么** —— 宿主机看到的 USB 三个身份串就用它。
+#    值来自 `board/machine.conf` 的 `machine.name`，经卡里的版本戳传下来
+#    （**一处写、多处读** ✓ · [D-049]）。
+#   ⚠️⚠️ **变量名不能用 `NAME`** —— 上面第 34 行已经有一个 `NAME`（那是**USB 网卡名**）✗
+#   ⚠️ 而且**从文件里取字段**、不是 `source` 它：source 会把那份文件里的 `NAME` 一起灌进来（同上 ✗）
+BOARD_NAME=$(sed -n 's/^NAME *= *//p' /etc/radxa-platform-release 2>/dev/null | head -1 | tr -d '"')
 
 say() { printf '    %s\n' "$*"; }
 die() { printf '❌ %s\n' "$*" >&2; exit 1; }
@@ -91,9 +97,12 @@ do_up() {
     echo 0x0200 > "$G/bcdUSB"
 
     mkdir -p "$G/strings/0x409"
-    echo "radxa-zero3w"       > "$G/strings/0x409/serialnumber"
-    echo "radxa_platform"     > "$G/strings/0x409/manufacturer"
-    echo "radxa-platform net" > "$G/strings/0x409/product"
+    # ⭐ 三个身份串 = **这台机器的名字**（从上面那个 BOARD_NAME 来）——
+    #    ⛔ 不再各写一份字面量（那三个值原先三处不一致：`radxa-zero3w` / `radxa_platform` / `radxa-platform`）
+    #    ⚠️ 各自都留一个 `${…:-}` 覆盖位：消费者想区分（比如 manufacturer 写自己公司）不必改代码 ✓
+    echo "${USBNET_SERIAL:-${BOARD_NAME:-radxa-zero3w}}"        > "$G/strings/0x409/serialnumber"
+    echo "${USBNET_MFR:-${BOARD_NAME:-radxa_platform}}"         > "$G/strings/0x409/manufacturer"
+    echo "${USBNET_PRODUCT:-${BOARD_NAME:-radxa-platform} net}" > "$G/strings/0x409/product"
 
     mkdir -p "$G/configs/c.1/strings/0x409"
     echo "net"  > "$G/configs/c.1/strings/0x409/configuration"

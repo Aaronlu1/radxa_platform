@@ -1,4 +1,4 @@
-# radxa_platform —— Cargo workspace
+# Cargo workspace —— 板上二进制（services/）+ 宿主侧可测的库与仿真
 #
 # ⭐ 为什么要 workspace：**逻辑要被多个二进制共用**。
 #    robotd（控制循环）要同时用到 servoprobe 的飞特协议和 webd 的面板契约 ——

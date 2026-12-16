@@ -1,9 +1,9 @@
 #!/bin/sh
 # 工具链自检 —— S1 的起点
 #
-# 用法：
-#   sh ~/radxa_platform/p1-base/selfcheck.sh
-#   sh ~/radxa_platform/p1-base/selfcheck.sh > ~/radxa_platform/p1-base/selfcheck-$(date +%F).txt
+# 用法（**在仓库根**跑 —— 路径都相对本仓，⛔ 不写别人家的家目录）：
+#   sh tools/selfcheck.sh
+#   sh tools/selfcheck.sh > /tmp/selfcheck-<日期>.txt
 #
 # 设计原则：**每一项都告诉你"它为什么在这里"**，而不是只打一个 ✅。
 # 因为你要的不是"装齐了"，是"知道每一环存在的理由"。

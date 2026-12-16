@@ -1,6 +1,7 @@
-# radxa_platform 的环境设置
+# 本仓的环境设置（PATH / PyPI 镜像）
 #
-# 用法：   source ~/radxa_platform/env.sh
+# 用法（**在仓库根**跑 —— ⛔ 不写死别人的家目录，搬走就废 ✗）：
+#   source env.sh
 #
 # 为什么需要它：
 #   ~/.local/bin（uv）和 ~/.cargo/bin（cargo / cargo-zigbuild）只在"**登录 shell**"
